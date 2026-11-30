@@ -409,6 +409,18 @@ export function applySchema(db: Database): void {
       cwd TEXT NOT NULL,
       resolvers_json TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS task_session_holds (
+      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      bot_uid TEXT NOT NULL,
+      channel_type INTEGER NOT NULL CHECK(channel_type IN (1, 2, 5)),
+      channel_id TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      schedule_order INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY(task_id, session_id)
+    );
+    CREATE INDEX IF NOT EXISTS task_session_holds_bot_order
+      ON task_session_holds(bot_uid, schedule_order, created_at);
     CREATE TABLE IF NOT EXISTS review_jobs (
       id TEXT PRIMARY KEY NOT NULL,
       bot_uid TEXT NOT NULL,

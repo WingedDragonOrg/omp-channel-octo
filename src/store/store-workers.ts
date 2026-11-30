@@ -73,8 +73,13 @@ export function getWorkerLedger(db: Database, botUid: string, id: string): Worke
   )[0];
   return row ? workerLedgerFromRow(row) : null;
 }
-export function hasWorkerLedger(db: Database, id: string): boolean {
-  return query(db, "SELECT 1 FROM worker_ledger WHERE id = ?", [id]).length !== 0;
+export function getWorkerLedgerForTask(db: Database, id: string): WorkerLedgerRecord | null {
+  const row = query(db, "SELECT * FROM worker_ledger WHERE id = ?", [id])[0];
+  return row ? workerLedgerFromRow(row) : null;
+}
+
+export function hasUnstoppedWorkerForTask(db: Database, id: string): boolean {
+  return query(db, "SELECT 1 FROM worker_ledger WHERE id = ? AND state != 'stopped'", [id]).length !== 0;
 }
 
 

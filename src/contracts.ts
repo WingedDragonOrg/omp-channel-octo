@@ -877,7 +877,9 @@ export type TaskStartupCode =
   /** The child exited, or its output ended, before the worker was usable. */
   | "exited"
   /** Protocol negotiation, session creation or state handshake failed. */
-  | "handshake-failed";
+  | "handshake-failed"
+  /** A legacy runtime can retain existing workers but cannot create workers with this protocol. */
+  | "runtime-upgrade-required";
 
 /**
  * Typed startup failure thrown by the worker factory and by the host's binding checks. The message

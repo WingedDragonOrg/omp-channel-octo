@@ -25,7 +25,7 @@ test("a v2 runtime starts and completes a real group worker", async () => {
       scheduler: { waitForTaskSettlement(taskId: string): Promise<void> };
     };
     runtime = service.agentRuntime;
-    expect(runtime.client.protocolVersion).toBe(2);
+    expect(runtime.client.protocolVersion).toBe(4);
     await submitAndWaitForIngressHandoff(harness, inbound({
       ...target, messageId: "normal-group", text: "start", mentionedUserIds: [bot.uid],
     }));
@@ -93,6 +93,12 @@ for (const scenario of ["exited", "exited-lost", "cwd-missing", "spawn-failed"] 
         if (scenario.startsWith("exited")) expect(notice.text).toContain("退出码 23");
         const snapshots = await runtime.client.listWorkers();
         expect(snapshots).toHaveLength(1);
+        if (scenario === "spawn-failed") {
+          expect(snapshots[0]?.startupFailure?.diagnostic).toMatch(/^系统错误码 ENOENT(?:（errno -?\d+）)?$/u);
+          expect(notice.text).toContain("系统错误码 ENOENT");
+          expect(store.getTask(task.id)?.errorText).toContain("系统错误码 ENOENT");
+        }
+
         expect(snapshots[0]?.activeDispatchId).toBeNull();
         expect(snapshots[0]?.dispatches).toHaveLength(0);
         expect(snapshots[0]?.taskId).toBe(task.id);

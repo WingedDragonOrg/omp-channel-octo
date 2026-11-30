@@ -1,4 +1,5 @@
 
+import { Database } from "bun:sqlite";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test, vi } from "bun:test";
@@ -1103,12 +1104,14 @@ test("restart recovers the exact native goal and accepts settled absence without
         timeUsedSeconds: 3,
       };
       emit({ type: "goal_accepted", goalId: activeGoal.id });
+      emit({ type: "text", messageId: "goal-stream-create", text: "goal create output", final: true });
       emit({ type: "goal_updated", goal: activeGoal });
       entered.resolve();
       await release.promise;
       return { goal: activeGoal, state: null };
     }
     expect(request).toEqual({ op: "recover", goalId: "native-goal-before-restart" });
+    emit({ type: "text", messageId: "goal-stream-recovered", text: "goal recovery output", final: true });
     recoveryRequests += 1;
     return { goal: null, state: null };
   };
@@ -1150,6 +1153,18 @@ test("restart recovers the exact native goal and accepts settled absence without
         dispatchOp: "recover",
       });
       expect(store.getGoalSession(recovered.bot.uid, DM, sessionId)).toBeNull();
+      const db = new Database(join(recovered.stateDir, "channel.sqlite"), { readonly: true });
+      try {
+        const streams = db.query<{ stream_message_id: string }, [string]>(
+          "SELECT stream_message_id FROM outbox WHERE task_id = ? AND stream_message_id IS NOT NULL",
+        ).all(runningTask!.id);
+        expect(streams.some(({ stream_message_id }) =>
+          stream_message_id === `${runningTask!.id}:goal-stream-create`)).toBe(true);
+        expect(streams.some(({ stream_message_id }) =>
+          stream_message_id.startsWith(`${runningTask!.id}:resume:`) && stream_message_id.endsWith(":goal-stream-recovered"))).toBe(true);
+      } finally {
+        db.close();
+      }
     } finally {
       store.close();
     }

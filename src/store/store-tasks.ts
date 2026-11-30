@@ -2,12 +2,16 @@
  * 任务与 inbound 认领：去重声明、命令声明与状态、任务状态迁移、重启通知。
  */
 
+import { randomUUID } from "node:crypto";
+
 import { Database } from "bun:sqlite";
 import type { ChatTarget } from "../contracts.ts";
 import type { CommandClaimState, GoalStoppedRecovery, GoalStopIntent, GoalTaskRequest, InboundClaim, StoppedTaskRecovery, TaskRecord, TaskRestartRecovery, TaskStopIntent } from "./store-records.ts";
 import { getGoalSession, getGoalTask, hasActiveGoalTask, insertGoalTask, revokedGoalTaskIds, stopGoalContinuation, stopGoalContinuationForTask, undispatchedGoalAcceptanceIds } from "./store-goals.ts";
 import { allocateScheduleOrder, asNumber, asNullableString, asStopIntent, asString, query, run, targetValues, targetWhere, taskFromRow, transaction } from "./store-schema.ts";
 import { cancelTaskQuestions } from "./store-questions.ts";
+import { enqueueOutbox } from "./store-outbox.ts";
+
 import { queueThreadTaskEvent } from "./store-thread-listen.ts";
 
 /** Returns the persisted command state; task rows and unknown messages return null. */
@@ -426,6 +430,55 @@ export function markFailed(db: Database, taskId: string, errorText: string): voi
     }
   });
 }
+/** Settle a startup failure only when the runtime proves no prompt or worker was accepted. */
+export function settleUndispatchedStartupFailure(
+  db: Database,
+  botUid: string,
+  taskId: string,
+  cwd: string,
+  errorText: string,
+  notice: string,
+): boolean {
+  return transaction(db, () => {
+    const row = query(db,
+      `SELECT * FROM tasks WHERE id = ? AND bot_uid = ? AND cwd = ?
+       AND state IN ('queued', 'started') AND prompt_started = 0 AND prompt_accepted = 0
+       AND stop_intent IS NULL AND NOT EXISTS (SELECT 1 FROM goal_tasks WHERE task_id = tasks.id)
+       AND NOT EXISTS (SELECT 1 FROM worker_ledger WHERE id = tasks.id AND state != 'stopped')`,
+      [taskId, botUid, cwd],
+    )[0];
+    if (row === undefined) return false;
+    const task = taskFromRow(row);
+    run(db,
+      "UPDATE tasks SET state = 'failed', finished_at = ?, error_text = ?, result_text = NULL WHERE id = ?",
+      [Date.now(), errorText, taskId],
+    );
+    queueThreadTaskEvent(db, taskId);
+    cancelTaskQuestions(db, taskId, "ended");
+    enqueueOutbox(db, {
+      id: randomUUID(),
+      botUid,
+      channelId: task.channelId,
+      channelType: task.channelType,
+      taskId,
+      kind: "text",
+      text: notice,
+      path: null,
+      fileKind: null,
+      clientMsgNo: randomUUID(),
+    });
+    return true;
+  });
+}
+
+/** Return an accepted cold recovery to FIFO while an upgradeable runtime is unavailable. */
+export function deferRuntimeRecovery(db: Database, taskId: string): boolean {
+  return run(db,
+    "UPDATE tasks SET state = 'queued' WHERE id = ? AND state = 'started' AND stop_intent IS NULL",
+    [taskId],
+  ).changes === 1;
+}
+
 
 export function markCancelled(db: Database, taskId: string, errorText = "cancelled"): void {
   transaction(db, () => {
@@ -524,6 +577,13 @@ export function hasTaskStopIntent(db: Database, taskId: string): boolean {
     [taskId],
   )[0] !== undefined;
 }
+export function listTasksWithCancelIntent(db: Database, botUid: string): TaskRecord[] {
+  return query(db,
+    "SELECT * FROM tasks WHERE bot_uid = ? AND state = 'started' AND stop_intent = 'cancel' ORDER BY accepted_at ASC, rowid ASC",
+    [botUid],
+  ).map(taskFromRow);
+}
+
 
 /**
  * 启动恢复入口：一次事务内规范化该 Bot 遗留的在途任务。
@@ -714,6 +774,12 @@ export function isTaskResuming(db: Database, taskId: string): boolean {
     [taskId],
   )[0];
   return row !== undefined;
+}
+export function hasUnconfirmedTaskPrompt(db: Database, taskId: string): boolean {
+  return query(db,
+    "SELECT 1 FROM tasks WHERE id = ? AND prompt_started = 1 AND prompt_accepted = 0",
+    [taskId],
+  ).length !== 0;
 }
 
 export function clearRestartNotices(db: Database, botUid: string): void {

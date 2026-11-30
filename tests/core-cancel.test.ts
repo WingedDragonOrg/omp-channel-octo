@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+
 import { join } from "node:path";
 import {
   closeCoreHarness,
@@ -72,6 +74,40 @@ test("/cancel interrupts the active task and clears queued work immediately", as
     ).toBe(true);
   } finally {
     releaseOnStop();
+    await closeCoreHarness(harness);
+  }
+});
+test("/cancel leaves a local task unsettled when worker exit is unconfirmed", async () => {
+  const harness = await createCoreHarness({
+    prompt: async ({ onStop }) => {
+      const stopped = Promise.withResolvers<void>();
+      onStop(stopped.resolve);
+      await stopped.promise;
+    },
+  });
+  let db: Database | undefined;
+  try {
+    const target = { channelId: "dm-unconfirmed-cancel", channelType: 1 as const };
+    await harness.service.submitInbound(inbound({ messageId: "bind-unconfirmed", ...target, text: "/new" }));
+    const accepted = harness.service.submitInbound(inbound({ messageId: "run-unconfirmed", ...target, text: "run" }));
+    await harness.workers.waitForPromptCount(1);
+    harness.workers.stopHandler = () => { throw new Error("fixture cannot confirm exit"); };
+    await harness.service.submitInbound(inbound({ messageId: "cancel-unconfirmed", ...target, text: "/cancel" }));
+    await harness.transport.waitForTextRequest(({ text }) => text.includes("取消") || text.includes("尚未确认"));
+    db = new Database(join(harness.stateDir, "channel.sqlite"), { readonly: true });
+    const task = db.query<{ state: string; stop_intent: string | null }, [string]>(
+      "SELECT state, stop_intent FROM tasks WHERE message_id = ?",
+    ).get("run-unconfirmed");
+    expect(task).toEqual({ state: "started", stop_intent: "cancel" });
+    expect(harness.transport.sent.some(({ text }) => text.includes("已取消"))).toBe(false);
+    expect(harness.transport.sent.some(({ text }) => text.includes("尚未确认"))).toBe(true);
+    harness.workers.stopHandler = undefined;
+    await harness.workers.workers.at(-1)!.stop();
+    await accepted;
+  } finally {
+    harness.workers.stopHandler = undefined;
+    await harness.workers.workers.at(-1)?.stop();
+    db?.close();
     await closeCoreHarness(harness);
   }
 });

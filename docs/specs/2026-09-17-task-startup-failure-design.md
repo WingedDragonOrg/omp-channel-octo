@@ -72,7 +72,8 @@ export type TaskStartupCode =
   | "watchdog-unavailable"  // 父死看门狗无法就绪
   | "not-ready"             // 启动预算内未收到 ready
   | "exited"                // 子进程提前退出或输出中断
-  | "handshake-failed";     // 协议协商、new_session、get_state 等启动握手失败
+  | "handshake-failed"      // 协议协商、new_session、get_state 等启动握手失败
+  | "runtime-upgrade-required"; // 旧版运行时需在活动任务结束后升级
 
 export class TaskStartupError extends Error {
   readonly code: TaskStartupCode;
@@ -105,6 +106,7 @@ export function classifyStartupFailure(error: unknown, phase: TaskStartupPhase):
 | `context` | 群说明读取/规范化失败（群/子区任务） | `群说明读取失败，未启动任务。` | `群说明读取失败` |
 | `binding` | `cwd-missing`、`session-invalid` | `任务未启动：绑定的工作目录或会话不可用（<code>）。` | `绑定不可用` |
 | `worker` | 其余 worker 启动码与启动阶段的无码失败 | `任务未启动：OMP 运行进程启动失败（<code>）。`，可附确认的退出码 | `worker 启动失败` |
+| `worker` | `runtime-upgrade-required` | `任务未启动：运行时版本过旧，请在活动任务结束后升级运行时。` | `worker 启动失败` |
 | `generic` | worker 已创建后的失败 | `任务执行失败；未能可靠完成。`，另附原始异常消息 | `任务执行失败` |
 
 任务行格式为 `<类前缀>（<原因码>）：<单行文本>`（如 `绑定不可用（cwd-missing）：绑定的工作目录或会话不可用`）。执行失败的原始异常消息使用既有 outbox 发送。

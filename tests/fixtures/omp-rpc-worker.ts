@@ -1,4 +1,5 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { contextSidecarPath, writePreparedReceipt } from "../../src/session/context-sidecar.ts";
 
@@ -269,11 +270,14 @@ const sessionFile = forkArg
 	: resumeArg && (resumeArg.includes("/") || resumeArg.endsWith(".jsonl"))
 		? resolve(resumeArg)
 		: join(sessionDir, `fixture-${scenario}.jsonl`);
+const sessionScope = flag("--fixture-session-by-cwd") === "yes"
+	? `-${createHash("sha256").update(resolve(cwdArg)).digest("hex").slice(0, 12)}`
+	: "";
 const sessionId = forkArg && forkState === "same-session"
-	? flag("--fixture-source-session-id") ?? `fixture-session-${scenario}`
+	? flag("--fixture-source-session-id") ?? `fixture-session-${scenario}${sessionScope}`
 	: forkArg
-		? `fixture-session-${scenario}-forked`
-		: `fixture-session-${scenario}`;
+		? `fixture-session-${scenario}${sessionScope}-forked`
+		: `fixture-session-${scenario}${sessionScope}`;
 /**
  * `--model` mirrors the real CLI: the first slash separates provider from model id, an optional
  * `:level` suffix sets the thinking level, and a worker started with it reports both.
@@ -1659,6 +1663,9 @@ function resultText(result: unknown): string {
 function completeHostToolTurn(command: Frame): void {
 	const isError = command.isError === true;
 	const result = resultText(command.result);
+	if (scenario === "retry-resume" && flag("--fixture-retry-ask") === "yes") {
+		appendLog({ kind: "retry_ask_result", result });
+	}
 	const text = isError ? `fixture tool failed: ${result}` : `fixture tool returned: ${result}`;
 	const message = { id: "fixture-host-assistant-1", role: "assistant", content: [{ type: "text", text }] };
 	if (pendingHostToolCallId !== undefined && pendingHostToolName !== undefined) {
@@ -2371,6 +2378,10 @@ async function handlePrompt(id: string | undefined, message: string): Promise<vo
 		emit({ type: "command_output", text: "Retrying the last failed turn." });
 		response(id, "prompt", { agentInvoked: true });
 		streaming = true;
+		if (flag("--fixture-retry-ask") === "yes") {
+			emitHostToolCall();
+			return;
+		}
 		promptTimer = setTimeout(() => {
 			emit({ type: "agent_start" });
 			emitAssistantMessage("fixture resumed work", 0);

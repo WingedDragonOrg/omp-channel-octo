@@ -3,6 +3,8 @@
  * 聊天只显示已确认的进程退出码。
  */
 
+import { constants as osConstants } from "node:os";
+
 import { TaskStartupError, type TaskStartupCode } from "../contracts.ts";
 import { failureText } from "../errors.ts";
 
@@ -83,6 +85,17 @@ function safeMemberFailureDetail(error: unknown): string {
   return "成员 API 请求失败";
 }
 
+function safeStartupDiagnostic(diagnostic: string | undefined): string | undefined {
+  if (diagnostic === undefined || diagnostic.length > 128) return undefined;
+  if (/^退出码 [0-9]+$/u.test(diagnostic) || /^系统 errno -?[0-9]+$/u.test(diagnostic)) {
+    return diagnostic;
+  }
+  const signal = /^终止信号 (SIG[A-Z0-9]+)$/u.exec(diagnostic);
+  if (signal && Object.hasOwn(osConstants.signals, signal[1]!)) return diagnostic;
+  const systemError = /^系统错误码 ([A-Z][A-Z0-9_]*)(?:（errno -?[0-9]+）)?$/u.exec(diagnostic);
+  return systemError && Object.hasOwn(osConstants.errno, systemError[1]!) ? diagnostic : undefined;
+}
+
 function describeTaskFailure(kind: TaskFailureKind, code: string | undefined, error: unknown): TaskFailure {
   const words = KIND_WORDS[kind];
   const resolved = code ?? words.classCode;
@@ -90,17 +103,23 @@ function describeTaskFailure(kind: TaskFailureKind, code: string | undefined, er
   // enter logs or durable task rows.
   const detail = kind === "members"
     ? safeMemberFailureDetail(error)
-    : error instanceof TaskStartupError ? words.fallback : failureText(error, words.fallback);
-  const diagnostic = error instanceof TaskStartupError && /^退出码 [0-9]+$/u.test(error.diagnostic ?? "")
-    ? error.diagnostic : undefined;
+    : error instanceof TaskStartupError
+      ? error.code === "runtime-upgrade-required" ? "运行时版本过旧" : words.fallback
+      : failureText(error, words.fallback);
+  const diagnostic = error instanceof TaskStartupError
+    ? safeStartupDiagnostic(error.diagnostic)
+    : undefined;
+  const notice = error instanceof TaskStartupError && error.code === "runtime-upgrade-required"
+    ? "任务未启动：运行时版本过旧，请在活动任务结束后升级运行时。"
+    : kind === "context" || kind === "members" || kind === "generic"
+      ? words.notice
+      : `${words.notice}（${resolved}）。`;
   return {
     kind,
     code: resolved,
     detail,
-    notice: kind === "context" || kind === "members" || kind === "generic"
-      ? words.notice
-      : `${words.notice}（${resolved}）。${diagnostic ? `\n${diagnostic}` : ""}`,
-    row: `${words.row}（${resolved}）：${detail}`,
+    notice: `${notice}${diagnostic ? `\n${diagnostic}` : ""}`,
+    row: `${words.row}（${resolved}）：${detail}${diagnostic ? `；${diagnostic}` : ""}`,
   };
 }
 

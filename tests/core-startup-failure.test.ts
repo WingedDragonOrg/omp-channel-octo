@@ -202,6 +202,35 @@ test("the worker factory classifies a missing cwd before spawning anything", asy
   }
 });
 
+test("a spawn failure reports only its safe system error code", async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "oco-startup-spawn-"));
+  try {
+    const command = join(workspace, "missing-omp");
+    const factory = createWorkerFactory({ ompCommand: command });
+    const error = await factory.create({ cwd: workspace, sessionDir: workspace, onSpawn: () => {} })
+      .then(() => undefined, (failure: unknown) => failure);
+    expect(error).toBeInstanceOf(TaskStartupError);
+    expect((error as TaskStartupError).code).toBe("spawn-failed");
+    expect((error as TaskStartupError).diagnostic).toMatch(/^系统错误码 ENOENT(?:（errno -?\d+）)?$/u);
+    const report = classifyStartupFailure(error, "startup");
+    expect(report.notice).toContain("系统错误码 ENOENT");
+    expect(report.row).toContain("系统错误码 ENOENT");
+    expect(report.notice).not.toContain(command);
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+test("a legacy runtime upgrade requirement is explained without leaking runtime details", () => {
+  const report = classifyStartupFailure(
+    new TaskStartupError("runtime-upgrade-required", "Agent runtime protocol 2 requires an upgrade"),
+    "startup",
+  );
+  expect(report.code).toBe("runtime-upgrade-required");
+  expect(report.notice).toBe("任务未启动：运行时版本过旧，请在活动任务结束后升级运行时。");
+  expect(report.row).toContain("运行时版本过旧");
+  expect(report.notice).not.toContain("protocol 2");
+});
+
 test("the worker factory reports not-ready when the child never becomes ready", async () => {
   const workspace = await mkdtemp(join(tmpdir(), "oco-startup-"));
   const script = join(workspace, "never-ready.sh");
@@ -237,6 +266,25 @@ test("an early OMP exit reports its status without exposing stderr", async () =>
     expect(report.notice).toContain("退出码 23");
     expect(report.notice).not.toContain("unrecognized-private-value-42");
     expect(report.detail).not.toContain("unrecognized-private-value-42");
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test("an early OMP signal exit reports the confirmed signal", async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "oco-startup-signal-"));
+  const script = join(workspace, "signal.sh");
+  try {
+    await writeFile(script, "#!/bin/sh\nkill -TERM $$\n", "utf8");
+    await chmod(script, 0o755);
+    const factory = createWorkerFactory({ ompCommand: script });
+    const error = await factory.create({ cwd: workspace, sessionDir: workspace, onSpawn: () => {} })
+      .then(() => undefined, (failure: unknown) => failure);
+    expect(error).toBeInstanceOf(TaskStartupError);
+    expect((error as TaskStartupError).code).toBe("exited");
+    const report = classifyStartupFailure(error, "startup");
+    expect(report.notice).toContain("终止信号 SIGTERM");
+    expect(report.row).toContain("终止信号 SIGTERM");
   } finally {
     await rm(workspace, { recursive: true, force: true });
   }

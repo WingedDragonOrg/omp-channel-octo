@@ -38,6 +38,7 @@ import { queryProcess } from "../omp/process.ts";
 import { IS_AOT_BINARY } from "./aot-runtime.ts";
 import {
   AGENT_RUNTIME_PROTOCOL_VERSION,
+  AGENT_RUNTIME_TASK_SEAL_PROTOCOL_VERSION,
   type AgentRuntimeAttachWorkerInput,
   type AgentRuntimeCreateWorkerInput,
   type AgentRuntimeDispatchInput,
@@ -45,6 +46,7 @@ import {
   type AgentRuntimeDispatchState,
   type AgentRuntimePromptContext,
   type AgentRuntimeWorkerSnapshot,
+  type AgentRuntimeTaskSealSnapshot,
 } from "./agent-runtime-protocol.ts";
 
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
@@ -60,6 +62,7 @@ type RuntimePaths = {
   ledgerPath: string;
   lockPath: string;
   configPath: string;
+  taskFencesPath: string;
 };
 
 type RuntimeManifest = {
@@ -181,6 +184,13 @@ class RuntimeConnectionLostError extends Error {
     this.name = "RuntimeConnectionLostError";
   }
 }
+export class AgentRuntimeUpgradeRequiredError extends TaskStartupError {
+  constructor(protocolVersion: number) {
+    super("runtime-upgrade-required", `Agent runtime protocol ${protocolVersion} requires an upgrade before creating workers`);
+    this.name = "AgentRuntimeUpgradeRequiredError";
+  }
+}
+
 
 class RuntimeIdentityError extends Error {
   constructor(message: string) {
@@ -269,6 +279,7 @@ function pathsFor(stateDir: string, botUid: string): RuntimePaths {
     socketPath,
     manifestPath: join(runtimeDir, "runtime.json"),
     ledgerPath: join(runtimeDir, "workers.json"),
+    taskFencesPath: join(runtimeDir, "task-fences.json"),
     lockPath: join(runtimeDir, "runtime-lock.sqlite"),
     configPath: join(runtimeDir, "daemon.json"),
   };
@@ -463,6 +474,9 @@ export class AgentRuntimeServer {
   readonly #options: AgentRuntimeServerOptions;
   readonly #factory: WorkerFactory;
   readonly #workers = new Map<string, WorkerRecord>();
+  readonly #closedTasks = new Set<string>();
+  readonly #taskCreateIntents = new Map<string, Set<Promise<void>>>();
+  readonly #taskSealOperations = new Map<string, Promise<AgentRuntimeTaskSealSnapshot>>();
   readonly #sessionOwners = new Map<string, string>();
   readonly #connections = new Set<RuntimeConnection>();
   readonly #server: Server;
@@ -517,6 +531,7 @@ export class AgentRuntimeServer {
       }
     }
     this.#acquireRuntimeLock();
+    await this.#recoverTaskFences();
     await this.#recoverPreviousRuntime(previous !== undefined);
     await rm(this.socketPath, { force: true });
     const processSnapshot = await queryProcess(process.pid);
@@ -577,6 +592,24 @@ export class AgentRuntimeServer {
   #acquireRuntimeLock(): void {
     this.#lockDb = new Database(this.paths.lockPath);
     this.#lockDb.exec("PRAGMA busy_timeout = 100; BEGIN EXCLUSIVE");
+  }
+
+  async #recoverTaskFences(): Promise<void> {
+    try {
+      const value: unknown = JSON.parse(await readFile(this.paths.taskFencesPath, "utf8"));
+      if (!Array.isArray(value)) throw new Error("Agent runtime task fence ledger is invalid");
+      for (const taskId of value) {
+        if (typeof taskId !== "string") throw new Error("Agent runtime task fence ID is invalid");
+        this.#closedTasks.add(safeId(taskId, "taskId"));
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+  }
+
+  #persistTaskFences(): void {
+    atomicWriteJson(this.paths.taskFencesPath, [...this.#closedTasks].sort());
   }
 
   async #recoverPreviousRuntime(requireLedger: boolean): Promise<void> {
@@ -756,6 +789,7 @@ export class AgentRuntimeServer {
       await this.#refreshProcessStates();
       return [...this.#workers.values()].map(record => workerSnapshot(record.snapshot));
     }
+    if (operation === "seal-task") return this.#sealTask(args);
     if (operation === "create-worker") return this.#createWorker(args as unknown as CreateWorkerInput, signal);
     if (operation === "attach-worker") {
       const record = this.#getRecord(args as unknown as AttachWorkerInput);
@@ -866,8 +900,62 @@ export class AgentRuntimeServer {
   }
 
 
+  async #sealTask(args: Record<string, unknown>): Promise<AgentRuntimeTaskSealSnapshot> {
+    if (typeof args.taskId !== "string") throw new Error("taskId is invalid");
+    const taskId = safeId(args.taskId, "taskId");
+    const pending = this.#taskSealOperations.get(taskId);
+    if (pending) return pending;
+    const operation = this.#sealTaskOnce(taskId);
+    this.#taskSealOperations.set(taskId, operation);
+    try {
+      return await operation;
+    } finally {
+      if (this.#taskSealOperations.get(taskId) === operation) this.#taskSealOperations.delete(taskId);
+    }
+  }
+
+  async #sealTaskOnce(taskId: string): Promise<AgentRuntimeTaskSealSnapshot> {
+    this.#closedTasks.add(taskId);
+    this.#persistTaskFences();
+    await Promise.allSettled([...(this.#taskCreateIntents.get(taskId) ?? [])]);
+    let records = [...this.#workers.values()].filter(record => record.snapshot.taskId === taskId);
+    for (const record of records) {
+      if (record.snapshot.stage === "exited-confirmed" || record.snapshot.stage === "not-spawned") continue;
+      if (record.worker) {
+        await this.#stopWorker({
+          taskId,
+          runId: record.snapshot.runId,
+          sessionId: record.snapshot.sessionId,
+        }).catch(() => false);
+      } else if (record.snapshot.process) {
+        const stopped = await this.#factory.recover(record.snapshot.process).catch(() => false);
+        if (stopped) this.#markExited(record);
+      }
+    }
+    records = [...this.#workers.values()].filter(record => record.snapshot.taskId === taskId);
+    if (records.some(record => record.snapshot.stage !== "exited-confirmed" && record.snapshot.stage !== "not-spawned")) {
+      throw new Error("Agent runtime could not confirm every run stopped for the sealed task");
+    }
+    return { taskId, workers: records.map(record => workerSnapshot(record.snapshot)) };
+  }
+
   async #createWorker(input: CreateWorkerInput, signal?: AbortSignal): Promise<AgentRuntimeWorkerSnapshot> {
     const taskId = safeId(input.taskId, "taskId");
+    if (this.#closedTasks.has(taskId)) throw new Error("Agent runtime task is sealed");
+    const intent = Promise.withResolvers<void>();
+    const pending = this.#taskCreateIntents.get(taskId) ?? new Set<Promise<void>>();
+    pending.add(intent.promise);
+    this.#taskCreateIntents.set(taskId, pending);
+    try {
+      return await this.#createWorkerRegistered(input, taskId, signal);
+    } finally {
+      pending.delete(intent.promise);
+      intent.resolve();
+      if (pending.size === 0) this.#taskCreateIntents.delete(taskId);
+    }
+  }
+
+  async #createWorkerRegistered(input: CreateWorkerInput, taskId: string, signal?: AbortSignal): Promise<AgentRuntimeWorkerSnapshot> {
     const runId = safeId(input.runId, "runId");
     const key = this.#workerKey(taskId, runId);
     if (this.#workers.has(key)) throw new Error("Agent runtime run already exists");
@@ -931,6 +1019,7 @@ export class AgentRuntimeServer {
       if (!snapshot.process) throw new Error("OMP worker started without a verified process identity");
       snapshot.stage = "omp-ready";
       this.#persistLedger();
+      if (this.#closedTasks.has(taskId)) throw new Error("Agent runtime task was sealed during worker creation");
       return workerSnapshot(snapshot);
     } catch (error) {
       if (error instanceof TaskStartupError) {
@@ -1061,6 +1150,9 @@ export class AgentRuntimeServer {
     const dispatchId = safeId(dispatchInput.dispatchId, "dispatchId");
     const prior = record.snapshot.dispatchMap[dispatchId];
     const digest = fingerprint(dispatchInput);
+    if (!prior && this.#closedTasks.has(record.snapshot.taskId)) {
+      throw new Error("Agent runtime task is sealed");
+    }
     if (prior) {
       if (prior.fingerprint !== digest) throw new Error("Agent runtime dispatch ID was reused with different input");
       return dispatchSnapshot(prior) as AgentRunState;
@@ -1272,6 +1364,7 @@ export class AgentRuntimeServer {
     input: { taskId: string; runId: string; method: string; args: unknown[] },
     signal?: AbortSignal,
   ): Promise<unknown> {
+    if (this.#closedTasks.has(safeId(input.taskId, "taskId"))) throw new Error("Agent runtime task is sealed");
     const record = this.#getRecord(input);
     if (!record.worker || record.snapshot.stage === "exited-confirmed" || record.snapshot.stage === "unknown") {
       throw new Error("Agent runtime worker is not available");
@@ -1371,7 +1464,7 @@ async function readManifestIfPresent(path: string): Promise<RuntimeManifest | un
   try {
     const value: unknown = JSON.parse(await readFile(path, "utf8"));
     assertObject(value, "Agent runtime manifest");
-    if ((value.protocolVersion !== 1 && value.protocolVersion !== AGENT_RUNTIME_PROTOCOL_VERSION) || typeof value.botUid !== "string" || typeof value.runtimeId !== "string" || typeof value.pid !== "number" || typeof value.processIdentity !== "string" || typeof value.socketPath !== "string" || typeof value.secret !== "string") {
+    if ((value.protocolVersion !== 1 && value.protocolVersion !== 2 && value.protocolVersion !== 3 && value.protocolVersion !== AGENT_RUNTIME_PROTOCOL_VERSION) || typeof value.botUid !== "string" || typeof value.runtimeId !== "string" || typeof value.pid !== "number" || typeof value.processIdentity !== "string" || typeof value.socketPath !== "string" || typeof value.secret !== "string") {
       throw new Error("Agent runtime manifest is invalid");
     }
     return value as RuntimeManifest;
@@ -1782,8 +1875,17 @@ export class AgentRuntimeClient {
   async listWorkers(): Promise<readonly AgentRuntimeWorkerSnapshot[]> {
     return await this.#requestRetryable("list-workers", {}) as AgentRuntimeWorkerSnapshot[];
   }
+  async sealTask(taskId: string): Promise<AgentRuntimeTaskSealSnapshot> {
+    if (this.#identity.protocolVersion < AGENT_RUNTIME_TASK_SEAL_PROTOCOL_VERSION) {
+      throw new Error("Agent runtime does not support atomic task sealing");
+    }
+    safeId(taskId, "taskId");
+    return await this.#requestRetryable("seal-task", { taskId }) as AgentRuntimeTaskSealSnapshot;
+  }
+
 
   async createWorker(input: CreateWorkerInput, hostTools: readonly HostTool[] = [], signal?: AbortSignal): Promise<AgentRuntimeWorker> {
+    if (this.#identity.protocolVersion < 2) throw new AgentRuntimeUpgradeRequiredError(this.#identity.protocolVersion);
     safeId(input.taskId, "taskId");
     safeId(input.runId, "runId");
     this.#setTools(input.taskId, input.runId, hostTools);

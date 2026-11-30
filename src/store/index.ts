@@ -13,6 +13,8 @@ import type { LoopBinding, LoopInput, LoopTask, LoopTaskKey, LoopTaskRoute, Loop
 import type { SessionContextSnapshotRecord, TanOperation, ReferenceHistoryEntry, ReferenceHistorySnapshot } from "./store-records.ts";
 export type { OutboxInsert, TanOperation, ReferenceHistoryEntry, ReferenceHistorySnapshot } from "./store-records.ts";
 export type { ThreadWorkspaceCleanupInput, ThreadWorkspaceCleanupPhase, ThreadWorkspaceCleanupRecord } from "./store-records.ts";
+import type { TaskSessionHoldRecord } from "./store-records.ts";
+import { deleteTaskSessionHold, listTaskSessionHolds, markTaskOutcomeUnknown, saveTaskSessionHold } from "./store-task-session-holds.ts";
 import {
   ensureTaskFileLinkContext as persistTaskFileLinkContext,
   getTaskFileLinkContext as readTaskFileLinkContext,
@@ -32,11 +34,11 @@ import type {
 } from "../inbound/ingress-types.ts";
 import { allocateScheduleOrder, applySchema, transaction } from "./store-schema.ts";
 import { claimOwnerEnrollment, clearChatModel, clearThreadModel, ensureBinding, ensureBindingIfMatches, getBinding, getBotUid, getChatMode, getChatModel, getOwnerId, getThreadModel, grantAllowedChat, hasOwnerEnrollment, initializeBindingSessionFromTask, listAllowedChats, resolveChatModel, setBotUid, setChatMode, setChatModel, setOwnerId, setThreadModel, updateBindingSession } from "./store-chats.ts";
-import { acceptCommitTask, acceptTask, acceptTaskIf, cancelQueued, claimCommand, clearRestartNotices, clearTaskStopIntent, completeCommand, countQueuedTasks, failCommand, getActiveTask, getCommandClaimState, getLatestTask, getTask, getTaskByMessageId, getTaskFinalResultText, getTaskScheduleOrder, hasTaskStopIntent, isCommitTask, isTaskResuming, listQueuedTasks, listTransferredLoopTasks, listUndispatchedLoopTasks, markCancelled, markCompleted, markFailed, markInterrupted, markStarted, markTaskPromptAccepted, markTaskPromptStarted, markTaskScheduleIdentityMixed, markTaskStopIntent, prepareTasksForRestart, releaseClaim, setTaskFinalResultText, suppressTaskRelay, cancelUndispatchedTask, LOOP_TRANSFER_ERROR_TEXT } from "./store-tasks.ts";
-import { hasRatchetSession } from "./store-tasks.ts";
+import { acceptCommitTask, acceptTask, acceptTaskIf, cancelQueued, claimCommand, clearRestartNotices, clearTaskStopIntent, completeCommand, countQueuedTasks, failCommand, getActiveTask, getCommandClaimState, getLatestTask, getTask, getTaskByMessageId, getTaskFinalResultText, getTaskScheduleOrder, hasTaskStopIntent, isCommitTask, isTaskResuming, listQueuedTasks, listTasksWithCancelIntent, listTransferredLoopTasks, listUndispatchedLoopTasks, markCancelled, markCompleted, markFailed, markInterrupted, markStarted, markTaskPromptAccepted, markTaskPromptStarted, markTaskScheduleIdentityMixed, markTaskStopIntent, prepareTasksForRestart, releaseClaim, setTaskFinalResultText, suppressTaskRelay, cancelUndispatchedTask, LOOP_TRANSFER_ERROR_TEXT } from "./store-tasks.ts";
+import { deferRuntimeRecovery, hasRatchetSession, hasUnconfirmedTaskPrompt, settleUndispatchedStartupFailure } from "./store-tasks.ts";
 import { bindGoalTaskSession, clearGoalSession, finishGoalTaskProgress, getGoalSession, getGoalTask, isGoalTaskResuming, markGoalTaskAccepted, markGoalTaskAgentAccepted, markGoalTaskDispatched, saveGoalSessionProgress, stopGoalContinuation, updateGoalTaskProgress } from "./store-goals.ts";
 import { clearProgressCard, listProgressCards, recordProgressCardAttempt, saveProgressCard } from "./store-cards.ts";
-import { getWorkerLedger, hasWorkerLedger, listWorkerLedger, markWorkerStopped, recordWorker } from "./store-workers.ts";
+import { getWorkerLedger, getWorkerLedgerForTask, hasUnstoppedWorkerForTask, listWorkerLedger, markWorkerStopped, recordWorker } from "./store-workers.ts";
 import { beginHostMergeAutoCommitMerge, beginHostRemovalStep, bindHostMergeProgressCardMessage, clearHostMergeProgressCard, completeHostMergeLease, getHostMergeLeaseBySourceId, getHostMergeProgressCard, getHostRemovalLeaseBySourceId, listHostMergeLeases, listHostMergeProgressCards, listHostRemovalLeases, markHostMergeAutoCommitDispatched, markHostMergeAutoCommitMergeReady, markHostMergeLeaseUnknown, markHostMergeProcessExited, markHostMergeProgressCardAttempted, markHostMergeProgressCardUnavailable, markHostMergeProgressCardUnknown, markHostRemovalLeaseUnknown, markHostRemovalProcessExited, persistHostMergeOutcome, persistHostMergeResultHash as storeHostMergeResultHash, persistHostRemovalOutcome, recordHostMergeAutoCommitResult, recordHostMergeProcess, recordHostMergeProgressCardAttempt, recordHostRemovalProcess, releaseHostRemovalLease, requestHostMergeStop, reserveHostMergeLease, reserveHostMergeProgressCard, reserveHostRemovalLease, settleHostMergeLease, settleHostRemovalLease, updateHostMergeProgressCard, type HostMergeLeaseCompletion } from "./store-host-merges.ts";
 import { advanceHistoryLedger, clearContextLedger, commitContextInjection, commitHistoryInjection, getContextLedger, getHistoryLedger, prepareContextInjection, prepareHistoryInjection, pruneHistoryLedger } from "./store-ledgers.ts";
 import { acknowledgeTextOutbox, beginTextCreate, bindTextOutbox, commitTextStream, countPendingOutbox, countUnknownOutbox, enqueueOutbox, failTextOutbox, getBotEventCursor, getLatestFinalAssistantText, getOutbox, listPendingOutbox, listPendingOutboxTargets, listTextStream, markOutboxDead, markOutboxFailure, markOutboxSent, setBotEventCursor, updateTextOutbox } from "./store-outbox.ts";
@@ -882,6 +884,26 @@ export class ChannelStore {
   listQueuedTasks(): TaskRecord[] {
     return listQueuedTasks(this.db);
   }
+  listTasksWithCancelIntent(botUid: string): TaskRecord[] {
+    return listTasksWithCancelIntent(this.db, botUid);
+  }
+
+
+  markTaskOutcomeUnknown(taskId: string, errorText: string, retainSession: boolean): boolean {
+    return markTaskOutcomeUnknown(this.db, taskId, errorText, retainSession);
+  }
+
+  saveTaskSessionHold(hold: TaskSessionHoldRecord): void {
+    saveTaskSessionHold(this.db, hold);
+  }
+
+  listTaskSessionHolds(botUid: string): TaskSessionHoldRecord[] {
+    return listTaskSessionHolds(this.db, botUid);
+  }
+
+  deleteTaskSessionHold(taskId: string, sessionId: string): void {
+    deleteTaskSessionHold(this.db, taskId, sessionId);
+  }
 
   markStarted(taskId: string): boolean {
     return markStarted(this.db, taskId);
@@ -894,6 +916,20 @@ export class ChannelStore {
   markFailed(taskId: string, errorText: string): void {
     markFailed(this.db, taskId, errorText);
   }
+  settleUndispatchedStartupFailure(
+    botUid: string,
+    taskId: string,
+    cwd: string,
+    errorText: string,
+    notice: string,
+  ): boolean {
+    return settleUndispatchedStartupFailure(this.db, botUid, taskId, cwd, errorText, notice);
+  }
+
+  deferRuntimeRecovery(taskId: string): boolean {
+    return deferRuntimeRecovery(this.db, taskId);
+  }
+
 
   markCancelled(taskId: string, errorText = "cancelled"): void {
     markCancelled(this.db, taskId, errorText);
@@ -965,6 +1001,10 @@ export class ChannelStore {
   isTaskResuming(taskId: string): boolean {
     return isTaskResuming(this.db, taskId);
   }
+  hasUnconfirmedTaskPrompt(taskId: string): boolean {
+    return hasUnconfirmedTaskPrompt(this.db, taskId);
+  }
+
 
   acceptReviewJob(claim: InboundClaim, job: ReviewJobRecord): boolean {
     return acceptReviewJob(this.db, claim, job);
@@ -1103,8 +1143,12 @@ export class ChannelStore {
   getWorkerLedger(botUid: string, id: string): WorkerLedgerRecord | null {
     return getWorkerLedger(this.db, botUid, id);
   }
-  hasWorkerLedger(id: string): boolean {
-    return hasWorkerLedger(this.db, id);
+  getWorkerLedgerForTask(id: string): WorkerLedgerRecord | null {
+    return getWorkerLedgerForTask(this.db, id);
+  }
+
+  hasUnstoppedWorkerForTask(id: string): boolean {
+    return hasUnstoppedWorkerForTask(this.db, id);
   }
   reserveHostMergeLease(input: HostMergeLeaseInput): void {
     reserveHostMergeLease(this.db, input);

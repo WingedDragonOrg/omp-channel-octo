@@ -14,7 +14,8 @@ import type {
 } from "../contracts.ts";
 import type { ProjectSessionState } from "../session/project-session.ts";
 
-export const AGENT_RUNTIME_PROTOCOL_VERSION = 2;
+export const AGENT_RUNTIME_PROTOCOL_VERSION = 4;
+export const AGENT_RUNTIME_TASK_SEAL_PROTOCOL_VERSION = 4;
 
 export type AgentRuntimeStage =
   | "spawn-intent"
@@ -53,6 +54,10 @@ export interface AgentRuntimeWorkerSnapshot {
   readonly startupFailure?: { readonly code: TaskStartupCode; readonly diagnostic?: string };
   readonly startupCwd?: string;
   readonly startupFenced?: boolean;
+}
+export interface AgentRuntimeTaskSealSnapshot {
+  readonly taskId: string;
+  readonly workers: readonly AgentRuntimeWorkerSnapshot[];
 }
 
 export type AgentRuntimeWorkerOptions = Omit<WorkerOptions, "onSpawn" | "signal">;

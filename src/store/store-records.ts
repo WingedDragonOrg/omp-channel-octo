@@ -108,6 +108,14 @@ export interface TaskRecord extends ChatTarget {
   relaySuppressed: boolean;
 }
 
+/** Durable quarantine for one task's exact OMP session while its old worker is unconfirmed. */
+export interface TaskSessionHoldRecord extends ChatTarget {
+  taskId: string;
+  botUid: string;
+  sessionId: string;
+  scheduleOrder: number;
+}
+
 /** Immutable task-start snapshot used only when constructing assistant Markdown links. */
 export interface TaskFileLinkContext {
   taskId: string;

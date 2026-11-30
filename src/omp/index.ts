@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
+import { constants as osConstants } from "node:os";
 import { stripVTControlCharacters } from "node:util";
 import type {
 	CommitWorker,
@@ -234,6 +235,33 @@ function compactionStatusFromFrame(frame: RpcFrame): WorkerCompactionStatus {
 
 function startupAbortError(signal: AbortSignal): Error {
 	return signal.reason instanceof Error ? signal.reason : new Error("OMP worker startup aborted");
+}
+
+function safeSpawnErrorDiagnostic(error: unknown): string | undefined {
+	if ((typeof error !== "object" && typeof error !== "function") || error === null) return undefined;
+	let code: unknown;
+	let errno: unknown;
+	try {
+		const systemError = error as { readonly code?: unknown; readonly errno?: unknown };
+		code = systemError.code;
+		errno = systemError.errno;
+	} catch {
+		return undefined;
+	}
+	const systemCode = typeof code === "string" && Object.hasOwn(osConstants.errno, code) ? code : undefined;
+	const numericErrno = typeof errno === "number" && Number.isSafeInteger(errno) ? errno : undefined;
+	if (systemCode) return `系统错误码 ${systemCode}${numericErrno === undefined ? "" : `（errno ${numericErrno}）`}`;
+	return numericErrno === undefined ? undefined : `系统 errno ${numericErrno}`;
+}
+
+function childExitDiagnostic(child: RpcChild, exitCode: number | undefined): string | undefined {
+	const signalCode = (child as RpcChild & { readonly signalCode?: unknown }).signalCode;
+	if (typeof signalCode === "string" && Object.hasOwn(osConstants.signals, signalCode)) {
+		return `终止信号 ${signalCode}`;
+	}
+	return typeof exitCode === "number" && Number.isSafeInteger(exitCode) && exitCode >= 0
+		? `退出码 ${exitCode}`
+		: undefined;
 }
 
 type ActiveBtw = {
@@ -1381,7 +1409,7 @@ class RpcWorker implements OmpWorker {
 			buffered += decoder.decode();
 			if (buffered.trim().length > 0) throw new TaskStartupError("exited", "OMP RPC output ended with an unterminated frame");
 			if (!this.#ready) this.#readyReject(new TaskStartupError("exited", "OMP output ended before ready"));
-			else if (!this.#stopping) this.#onFatal(new Error("OMP output ended unexpectedly"));
+			else if (!this.#stopping) this.#onChildExit(await this.#child.exited);
 		} catch (error) {
 			if (!this.#ready) this.#readyReject(taskStartupError("handshake-failed", error));
 			else if (!this.#stopping) this.#onFatal(asError(error, "OMP RPC output could not be decoded"));
@@ -1401,7 +1429,7 @@ class RpcWorker implements OmpWorker {
 	}
 
 	async startupDiagnostic(error: TaskStartupError, exitCode: number | undefined): Promise<TaskStartupError> {
-		const diagnostic = exitCode === undefined ? undefined : `退出码 ${exitCode}`;
+		const diagnostic = childExitDiagnostic(this.#child, exitCode);
 		return diagnostic ? new TaskStartupError(error.code, error.message, diagnostic) : error;
 	}
 
@@ -2722,7 +2750,12 @@ class RpcWorker implements OmpWorker {
 
 	#onChildExit(code: number): void {
 		if (this.#stopping || this.#closed) return;
-		this.#onFatal(new TaskStartupError("exited", `OMP worker exited with code ${code}`));
+		const diagnostic = childExitDiagnostic(this.#child, code);
+		this.#onFatal(new TaskStartupError(
+			"exited",
+			diagnostic ? `OMP worker exited; ${diagnostic}` : "OMP worker exited",
+			diagnostic,
+		));
 	}
 
 	#onFatal(error: Error): void {
@@ -2821,7 +2854,7 @@ class OmpWorkerFactory implements WorkerFactory {
 				detached: process.platform !== "win32",
 			}) as unknown as RpcChild;
 		} catch (error) {
-			throw taskStartupError("spawn-failed", asError(error, "Could not spawn OMP RPC worker"));
+			throw new TaskStartupError("spawn-failed", "Could not spawn OMP RPC worker", safeSpawnErrorDiagnostic(error));
 		}
 		const parentSnapshot = await queryProcess(process.pid);
 		const snapshot = await queryProcess(child.pid);
@@ -2886,9 +2919,10 @@ class OmpWorkerFactory implements WorkerFactory {
 			const exitCode = startupError.code === "exited"
 				? await Promise.race([child.exited, Bun.sleep(250).then(() => undefined)])
 				: undefined;
+			const diagnosedError = await worker.startupDiagnostic(startupError, exitCode);
 			await worker.stop();
 			if (options.signal?.aborted) throw startupAbortError(options.signal);
-			throw await worker.startupDiagnostic(startupError, exitCode);
+			throw diagnosedError;
 		}
 	}
 

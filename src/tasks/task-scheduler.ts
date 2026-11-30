@@ -132,6 +132,9 @@ export interface TaskSchedulerDeps {
   readonly stopping: () => boolean;
   /** 该 cwd 是否因 worker 无法确认停止而被 block。 */
   readonly isDirectoryBlocked: (cwd: string) => boolean;
+  /** Unknown dispatches park later work while the service owns recovery of the original task. */
+  readonly isTaskDispatchBlocked?: (taskId: string, cwd: string) => boolean;
+
   /**
    * 绑定行与磁盘会话文件的核对：任务启动前确认它的 cwd。恢复中的任务由服务侧实现只读核对
    * （绑定行不能被改写），任务身份因此必须传进来。
@@ -1689,6 +1692,8 @@ export class TaskScheduler {
         if (this.deps.stopping() || !reconciledCurrent || reconciledCurrent.state !== expectedState) return;
         const cwd = binding?.cwd ?? reconciledCurrent.cwd;
         const commitTask = this.isCommitTask(reconciledCurrent);
+        if (this.deps.isTaskDispatchBlocked?.(taskId, cwd)) return;
+
         if (!commitTask && this.deps.isDirectoryBlocked(cwd)) return;
         const sessionKey = this.sessionKey(target, binding);
         const taskOrder = this.taskOrder(taskId);
@@ -1750,6 +1755,8 @@ export class TaskScheduler {
           lease = undefined;
           continue;
         }
+        if (this.deps.isTaskDispatchBlocked?.(taskId, currentCwd)) return;
+
         if (!commitTask && this.deps.isDirectoryBlocked(currentCwd)) {
           lease.complete();
           lease = undefined;
@@ -1864,6 +1871,7 @@ export class TaskScheduler {
           await blocker.done.catch(() => {});
           continue;
         }
+        if (this.deps.isTaskDispatchBlocked?.(taskId, currentCwd)) return;
 
         // Publish actual cwd and Git-root usage before yielding to another operation.
         const activeUse: ActiveResourceUse = {

@@ -30,7 +30,9 @@ IPC 仅限本机当前用户，受私有状态目录权限及每次运行身份�
 
 运行时单实例用独立 SQLite 锁库的 `BEGIN EXCLUSIVE` 长事务仲裁；锁文件存在与否不代表锁归属。运行时在私有目录保存进程身份、随机握手凭据与 worker 台账，通过 Unix socket 和版本化协议接收 channel 连接。新连接接管时递增运行时内的连接代次并关闭旧连接，旧连接不得继续发控制请求。channel 的 worker ledger 保存 runtime ID，旧行保留 legacy 归属，避免把未知 runtime worker 当作旧式本地进程回收。
 
-runtime worker 台账记录创建意图、进程身份、会话与运行阶段：`spawn-intent → identity-verified → omp-ready → active → stopping → exited-confirmed`；身份不明时为 `unknown` 并保持会话占用。运行时死亡后 stdio 不能按 PID 恢复，须确认旧进程组退出，再使用原有冷恢复。
+运行时协议 v3 区分目标冷恢复的输出身份；v4 增加按 task ID 持久封口。取消时 v4 先封口，等待该任务已进入的创建请求收敛，再停止并确认全部运行；封口跨运行时重启保留，后续对该 task ID 的创建和派发被拒绝，不影响其他任务。v1–v3 不具备此原子保证：可以停止已知运行，但不能仅凭运行列表证明没有竞争创建，取消结果保持未确认。v1 可连接并接管已有运行，但不允许创建新 worker。
+
+runtime worker 台账记录创建意图、进程身份、会话与运行阶段：`spawn-intent → identity-verified → omp-ready → active → stopping → exited-confirmed`；已证明没有创建进程的启动失败记录为 `not-spawned`，身份不明时为 `unknown` 并保持会话占用。运行时死亡后 stdio 不能按 PID 恢复，须确认旧进程组退出，再使用原有冷恢复。
 
 prompt 使用稳定 dispatch ID 和参数摘要；相同 dispatch ID 返回原状态，不重复向 stdin 写入。运行时内的事件序列供重连观察；channel 将 prompt 接受事件写入任务台账。运行时自身退出后，按原有接受状态和进程身份规则进行冷恢复。
 

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, expect, test } from "bun:test";
 import {
+  AgentRuntimeUpgradeRequiredError,
   AgentRuntimeClient,
   connectAgentRuntime,
   ensureAgentRuntime,
@@ -241,6 +242,7 @@ async function withFakeRuntime(
     requestCounts: { dispatch: number; runState: number; createWorker: number; attachWorker: number; watchRun: number },
     controls: FakeRuntimeControls,
   ) => Promise<void>,
+  protocolVersion = AGENT_RUNTIME_PROTOCOL_VERSION,
 ): Promise<void> {
   const tempDir = await mkdtemp(join(tmpdir(), "agent-runtime-client-test-"));
   const socketPath = join(tempDir, "runtime.sock");
@@ -250,7 +252,7 @@ async function withFakeRuntime(
   const processSnapshot = await queryProcess(process.pid);
   if (!processSnapshot) throw new Error("Could not verify test process identity");
   await writeFile(manifestPath, JSON.stringify({
-    protocolVersion: AGENT_RUNTIME_PROTOCOL_VERSION,
+    protocolVersion,
     botUid,
     runtimeId,
     pid: process.pid,
@@ -282,6 +284,7 @@ async function withFakeRuntime(
     manifestPath,
     async connectReplacement() {
       const replacement = await AgentRuntimeClient.connect({
+        protocolVersion,
         socketPath,
         secret,
         botUid,
@@ -393,7 +396,7 @@ async function withFakeRuntime(
         if (!line) continue;
         const frame = JSON.parse(line) as Record<string, unknown>;
         if (!welcomed) {
-          if (frame.kind !== "hello" || frame.version !== AGENT_RUNTIME_PROTOCOL_VERSION || frame.botUid !== botUid || frame.secret !== secret) {
+          if (frame.kind !== "hello" || frame.version !== protocolVersion || frame.botUid !== botUid || frame.secret !== secret) {
             socket.destroy();
             return;
           }
@@ -409,7 +412,7 @@ async function withFakeRuntime(
           previous?.destroy();
           socket.write(`${JSON.stringify({
             kind: "welcome",
-            version: AGENT_RUNTIME_PROTOCOL_VERSION,
+            version: protocolVersion,
             runtimeId,
             pid: process.pid,
             epoch: socketEpoch,
@@ -531,6 +534,7 @@ async function withFakeRuntime(
   let client: AgentRuntimeClient | undefined;
   try {
     client = await AgentRuntimeClient.connect({
+      protocolVersion,
       socketPath,
       secret,
       botUid,
@@ -553,6 +557,42 @@ async function withFakeRuntime(
 
 
 describe("agent runtime channel recovery", () => {
+  test("advertises protocol v4 for goal recovery and task cancellation fencing", () => {
+    expect(AGENT_RUNTIME_PROTOCOL_VERSION).toBe(4);
+  });
+
+  for (const version of [1, 2]) {
+    test(`reconnects to protocol ${version} runtimes and retains worker attachments`, async () => {
+      await withFakeRuntime(async (client, requests, controls) => {
+        expect(client.protocolVersion).toBe(version);
+        const worker = await client.attachWorker({
+          taskId: "task-fake-runtime",
+          runId: "run-fake-runtime",
+          sessionId: "session-run-fake-runtime",
+        });
+        expect(worker.sessionId).toBe("session-run-fake-runtime");
+
+        if (version === 1) {
+          const error = await client.createWorker({
+            taskId: "new-task",
+            runId: "new-run",
+            workerOptions: { cwd: "/tmp", sessionDir: "/tmp" },
+          }).catch(failure => failure);
+          expect(error).toBeInstanceOf(AgentRuntimeUpgradeRequiredError);
+          expect(error).toMatchObject({
+            name: "AgentRuntimeUpgradeRequiredError",
+            code: "runtime-upgrade-required",
+          });
+        }
+        expect(requests.createWorker).toBe(0);
+
+        controls.dropCurrent();
+        expect(await client.listWorkers()).toHaveLength(1);
+        expect(controls.attachCount("task-fake-runtime", "run-fake-runtime")).toBe(2);
+      }, version);
+    });
+  }
+
   test("fails closed when the persisted runtime process identity is unknown", async () => {
     await withRuntime("normal", async harness => {
       const path = await manifestPath(harness.stateDir);
@@ -633,6 +673,26 @@ describe("agent runtime channel recovery", () => {
         runId: "run-crash",
         sessionId: worker.sessionId,
       })).rejects.toThrow(/exited|identity|unverified/i);
+    });
+  });
+
+  test("records the confirmed signal when an OMP worker exits during a dispatch", async () => {
+    await withRuntime("normal", async harness => {
+      const worker = await harness.client.createWorker({
+        taskId: "task-signal-crash",
+        runId: "run-signal-crash",
+        workerOptions: harness.workerOptions(),
+      });
+      const dispatchId = "signal-crash-prompt";
+      await worker.dispatch({ dispatchId, kind: "prompt", text: "exit by signal" });
+      const terminalPromise = worker.watchRun(dispatchId, 0, () => {});
+      if (!worker.process) throw new Error("fixture worker process was not verified");
+      process.kill(worker.process.pid, "SIGTERM");
+
+      const terminal = await terminalPromise;
+      expect(terminal.state).toBe("failed");
+      expect(terminal.error).toContain("终止信号 SIGTERM");
+      expect(terminal.error).not.toContain("退出码");
     });
   });
 

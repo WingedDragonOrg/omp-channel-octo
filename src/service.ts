@@ -61,8 +61,8 @@ import { ChatAuthorization } from "./inbound/chat-authorization.ts";
 import { createChatGrantDesk, type ChatGrantDesk } from "./inbound/chat-grants.ts";
 import { acquireBotLock, assertBotLockFree, type LockHandle } from "./runtime/bot-lock.ts";
 import { openTrackedCommit, openTrackedWorker, openTrackedAgentWorker, type TrackedAgentWorker, type TrackedCommit, type TrackedWorker, type WorkerSession } from "./runtime/worker-lease.ts";
-import { ensureAgentRuntime, type AgentRuntimeWorker, type EnsureAgentRuntimeResult } from "./runtime/agent-runtime.ts";
-import type { AgentRuntimeWorkerSnapshot } from "./runtime/agent-runtime-protocol.ts";
+import { AgentRuntimeUpgradeRequiredError, ensureAgentRuntime, type AgentRuntimeWorker, type EnsureAgentRuntimeResult } from "./runtime/agent-runtime.ts";
+import { AGENT_RUNTIME_PROTOCOL_VERSION, AGENT_RUNTIME_TASK_SEAL_PROTOCOL_VERSION, type AgentRuntimeWorkerSnapshot } from "./runtime/agent-runtime-protocol.ts";
 import { LoopController, type LoopDeliveryOutcome } from "./loop/controller.ts";
 import type { LoopBinding, LoopInput, LoopTaskKey, LoopTaskRoute, LoopTaskRouteEndingReason } from "./loop/types.ts";
 import { renderLoopInput } from "./loop/render.ts";
@@ -311,6 +311,8 @@ type RuntimeTask = {
   cwd: string;
   lease?: TrackedWorker | TrackedAgentWorker;
   workerOpening?: Promise<void>;
+  cancelConfirmation?: Promise<boolean>;
+
   cancelRequested: boolean;
   cancelController: AbortController;
   cancelReplySent: boolean;
@@ -612,6 +614,15 @@ class CoreService implements ChannelService {
   /** Persisted started rows retained for exact runtime reattachment, including fail-closed unknowns. */
   private readonly hotTaskRecoveries = new Map<string, HotTaskRecovery>();
   private readonly hotTaskSnapshots = new Map<string, AgentRuntimeWorkerSnapshot>();
+  /** 未确认派发按 run/dispatch 身份保留范围；只有对应派发得到确证后才解除。 */
+  private readonly unknownDispatchScopes = new Map<string, {
+    cwd: string;
+    target: ChatTarget;
+    dispatches: Set<string>;
+  }>();
+  /** Accepted cold goal recoveries are held in FIFO until a capable runtime is installed. */
+  private readonly deferredRuntimeRecoveries = new Set<string>();
+
   /**
    * 恢复任务先占调度序、后执行所等的启动门：`start()` 接线全部成功才放行，失败即拒绝，
    * 已排定的恢复任务随之放弃（行留在 queued，下一次进程再试）。
@@ -727,6 +738,8 @@ class CoreService implements ChannelService {
       botUid: () => this.bot?.uid,
       stopping: () => this.stopping,
       isDirectoryBlocked: cwd => this.isWorkspaceDirectoryBlocked(cwd),
+      isTaskDispatchBlocked: (taskId, cwd) => this.isUnknownDispatchTaskBlocked(taskId, cwd),
+
       reconcileBinding: (taskId, target, binding) =>
         this.reconcileTaskBinding(taskId, target, binding),
       repositoryRoot: cwd => this.repositoryRoot(cwd),
@@ -1137,6 +1150,9 @@ class CoreService implements ChannelService {
       this.runtimeWorkersByTask.clear();
       this.hotTaskRecoveries.clear();
       this.hotTaskSnapshots.clear();
+      this.unknownDispatchScopes.clear();
+      this.deferredRuntimeRecoveries.clear();
+
       if (this.options.agentRuntime !== undefined) {
         const cliEnv = cliCredentials?.env();
         const runtime = await ensureAgentRuntime({
@@ -1167,6 +1183,25 @@ class CoreService implements ChannelService {
           const workers = this.runtimeWorkersByTask.get(snapshot.taskId) ?? [];
           workers.push(snapshot);
           this.runtimeWorkersByTask.set(snapshot.taskId, workers);
+          if (snapshot.dispatches.some(dispatch => dispatch.state === "unknown")
+            && snapshot.botUid === identity.uid
+            && snapshot.runtimeId === runtime.handle.runtimeId) {
+            const task = this.store.getTask(snapshot.taskId);
+            if (task !== null && task.botUid === identity.uid) {
+              for (const dispatch of snapshot.dispatches) {
+                if (dispatch.state === "unknown") {
+                  this.rememberUnknownRuntimeDispatch(
+                    task.id,
+                    task.cwd,
+                    taskTarget(task),
+                    snapshot.runId,
+                    dispatch.dispatchId,
+                  );
+                }
+              }
+            }
+          }
+
         }
       }
       const protectedIngressSpool = new Set([
@@ -1333,10 +1368,99 @@ class CoreService implements ChannelService {
       // attachable; every other runtime-owned row remains started and blocks its resources.
       const hotTaskIds = new Set<string>();
       const currentRuntimeId = this.agentRuntime?.handle.runtimeId;
+      const confirmedTerminalHistories = new Set<string>();
+      const confirmedResumableHistories = new Set<string>();
+      const confirmedStartupFailures: { taskId: string; cwd: string; row: string; notice: string }[] = [];
       // A channel SIGKILL can land after runtime createWorker succeeds but before SQLite records
       // its process. Recover those rows from the runtime's authenticated snapshot, never by probing
       // an unowned PID with the channel factory.
       for (const snapshots of this.runtimeWorkersByTask.values()) {
+        if (snapshots.length > 1) {
+          const task = this.store.getTask(snapshots[0]!.taskId);
+          const ledger = task === null ? null : this.store.getWorkerLedgerForTask(task.id);
+          const live = snapshots.filter(snapshot => snapshot.stage === "omp-ready" || snapshot.stage === "active");
+          const uniqueRuns = new Set(snapshots.map(snapshot => snapshot.runId)).size === snapshots.length;
+          const matchesLedger = (snapshot: AgentRuntimeWorkerSnapshot): boolean =>
+            ledger !== null
+            && snapshot.botUid === ledger.botUid
+            && (ledger.runtimeId === null || snapshot.runtimeId === ledger.runtimeId)
+            && snapshot.sessionId === ledger.sessionId
+            && (ledger.sessionFile === null || snapshot.sessionFile === ledger.sessionFile)
+            && snapshot.process !== null
+            && snapshot.process.pid === ledger.pid
+            && snapshot.process.pgid === ledger.pgid
+            && snapshot.process.identity === ledger.identity
+            && snapshot.process.cwd === ledger.cwd;
+          const ledgerConfirmed = ledger === null || ledger.state === "stopped" || snapshots.some(matchesLedger);
+          const identityConfirmed = snapshots.every(snapshot =>
+            snapshot.botUid === identity.uid
+            && snapshot.runtimeId === currentRuntimeId
+            && (snapshot.process === null || snapshot.process.cwd === task?.cwd)
+            && (task === null || snapshot.sessionId === task.sessionId));
+          const dispatchIdsConfirmed = task !== null
+            && snapshots.every(snapshot => snapshot.dispatches.every(dispatch => dispatch.dispatchId === task.id));
+          const terminalHistory = task !== null
+            && task.state !== "running" && task.state !== "queued"
+            && uniqueRuns && ledgerConfirmed && identityConfirmed && dispatchIdsConfirmed
+            && !this.store.hasUnconfirmedTaskPrompt(task.id)
+            && snapshots.every(snapshot =>
+              (snapshot.stage === "exited-confirmed" || snapshot.stage === "not-spawned")
+              && snapshot.dispatches.every(dispatch => dispatch.state !== "active" && dispatch.state !== "unknown"));
+          if (terminalHistory && task !== null) {
+            confirmedTerminalHistories.add(task.id);
+            continue;
+          }
+          const binding = task === null ? null : this.store.getBinding(identity.uid, taskTarget(task));
+          const taskCanResume = task !== null && task.state === "running"
+            && (this.store.isTaskResuming(task.id)
+              || this.store.isGoalTaskResuming(task.id)
+              || this.store.hasTaskStopIntent(task.id));
+          const resumableHistory = taskCanResume && uniqueRuns && ledgerConfirmed && identityConfirmed
+            && dispatchIdsConfirmed && live.length <= 1
+            && (ledger === null || live.length === 0 && ledgerConfirmed
+              || ledger.state !== "stopped" && live.length === 1 && matchesLedger(live[0]!))
+            && binding?.sessionId === task.sessionId
+            && binding.sessionFile !== null
+            && binding.cwd === task.cwd
+            && snapshots.every(snapshot =>
+              snapshot.sessionId === task!.sessionId && snapshot.sessionFile === binding.sessionFile)
+            && snapshots.every(snapshot =>
+              snapshot.stage === "exited-confirmed" || snapshot.stage === "not-spawned"
+              || snapshot.stage === "omp-ready" || snapshot.stage === "active");
+          if (resumableHistory && task !== null) {
+            confirmedResumableHistories.add(task.id);
+            if (live.length === 1) {
+              const snapshot = live[0]!;
+              hotTaskIds.add(task.id);
+              this.hotTaskSnapshots.set(task.id, snapshot);
+              if (snapshot.process !== null) {
+                try {
+                  this.store.recordWorker({
+                    id: task.id,
+                    botUid: identity.uid,
+                    sessionId: snapshot.sessionId,
+                    sessionFile: snapshot.sessionFile,
+                    ...snapshot.process,
+                    moveTargetCwd: null,
+                    runtimeId: snapshot.runtimeId,
+                    state: "running",
+                  });
+                } catch {
+                  this.blockedDirectories.add(task.cwd);
+                  this.blockedDirectories.add(snapshot.process.cwd);
+                }
+              }
+            }
+            continue;
+          }
+          if (task?.state === "running") hotTaskIds.add(task.id);
+          if (task !== null) this.blockedDirectories.add(task.cwd);
+          for (const snapshot of snapshots) {
+            if (snapshot.process !== null) this.blockedDirectories.add(snapshot.process.cwd);
+            else if (snapshot.startupCwd !== undefined) this.blockedDirectories.add(snapshot.startupCwd);
+          }
+          continue;
+        }
         if (this.agentRuntime?.client.protocolVersion === 1 && snapshots.some(snapshot =>
           snapshot.stage === "exited-confirmed" && snapshot.activeDispatchId === null && snapshot.dispatches.length === 0)) {
           const task = this.store.getTask(snapshots[0]!.taskId);
@@ -1348,13 +1472,83 @@ class CoreService implements ChannelService {
         }
         for (const snapshot of snapshots) {
           let task = this.store.getTask(snapshot.taskId);
+          if (snapshot.botUid !== identity.uid || snapshot.runtimeId !== currentRuntimeId) {
+            if (task?.state === "running") hotTaskIds.add(task.id);
+            if (task !== null) this.blockedDirectories.add(task.cwd);
+            if (snapshot.process !== null) this.blockedDirectories.add(snapshot.process.cwd);
+            else if (snapshot.startupCwd !== undefined) this.blockedDirectories.add(snapshot.startupCwd);
+            continue;
+          }
+          if (snapshot.dispatches.some(dispatch => dispatch.state === "unknown" && dispatch.dispatchId !== task?.id)) {
+            if (task?.state === "running") hotTaskIds.add(task.id);
+            if (task !== null) this.blockedDirectories.add(task.cwd);
+            if (snapshot.process !== null) this.blockedDirectories.add(snapshot.process.cwd);
+            continue;
+          }
+          const noDispatch = snapshot.activeDispatchId === null && snapshot.dispatches.length === 0;
+          const startupFailureProven = snapshots.length === 1
+            && task !== null
+            && (task.state === "queued" || task.state === "running")
+            && (snapshot.sessionId === task.sessionId || snapshot.sessionId === "")
+            && snapshot.startupFailure !== undefined
+            && noDispatch
+            && !this.store.hasUnstoppedWorkerForTask(task.id)
+            && ((snapshot.stage === "not-spawned" && snapshot.process === null && snapshot.startupCwd === task.cwd)
+              || (snapshot.stage === "exited-confirmed" && snapshot.process?.cwd === task.cwd));
+          if (startupFailureProven && task !== null && snapshot.startupFailure !== undefined) {
+            if (snapshot.startupFenced !== true) {
+              const runtime = this.agentRuntime;
+              if (runtime === undefined
+                || runtime.client.protocolVersion < AGENT_RUNTIME_TASK_SEAL_PROTOCOL_VERSION) {
+                hotTaskIds.add(task.id);
+                this.blockedDirectories.add(task.cwd);
+                continue;
+              }
+              const seal = await runtime.client.sealTask(task.id).catch(() => null);
+              const sealedWorker = seal?.workers.length === 1 ? seal.workers[0] : undefined;
+              const sameProcess = sealedWorker !== undefined && (snapshot.process === null
+                ? sealedWorker.process === null && sealedWorker.startupCwd === snapshot.startupCwd
+                : sealedWorker.process !== null
+                  && sealedWorker.process.pid === snapshot.process.pid
+                  && sealedWorker.process.pgid === snapshot.process.pgid
+                  && sealedWorker.process.identity === snapshot.process.identity
+                  && sealedWorker.process.cwd === snapshot.process.cwd);
+              if (seal === null
+                || seal.taskId !== task.id
+                || sealedWorker === undefined
+                || sealedWorker.botUid !== identity.uid
+                || sealedWorker.taskId !== task.id
+                || sealedWorker.runId !== snapshot.runId
+                || sealedWorker.runtimeId !== currentRuntimeId
+                || sealedWorker.sessionId !== snapshot.sessionId
+                || sealedWorker.sessionFile !== snapshot.sessionFile
+                || sealedWorker.startupFailure?.code !== snapshot.startupFailure.code
+                || (sealedWorker.stage !== "exited-confirmed" && sealedWorker.stage !== "not-spawned")
+                || !sameProcess) {
+                hotTaskIds.add(task.id);
+                this.blockedDirectories.add(task.cwd);
+                continue;
+              }
+            }
+            const failure = classifyStartupFailure(
+              new TaskStartupError(snapshot.startupFailure.code, "OMP worker startup failed", snapshot.startupFailure.diagnostic),
+              "startup",
+            );
+            confirmedStartupFailures.push({
+              taskId: task.id,
+              cwd: task.cwd,
+              row: failure.row,
+              notice: failure.notice,
+            });
+            continue;
+          }
           if (snapshot.stage === "exited-confirmed" && !snapshot.startupFenced) continue;
           if ((snapshot.stage === "not-spawned" || snapshot.stage === "exited-confirmed")
             && snapshot.startupFenced && snapshot.botUid === identity.uid
             && snapshot.runtimeId === currentRuntimeId && task !== null
             && (task.state === "failed" || task.state === "completed" || task.state === "cancelled" || task.state === "interrupted")
             && snapshot.startupCwd === task.cwd && snapshot.activeDispatchId === null
-            && snapshot.dispatches.length === 0 && !this.store.hasWorkerLedger(task.id)
+            && snapshot.dispatches.length === 0 && !this.store.hasUnstoppedWorkerForTask(task.id)
             && snapshots.length === 1) continue;
           if (task === null) {
             if (snapshot.process !== null) this.blockedDirectories.add(snapshot.process.cwd);
@@ -1465,11 +1659,33 @@ class CoreService implements ChannelService {
           }
         }
       }
+      if (this.agentRuntime !== undefined) {
+        for (const task of this.store.listTasksWithCancelIntent(identity.uid)) {
+          hotTaskIds.add(task.id);
+          const runtimeId = this.agentRuntime.handle.runtimeId;
+          const snapshot = (this.runtimeWorkersByTask.get(task.id) ?? []).find(worker =>
+            worker.botUid === identity.uid
+            && worker.taskId === task.id
+            && worker.runtimeId === runtimeId
+            && worker.sessionId === task.sessionId);
+          if (snapshot !== undefined) this.hotTaskSnapshots.set(task.id, snapshot);
+        }
+      }
+
       for (const ledger of this.store.listWorkerLedger(identity.uid)) {
         if (recoveredAutoCommitWorkerIds.has(ledger.id)) continue;
         const snapshots = this.runtimeWorkersByTask.get(ledger.id) ?? [];
+        if (snapshots.length > 1
+          && !confirmedTerminalHistories.has(ledger.id)
+          && !confirmedResumableHistories.has(ledger.id)) {
+          this.blockedDirectories.add(ledger.cwd);
+          if (ledger.moveTargetCwd !== null) this.blockedDirectories.add(ledger.moveTargetCwd);
+          continue;
+        }
         const exactSnapshots = snapshots.filter(snapshot =>
-          snapshot.sessionId === ledger.sessionId
+          snapshot.botUid === identity.uid
+          && (ledger.runtimeId === null || snapshot.runtimeId === ledger.runtimeId)
+          && snapshot.sessionId === ledger.sessionId
           && (ledger.sessionFile === null || snapshot.sessionFile === ledger.sessionFile)
           && snapshot.process !== null
           && snapshot.process.pid === ledger.pid
@@ -1479,7 +1695,9 @@ class CoreService implements ChannelService {
         const exactLive = exactSnapshots.filter(snapshot =>
           snapshot.stage === "omp-ready" || snapshot.stage === "active");
         const taskHasUnresolvedRuntimeWorker = snapshots.some(snapshot =>
-          snapshot.stage !== "exited-confirmed");
+          snapshot.botUid === identity.uid
+          && (ledger.runtimeId === null || snapshot.runtimeId === ledger.runtimeId)
+          && snapshot.stage !== "exited-confirmed");
         let stopped = ledger.state === "stopped";
         let runtimeOwned = ledger.runtimeId !== null;
         let attachable: AgentRuntimeWorkerSnapshot | undefined;
@@ -1569,6 +1787,24 @@ class CoreService implements ChannelService {
           }
         }
       }
+      for (const failure of confirmedStartupFailures) {
+        const settled = this.store.settleUndispatchedStartupFailure(
+          identity.uid,
+          failure.taskId,
+          failure.cwd,
+          failure.row,
+          failure.notice,
+        );
+        if (!settled) {
+          const task = this.store.getTask(failure.taskId);
+          if (task?.state === "running" && this.store.hasTaskStopIntent(task.id)) continue;
+          if (task?.state === "running") hotTaskIds.add(task.id);
+          this.blockedDirectories.add(failure.cwd);
+          continue;
+        }
+        this.scheduler.notifyTaskTerminal(failure.taskId);
+        await this.notifyThreadOutcome(failure.taskId);
+      }
       for (const review of this.store.listRecoverableReviewJobs(identity.uid)) {
         const ledger = this.store.getWorkerLedger(identity.uid, review.id);
         const processConfirmed = ledger === null || ledger.state === "stopped";
@@ -1642,10 +1878,6 @@ class CoreService implements ChannelService {
           continue;
         }
         const snapshot = this.hotTaskSnapshots.get(task.id);
-        if (snapshot === undefined) {
-          this.blockedDirectories.add(task.cwd);
-          continue;
-        }
         await this.stopHotTaskForIntent(task, task.stopIntent, snapshot);
       }
       // Rebuild scheduler leases for remaining hot and cold work in their shared durable order.
@@ -4914,6 +5146,48 @@ class CoreService implements ChannelService {
     }
     return false;
   }
+  private hasUnknownDispatchScope(cwd: string, target: ChatTarget): boolean {
+    for (const scope of this.unknownDispatchScopes.values()) {
+      if (targetKey(scope.target) === targetKey(target) || resourcePathsRelated(cwd, scope.cwd)) return true;
+    }
+    return false;
+  }
+  private rememberUnknownRuntimeDispatch(
+    taskId: string,
+    cwd: string,
+    target: ChatTarget,
+    runId: string,
+    dispatchId: string | null,
+  ): void {
+    const scope = this.unknownDispatchScopes.get(taskId);
+    const identity = `${runId}\0${dispatchId ?? ""}`;
+    if (scope !== undefined) {
+      scope.dispatches.add(identity);
+      return;
+    }
+    this.unknownDispatchScopes.set(taskId, { cwd, target, dispatches: new Set([identity]) });
+  }
+
+  private resolveUnknownRuntimeDispatch(taskId: string, runId: string, dispatchId: string): void {
+    const scope = this.unknownDispatchScopes.get(taskId);
+    if (scope === undefined) return;
+    scope.dispatches.delete(`${runId}\0${dispatchId}`);
+    if (scope.dispatches.size === 0) this.unknownDispatchScopes.delete(taskId);
+  }
+
+  private isUnknownDispatchTaskBlocked(taskId: string, cwd: string): boolean {
+    const task = this.store.getTask(taskId);
+    if (task === null) return false;
+    const target = taskTarget(task);
+    for (const [ownerTaskId, scope] of this.unknownDispatchScopes) {
+      if (targetKey(scope.target) !== targetKey(target) && !resourcePathsRelated(cwd, scope.cwd)) continue;
+      if (ownerTaskId === taskId
+        && (this.store.isTaskResuming(taskId) || this.store.isGoalTaskResuming(taskId))) continue;
+      return true;
+    }
+    return false;
+  }
+
 
   private async isRepositoryBlocked(root: string): Promise<boolean> {
     if (this.isWorkspaceDirectoryBlocked(root)) return true;
@@ -5142,7 +5416,9 @@ class CoreService implements ChannelService {
       && !runtime.cancelRequested
       && runtime.stopCause !== "question"
       && !runtime.suspended
+      && !this.hasUnknownDispatchScope(runtime.cwd, runtime.target)
       && !this.stopping;
+
   }
 
   private async deliverSteer(
@@ -5356,7 +5632,8 @@ class CoreService implements ChannelService {
     if (!skipWorkspaceRefusal && await this.refuseIncompleteThreadWorkspace(message, !systemInput)) return true;
     if (this.store.getChatMode(this.bot!.uid, message) !== "steer") return false;
     const runtime = this.runningRuntime(message);
-    if (!runtime || runtime.stopCause === "question") return false;
+    if (!runtime || runtime.stopCause === "question" || this.hasUnknownDispatchScope(runtime.cwd, runtime.target)) return false;
+
     if (deliveryGuard && !deliveryGuard()) return false;
     if (await this.scheduler.hasPendingCommandReservation(message, runtime.cwd)) return false;
     const claim = this.commandClaim(message, "steer");
@@ -7901,6 +8178,10 @@ class CoreService implements ChannelService {
       );
       return;
     }
+    if (this.hasUnknownDispatchScope(binding.cwd, message)) {
+      await this.outbox.enqueueText(message, "原任务的运行状态尚未确认；此聊天或工作区的提交操作不会启动。", null);
+      return;
+    }
     const scheduleOrder = ingressJobId === undefined
       ? undefined
       : this.store.getIngressJob(ingressJobId)?.scheduleOrder;
@@ -8422,6 +8703,7 @@ class CoreService implements ChannelService {
       || (durableCancellation?.cancelledIngressJobIds.length ?? 0) > 0
       || (durableCancellation?.stoppedTaskIds.length ?? 0) > 0;
     let commitStopUnconfirmed = false;
+    let runtimeCancelUnconfirmed = false;
     let completedCommit: CommitOperation | undefined;
     if (durableCancellation === null) {
       for (const taskId of queued) this.questions.cancelForTask(taskId, "cancelled");
@@ -8441,26 +8723,12 @@ class CoreService implements ChannelService {
       throw new Error("cancel dispatch intent could not be persisted");
     }
     for (const runtime of runtimeTasks) {
-      active = true;
       runtime.cancelRequested = true;
       runtime.closing = true;
       runtime.cancelController.abort(new Error("task cancelled"));
       runtime.stopText?.();
       runtime.stopActivity?.();
       runtime.cancelReplySent = true;
-      if (runtime.lease) {
-        const lease = runtime.lease;
-        void (async () => {
-          if (runtime.btwOperations.size > 0) {
-            await Promise.allSettled([...runtime.btwOperations]);
-          }
-          if (runtime.steerCallInFlight) {
-            await lease.worker.abortTurn().catch(() => {});
-            await runtime.steerSerial;
-          }
-          await lease.close().catch(() => false);
-        })();
-      }
       this.questions.rejectForTask(runtime.taskId, new Error("task cancelled"));
     }
     if (ingressCommands !== undefined) await Promise.allSettled([...ingressCommands]);
@@ -8483,7 +8751,32 @@ class CoreService implements ChannelService {
         completedCommit = commitOperation;
       }
     }
-    for (const runtime of runtimeTasks) this.store.markCancelled(runtime.taskId);
+    const runtimeTaskIds = new Set(runtimeTasks.map(runtime => runtime.taskId));
+    for (const runtime of runtimeTasks) {
+      if (runtime.btwOperations.size > 0) {
+        await Promise.allSettled([...runtime.btwOperations]);
+      }
+      if (runtime.steerCallInFlight && runtime.lease) {
+        await runtime.lease.worker.abortTurn().catch(() => {});
+        await runtime.steerSerial;
+      }
+      if (await this.confirmRuntimeTaskCancellation(runtime)) {
+        this.store.markCancelled(runtime.taskId);
+      } else {
+        runtime.suspended = true;
+        runtimeCancelUnconfirmed = true;
+        this.blockedDirectories.add(runtime.cwd);
+      }
+    }
+    if (activeTask !== null && !runtimeTaskIds.has(activeTask.id) && this.agentRuntime !== undefined) {
+      const snapshot = this.hotTaskSnapshots.get(activeTask.id);
+      const stopped = await this.stopRuntimeSnapshot(activeTask, snapshot);
+      if (stopped) this.store.markCancelled(activeTask.id);
+      else {
+        runtimeCancelUnconfirmed = true;
+        this.blockedDirectories.add(activeTask.cwd);
+      }
+    }
     if (btwOperation) await btwOperation.done.catch(() => {});
     if (tanInbound.length > 0) await tanInboundSettled;
     if (cancelledTanOperations.length > 0) await tanDispatchSettled;
@@ -8571,6 +8864,14 @@ class CoreService implements ChannelService {
       && operation.status === "unknown"
     );
     const sessionCompleted = sessionJobIds.some(id => this.store.getIngressJob(id)?.state === "handed-off");
+    if (runtimeCancelUnconfirmed) {
+      await this.outbox.enqueueText(
+        target,
+        "运行中的任务尚未确认停止；任务保持未结算，相关工作区继续受保护。",
+        null,
+      );
+      return;
+    }
     const response = commitStopUnconfirmed || unknownHostOperation || unknownIngressOperation
       ? "无法确认受管操作已完成或停止；结果保持未知且不会自动重放，请先核对状态。"
       : sessionStopRequested && sessionStopUnconfirmed
@@ -12665,50 +12966,211 @@ class CoreService implements ChannelService {
     }
   }
 
+  private async stopUniqueRuntimeWorker(
+    task: TaskRecord,
+    snapshot: AgentRuntimeWorkerSnapshot | undefined,
+    stopWorker: () => Promise<boolean>,
+  ): Promise<boolean> {
+    const runtime = this.agentRuntime;
+    const observedCwds = new Set([task.cwd]);
+    const observeCwd = (worker: AgentRuntimeWorkerSnapshot): void => {
+      if (worker.process !== null) observedCwds.add(worker.process.cwd);
+      else if (worker.startupCwd !== undefined) observedCwds.add(worker.startupCwd);
+    };
+    if (snapshot !== undefined) observeCwd(snapshot);
+    const block = (): void => {
+      for (const cwd of observedCwds) this.blockedDirectories.add(cwd);
+    };
+    if (runtime === undefined
+      || (snapshot !== undefined
+        && (snapshot.botUid !== task.botUid
+          || snapshot.taskId !== task.id
+          || snapshot.runtimeId !== runtime.handle.runtimeId
+          || snapshot.sessionId !== task.sessionId
+          || (snapshot.process !== null && snapshot.process.cwd !== task.cwd)
+          || (snapshot.process === null && snapshot.startupCwd !== task.cwd)))) {
+      block();
+      return false;
+    }
+    const matchesRun = (candidate: AgentRuntimeWorkerSnapshot): boolean =>
+      snapshot !== undefined
+      && candidate.botUid === snapshot.botUid
+      && candidate.taskId === snapshot.taskId
+      && candidate.runId === snapshot.runId
+      && candidate.runtimeId === snapshot.runtimeId
+      && candidate.sessionId === snapshot.sessionId
+      && (snapshot.process === null
+        ? candidate.process === null
+        : candidate.process !== null
+          && candidate.process.pid === snapshot.process.pid
+          && candidate.process.pgid === snapshot.process.pgid
+          && candidate.process.identity === snapshot.process.identity
+          && candidate.process.cwd === snapshot.process.cwd);
+
+    if (runtime.client.protocolVersion < AGENT_RUNTIME_TASK_SEAL_PROTOCOL_VERSION) {
+      if (snapshot !== undefined && snapshot.stage !== "exited-confirmed" && snapshot.stage !== "not-spawned") {
+        await stopWorker().catch(() => false);
+      }
+      try {
+        (await runtime.client.listWorkers()).filter(worker => worker.taskId === task.id).forEach(observeCwd);
+      } catch {
+        // Protocols without the task fence cannot prove that no competing create is in flight.
+      }
+      block();
+      return false;
+    }
+    try {
+      const seal = await runtime.client.sealTask(task.id);
+      for (const worker of seal.workers) observeCwd(worker);
+      if (seal.taskId !== task.id
+        || seal.workers.some(worker =>
+          worker.botUid !== task.botUid
+          || worker.taskId !== task.id
+          || worker.runtimeId !== runtime.handle.runtimeId
+          || (worker.stage !== "exited-confirmed" && worker.stage !== "not-spawned"))
+        || (snapshot !== undefined && !seal.workers.some(matchesRun))) {
+        block();
+        return false;
+      }
+      if (this.store.getWorkerLedger(task.botUid, task.id) !== null) this.store.markWorkerStopped(task.id);
+      return true;
+    } catch {
+      if (snapshot !== undefined && snapshot.stage !== "exited-confirmed" && snapshot.stage !== "not-spawned") {
+        await stopWorker().catch(() => false);
+      }
+      try {
+        (await runtime.client.listWorkers()).filter(worker => worker.taskId === task.id).forEach(observeCwd);
+      } catch {
+        // A missing post-seal observation cannot settle the cancellation.
+      }
+      block();
+      return false;
+    }
+  }
+
+  private async stopRuntimeSnapshot(
+    task: TaskRecord,
+    snapshot?: AgentRuntimeWorkerSnapshot,
+    abortTurn = false,
+  ): Promise<boolean> {
+    const runtime = this.agentRuntime;
+    if (runtime === undefined) {
+      this.blockedDirectories.add(task.cwd);
+      return false;
+    }
+    if (snapshot === undefined) {
+      return this.stopUniqueRuntimeWorker(task, undefined, async () => false);
+    }
+    return this.stopUniqueRuntimeWorker(task, snapshot, async () => {
+      const worker = await runtime.client.attachWorker({
+        taskId: task.id,
+        runId: snapshot.runId,
+        sessionId: snapshot.sessionId,
+      });
+      if (worker.snapshot.taskId !== task.id
+        || worker.snapshot.runId !== snapshot.runId
+        || worker.snapshot.runtimeId !== runtime.handle.runtimeId
+        || worker.snapshot.sessionId !== task.sessionId) return false;
+      if (abortTurn) await worker.abortTurn().catch(() => {});
+      return worker.stop();
+    });
+  }
+
+  private async confirmRuntimeTaskCancellation(runtime: RuntimeTask): Promise<boolean> {
+    if (runtime.cancelConfirmation !== undefined) return runtime.cancelConfirmation;
+    const confirmation = this.stopRuntimeTaskForCancellation(runtime);
+    runtime.cancelConfirmation = confirmation;
+    return confirmation;
+  }
+
+  private async stopRuntimeTaskForCancellation(runtime: RuntimeTask): Promise<boolean> {
+    let lease = runtime.lease;
+    if (lease === undefined && this.agentRuntime !== undefined) {
+      const task = this.store.getTask(runtime.taskId);
+      const snapshot = this.hotTaskSnapshots.get(runtime.taskId);
+      if (task === null) {
+        this.blockedDirectories.add(runtime.cwd);
+        return false;
+      }
+      if (this.agentRuntime.client.protocolVersion >= AGENT_RUNTIME_TASK_SEAL_PROTOCOL_VERSION
+        || snapshot !== undefined
+        || runtime.workerOpening === undefined) {
+        return this.stopRuntimeSnapshot(task, snapshot);
+      }
+      this.blockedDirectories.add(runtime.cwd);
+      void runtime.workerOpening.then(async () => {
+        const lateTask = this.store.getTask(runtime.taskId);
+        if (lateTask === null) return;
+        const openedLease = runtime.lease;
+        if (openedLease === undefined || !("snapshot" in openedLease)) return;
+        await this.stopRuntimeSnapshot(lateTask, openedLease.snapshot);
+      }).catch(() => {});
+      return false;
+    }
+    await runtime.workerOpening?.catch(() => {});
+    lease = runtime.lease;
+    if (lease === undefined) {
+      const task = this.store.getTask(runtime.taskId);
+      const snapshot = this.hotTaskSnapshots.get(runtime.taskId);
+      if (task === null) {
+        this.blockedDirectories.add(runtime.cwd);
+        return false;
+      }
+      if (this.agentRuntime !== undefined) return this.stopRuntimeSnapshot(task, snapshot);
+      if (snapshot !== undefined) {
+        this.blockedDirectories.add(runtime.cwd);
+        return false;
+      }
+      return true;
+    }
+    if (!("snapshot" in lease)) {
+      const stopped = await lease.close().catch(() => false);
+      if (!stopped) this.blockedDirectories.add(runtime.cwd);
+      return stopped;
+    }
+    const task = this.store.getTask(runtime.taskId);
+    if (task === null) {
+      this.blockedDirectories.add(runtime.cwd);
+      await (lease.worker as AgentRuntimeWorker).stop().catch(() => false);
+      return false;
+    }
+    return this.stopUniqueRuntimeWorker(
+      task,
+      lease.snapshot,
+      () => (lease.worker as AgentRuntimeWorker).stop(),
+    );
+  }
+
+  private async settleRuntimeCancellation(runtime: RuntimeTask, progress?: TaskProgress): Promise<boolean> {
+    const stopped = await this.confirmRuntimeTaskCancellation(runtime);
+    if (!stopped) {
+      runtime.suspended = true;
+      this.blockedDirectories.add(runtime.cwd);
+      return false;
+    }
+    this.store.markCancelled(runtime.taskId);
+    this.unknownDispatchScopes.delete(runtime.taskId);
+
+    progress?.finish("cancelled");
+    await this.sendCancelledIfNeeded(runtime);
+    return true;
+  }
+
   private async stopHotTaskForIntent(
     task: TaskRecord,
     stopIntent: TaskStopIntent,
-    snapshot: AgentRuntimeWorkerSnapshot,
-  ): Promise<void> {
+    snapshot?: AgentRuntimeWorkerSnapshot,
+  ): Promise<boolean> {
+    if (snapshot === undefined && stopIntent !== "cancel") {
+      this.blockedDirectories.add(task.cwd);
+      return false;
+    }
+    const stopped = await this.stopRuntimeSnapshot(task, snapshot, stopIntent !== "cancel");
+    if (!stopped) {
+      this.blockedDirectories.add(task.cwd);
+      return false;
+    }
     const target = taskTarget(task);
-    const processInfo = snapshot.process;
-    const runtime = this.agentRuntime;
-    if (
-      runtime === undefined
-      || snapshot.botUid !== task.botUid
-      || snapshot.taskId !== task.id
-      || snapshot.runtimeId !== runtime.handle.runtimeId
-      || snapshot.sessionId !== task.sessionId
-      || processInfo === null
-      || processInfo.cwd !== task.cwd
-      || (snapshot.stage !== "omp-ready" && snapshot.stage !== "active")
-    ) {
-      this.blockedDirectories.add(task.cwd);
-      if (processInfo !== null) this.blockedDirectories.add(processInfo.cwd);
-      return;
-    }
-    let lease: TrackedAgentWorker;
-    try {
-      lease = await openTrackedAgentWorker({
-        client: runtime.client,
-        runtimeId: runtime.handle.runtimeId,
-        botUid: task.botUid,
-        taskId: task.id,
-        runId: snapshot.runId,
-        worker: { kind: "attach", sessionId: snapshot.sessionId },
-        store: this.store,
-        blockDirectory: cwd => this.blockedDirectories.add(cwd),
-      });
-    } catch (error) {
-      console.error(`[task recovery] 无法 attach 持久停止意图 task=${task.id}: ${safeErrorMessage(error, "runtime attach failed")}`);
-      this.blockedDirectories.add(task.cwd);
-      this.blockedDirectories.add(processInfo.cwd);
-      return;
-    }
-    if (stopIntent !== "cancel") await lease.worker.abortTurn().catch(() => {});
-    const stopped = await lease.close().catch(() => false);
-    if (!stopped) return;
-
     if (stopIntent === "cancel") {
       this.store.markCancelled(task.id);
       this.questions.cancelForTask(task.id, "cancelled");
@@ -12719,6 +13181,8 @@ class CoreService implements ChannelService {
       );
       if (stopIntent === "interrupt") this.questions.cancelForTask(task.id, "interrupted");
     }
+    this.unknownDispatchScopes.delete(task.id);
+
     const progress = this.progressCards.startTask(task.id, target);
     this.trackProgressTail(target, task.id, () => progress.tail);
     progress.finish("cancelled");
@@ -12729,7 +13193,9 @@ class CoreService implements ChannelService {
     this.discovery.releaseTask(task.id);
     await this.notifyThreadOutcome(task.id);
     this.serviceRestart.maybeRunDeferred();
+    return true;
   }
+
 
   /** True only when this exact runtime run is confirmed stopped before task prompt dispatch. */
   private async hasConfirmedUndispatchedRuntimeWorker(
@@ -12751,16 +13217,15 @@ class CoreService implements ChannelService {
     const agentRuntime = this.agentRuntime;
     const botUid = this.bot?.uid;
     if (agentRuntime === undefined || botUid === undefined) return undefined;
-    if (agentRuntime.client.protocolVersion === 1) return undefined;
     try {
       const workers = await agentRuntime.client.listWorkers();
       const matches = workers.filter(snapshot => snapshot.taskId === taskId);
       const snapshot = matches.length === 1 ? matches[0] : undefined;
       if (!snapshot || snapshot.botUid !== botUid || snapshot.runtimeId !== agentRuntime.handle.runtimeId
-        || snapshot.runId !== runId || snapshot.startupCwd !== cwd || snapshot.startupFenced !== true
-        || snapshot.startupFailure === undefined || snapshot.activeDispatchId !== null
-        || snapshot.dispatches.length !== 0 || this.store.hasWorkerLedger(taskId)) return undefined;
-      if (snapshot.stage === "not-spawned" && snapshot.process === null) return snapshot;
+        || snapshot.runId !== runId || snapshot.activeDispatchId !== null
+        || snapshot.dispatches.length !== 0 || this.store.hasUnstoppedWorkerForTask(taskId)) return undefined;
+      if (snapshot.stage === "not-spawned" && snapshot.process === null
+        && snapshot.startupCwd === cwd && snapshot.startupFailure !== undefined) return snapshot;
       if (snapshot.stage === "exited-confirmed" && snapshot.process?.cwd === cwd) return snapshot;
       return undefined;
     } catch {
@@ -12769,6 +13234,8 @@ class CoreService implements ChannelService {
   }
 
   private async runTask(taskId: string, expectedCwd?: string): Promise<void> {
+    if (this.deferredRuntimeRecoveries.has(taskId)) return;
+
     const persistedTask = this.store.getTask(taskId);
     const hotRecovery = persistedTask?.state === "running"
       ? this.hotTaskRecoveries.get(taskId)
@@ -12776,6 +13243,8 @@ class CoreService implements ChannelService {
     if (!persistedTask || (persistedTask.state !== "queued" && hotRecovery === undefined)) return;
     const isHotRuntimeTask = hotRecovery !== undefined;
     const target = taskTarget(persistedTask);
+    if (this.isUnknownDispatchTaskBlocked(taskId, persistedTask.cwd)) return;
+
     if (isHotRuntimeTask && hotRecovery.stopIntent !== null) {
       const snapshot = this.hotTaskSnapshots.get(taskId);
       if (snapshot === undefined) this.blockedDirectories.add(persistedTask.cwd);
@@ -12983,7 +13452,10 @@ class CoreService implements ChannelService {
     let runtimeOutcomeUnknown = false;
     let runtimeTerminalFailure = false;
     let runtimeWorkerRunId: string | undefined;
+    let runtimeDispatchId: string | undefined;
     let promptDispatchStarted = false;
+    let runtimeDispatchStarted = false;
+
     runtime.stopActivity = (abortProgress) => progress.stop(abortProgress);
     runtime.stopText = () => textDelivery.stop();
     runtime.rollProgressCard = () => progress.roll();
@@ -13008,7 +13480,7 @@ class CoreService implements ChannelService {
         else this.threadReferences.setThreadContext(target, description, threadName);
       }
       if (runtime.cancelRequested) {
-        this.store.markCancelled(taskId);
+        await this.settleRuntimeCancellation(runtime, progress);
         return;
       }
       startupPhase = "members";
@@ -13021,13 +13493,18 @@ class CoreService implements ChannelService {
         };
       }
       if (runtime.cancelRequested) {
-        this.store.markCancelled(taskId);
+        await this.settleRuntimeCancellation(runtime, progress);
         return;
       }
       runtime.agentContext = agentContext;
       // All lookups required by the model turn are complete; later failures belong to worker startup.
       startupPhase = "startup";
       const sessionDir = await ensureProjectSessionDir(sessionsRoot(this.options.config), task.cwd);
+      if (runtime.cancelRequested) {
+        await this.settleRuntimeCancellation(runtime, progress);
+        return;
+      }
+
       const binding = bindingAtStart ?? this.store.getBinding(this.bot!.uid, target);
       // 续接只认原会话：绑定缺失、文件丢失或身份不一致都 fail-closed，不新建也不重绑。
       if (
@@ -13056,10 +13533,15 @@ class CoreService implements ChannelService {
         if (!sessionFile) throw new TaskStartupError("session-invalid", "绑定的 OMP 会话文件不存在");
         workerOptions.sessionFile = sessionFile;
       }
+      if (runtime.cancelRequested) {
+        await this.settleRuntimeCancellation(runtime, progress);
+        return;
+      }
       if (this.stopping) {
         runtime.suspended = true;
         return;
       }
+
       const hostTools = createHostTools(this.hostToolHost(), task);
       const ready = Promise.withResolvers<void>();
       runtime.workerOpening = ready.promise;
@@ -13080,6 +13562,24 @@ class CoreService implements ChannelService {
             runtime.suspended = true;
             return;
           }
+          if (snapshot !== undefined
+            && goalTask?.dispatchOp === "recover"
+            && this.agentRuntime.client.protocolVersion < AGENT_RUNTIME_PROTOCOL_VERSION) {
+            this.blockedDirectories.add(task.cwd);
+            runtime.suspended = true;
+            await this.outbox.enqueueText(
+              target,
+              "当前运行时协议过旧，无法安全恢复原生目标；任务与待答问题保持不变，请升级运行时后继续。",
+              taskId,
+            );
+            return;
+          }
+          if (snapshot === undefined
+            && goalTask !== null
+            && goalResuming
+            && this.agentRuntime.client.protocolVersion < AGENT_RUNTIME_PROTOCOL_VERSION) {
+            throw new AgentRuntimeUpgradeRequiredError(this.agentRuntime.client.protocolVersion);
+          }
           const runId = snapshot?.runId ?? randomUUID();
           runtimeWorkerRunId = runId;
           try {
@@ -13098,7 +13598,7 @@ class CoreService implements ChannelService {
               blockDirectory: cwd => this.blockedDirectories.add(cwd),
             });
           } catch (error) {
-            runtimeOutcomeUnknown = true;
+            runtimeOutcomeUnknown = !(error instanceof AgentRuntimeUpgradeRequiredError);
             if (!isHotRuntimeTask) throw error;
             this.blockedDirectories.add(task.cwd);
             console.error(`[task recovery] 无法 attach 原 runtime worker task=${taskId}: ${safeErrorMessage(error, "runtime attach failed")}`);
@@ -13127,17 +13627,17 @@ class CoreService implements ChannelService {
       if (runtime.cancelRequested || this.stopping || runtime.suspended) {
         runtime.closing = true;
         if (runtime.btwOperations.size > 0) await Promise.allSettled([...runtime.btwOperations]);
-        if (
+        if (runtime.cancelRequested) {
+          await this.settleRuntimeCancellation(runtime, progress);
+        } else if (
           "detach" in runtime.lease
           && this.stopping
-          && !runtime.cancelRequested
           && runtime.stopCause === null
         ) {
           await runtime.lease.detach().catch(() => {});
         } else {
           await runtime.lease.close();
         }
-        if (runtime.cancelRequested) this.store.markCancelled(taskId);
         return;
       }
       let authoritativeState: ProjectSessionState;
@@ -13218,7 +13718,15 @@ class CoreService implements ChannelService {
         this.shutdownController.signal,
       ]);
       const freshReadBridge = turnContext.serveFreshContextReads(freshReadSignal);
-      const resumeStreamPrefix = resuming && !isHotRuntimeTask ? `resume:${randomUUID()}:` : "";
+      const hotDispatchKind = isHotRuntimeTask
+        ? this.hotTaskSnapshots.get(taskId)?.dispatches[0]?.kind
+        : undefined;
+      const resumedRuntimeRun = hotDispatchKind === "resume"
+        || (goalTask?.dispatchOp === "recover"
+          && (hotDispatchKind === "goal" || hotDispatchKind === undefined));
+      const resumeStreamPrefix = resuming && (!isHotRuntimeTask || resumedRuntimeRun)
+        ? `resume:${runtimeWorkerRunId ?? randomUUID()}:`
+        : "";
       const pendingGoalUpdates: WorkerGoal[] = [];
       const latestGoalProgress: { value: WorkerGoal | null } = { value: null };
       const persistGoalProgress = (goal: WorkerGoal): void => {
@@ -13295,6 +13803,7 @@ class CoreService implements ChannelService {
           }
         }
         const dispatchId = existingDispatch?.dispatchId ?? taskId;
+        runtimeDispatchId = dispatchId;
         if (existingDispatch === undefined) {
           try {
             await runtimeWorker.dispatch({ ...input, dispatchId });
@@ -13321,6 +13830,11 @@ class CoreService implements ChannelService {
           runtimeOutcomeUnknown = true;
           throw error;
         }
+        // Only the exact run/dispatch identity is resolved; another run cannot clear an older unknown.
+        if (state.state !== "unknown") {
+          this.resolveUnknownRuntimeDispatch(taskId, runtimeWorker.snapshot.runId, dispatchId);
+        }
+
         if (state.state === "unknown") {
           runtimeOutcomeUnknown = true;
           throw new Error(state.error ?? "runtime dispatch outcome is unknown");
@@ -13357,6 +13871,8 @@ class CoreService implements ChannelService {
           }
           runtime.promptInFlight = true;
           if (runtimeWorker !== undefined) {
+            runtimeDispatchStarted = true;
+
             const state = await dispatchOrWatchRuntime({
               kind: "goal",
               goal: request,
@@ -13399,6 +13915,8 @@ class CoreService implements ChannelService {
         } else if (resuming) {
           runtime.promptInFlight = true;
           if (runtimeWorker !== undefined) {
+            runtimeDispatchStarted = true;
+
             await dispatchOrWatchRuntime({ kind: "resume", context: promptContext });
           } else {
             await worker.resume(consumeEvent, promptContext);
@@ -13470,6 +13988,8 @@ class CoreService implements ChannelService {
             ? prompt.trimStart()
             : prompt;
           if (runtimeWorker !== undefined) {
+            runtimeDispatchStarted = true;
+
             await dispatchOrWatchRuntime({
               kind: "prompt",
               text: normalizedPrompt,
@@ -13527,9 +14047,7 @@ class CoreService implements ChannelService {
         return;
       }
       if (runtime.cancelRequested) {
-        this.store.markCancelled(taskId);
-        progress.finish("cancelled");
-        await this.sendCancelledIfNeeded(runtime);
+        await this.settleRuntimeCancellation(runtime, progress);
       } else if (runtime.stopCause !== null && !runtime.workAfterStop) {
         const questionTimeout = runtime.stopCause === "question";
         this.store.markInterrupted(
@@ -13596,6 +14114,26 @@ class CoreService implements ChannelService {
         }
       }
     } catch (error) {
+      if (error instanceof AgentRuntimeUpgradeRequiredError && resuming && !isHotRuntimeTask
+        && !runtime.cancelRequested) {
+        runtimeOutcomeUnknown = false;
+        runtime.suspended = true;
+        if (this.store.deferRuntimeRecovery(taskId)) {
+          this.deferredRuntimeRecoveries.add(taskId);
+          await this.outbox.enqueueText(target, classifyStartupFailure(error, startupPhase).notice, taskId);
+        }
+        return;
+      }
+      if (runtimeOutcomeUnknown && runtimeDispatchStarted && runtimeWorkerRunId !== undefined
+        && this.agentRuntime !== undefined) {
+        this.rememberUnknownRuntimeDispatch(
+          taskId,
+          task.cwd,
+          target,
+          runtimeWorkerRunId,
+          runtimeDispatchId ?? null,
+        );
+      }
       const mayConfirmUndispatchedRuntimeWorker = runtimeOutcomeUnknown
         && !this.stopping
         && !isHotRuntimeTask
@@ -13634,9 +14172,7 @@ class CoreService implements ChannelService {
         error = new AggregateError([error, settlementError], "task and assistant projection settlement failed");
       }
       if (runtime.cancelRequested) {
-        this.store.markCancelled(taskId);
-        progress.finish("cancelled");
-        await this.sendCancelledIfNeeded(runtime);
+        await this.settleRuntimeCancellation(runtime, progress);
       } else if (runtime.stopCause !== null && !runtime.workAfterStop) {
         // 显式 /interrupt 或 ask 超时已经把这个回合停在这里：即使紧接着进程停机，也按终态结算，
         // 不让一次重启把用户的中断续上（与成功分支同一判据）。停下后又有真实工作的回合照常
@@ -13724,9 +14260,9 @@ class CoreService implements ChannelService {
       if (runtime.lease) {
         if (
           "detach" in runtime.lease
-          && !runtime.cancelRequested
-          && (runtime.stopCause === null || runtime.workAfterStop)
-          && (runtime.suspended || runtimeOutcomeUnknown || this.stopping)
+          && (runtime.cancelRequested
+            || ((runtime.stopCause === null || runtime.workAfterStop)
+              && (runtime.suspended || runtimeOutcomeUnknown || this.stopping)))
         ) {
           await runtime.lease.detach().catch(() => {});
         } else {
@@ -13736,6 +14272,8 @@ class CoreService implements ChannelService {
       this.outbox.releaseIfIdle(taskId);
       // Deregister before a creator-chat notice so a shared directory does not queue behind this run.
       this.discovery.releaseTask(taskId);
+      // A settled recovery run does not prove an earlier unknown runtime dispatch has ended.
+
       this.runtimes.delete(taskId);
       await this.notifyThreadOutcome(taskId);
       await this.threadArchives.run(target, progress.tail);

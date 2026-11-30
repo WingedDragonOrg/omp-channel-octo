@@ -1,7 +1,8 @@
+import { createHash } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import type { ChatTarget, RestartPort } from "../src/contracts";
@@ -641,7 +642,7 @@ test("a confirmed empty runtime exit settles an undispatched recovered task", as
     const taskSnapshots = (await runtime.client.listWorkers()).filter(
       (snapshot) => snapshot.taskId === taskId,
     );
-    expect(taskSnapshots).toHaveLength(2);
+    expect(taskSnapshots).toHaveLength(1);
     expect(taskSnapshots.every((snapshot) =>
       snapshot.stage === "exited-confirmed"
       && snapshot.process?.cwd === cwd
@@ -871,6 +872,7 @@ test("cancel racing an unconfirmed runtime worker creation keeps related queued 
       };
     };
     const client = internal.agentRuntime.client;
+    Object.defineProperty(client, "protocolVersion", { configurable: true, value: 3 });
     client.createWorker = async input => {
       createCalls += 1;
       if (createCalls !== 1) throw new Error("unexpected worker create while exit is unconfirmed");
@@ -895,7 +897,7 @@ test("cancel racing an unconfirmed runtime worker creation keeps related queued 
       harness,
       inbound({ messageId: "runtime-cancel-race-cancel", ...target, text: "/cancel" }),
     );
-    await waitForStatus(harness.service, target, status => status.state === "cancelled");
+    await harness.transport.waitForTextRequest(({ text }) => text.includes("尚未确认"));
 
     releaseCreation.resolve();
     await Promise.race([
@@ -934,10 +936,11 @@ test("cancel racing an unconfirmed runtime worker creation keeps related queued 
     releaseProbe.resolve([unknownWorker]);
     await internal.scheduler.settle();
     const rows = await withStore(root, store => ({
-      cancelled: store.getTask(task.id)?.state,
+      task: store.getTask(task.id)?.state,
+      cancelIntent: store.hasTaskStopIntent(task.id),
       later: store.getTask(laterTask?.id ?? "")?.state,
     }));
-    expect(rows).toEqual({ cancelled: "cancelled", later: "queued" });
+    expect(rows).toEqual({ task: "running", cancelIntent: true, later: "queued" });
     expect(createCalls).toBe(1);
   } finally {
     releaseCreation.resolve();
@@ -1588,3 +1591,159 @@ test("a question timeout closes unclaimed recovery rows in the same commit", asy
     await closeCoreHarness(restarted);
   }
 });
+for (const mismatch of [false, true]) {
+  test(`unknown runtime dispatch ${mismatch ? "with a mismatched ID remains blocked" : "recovers its ask while preserving scope isolation"}`, async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "oco-unknown-ask-")));
+    const cwd = join(root, "tmp");
+    const otherCwd = join(root, "other");
+    const stateDir = join(root, "state");
+    const rpcLog = join(root, "rpc.log");
+    const bot = { uid: "bot-unknown-ask", name: "Fixture Bot" };
+    const target: ChatTarget = { channelId: "unknown-chat", channelType: 1 };
+    const other: ChatTarget = { channelId: "other-chat", channelType: 1 };
+    const taskId = "unknown-ask-task";
+    const questionId = "unknown-ask-question";
+    const fixture = join(import.meta.dir, "fixtures/omp-rpc-worker.ts");
+    const commonArgs = [fixture, "--fixture-scenario", "retry-resume", "--fixture-session-by-cwd", "yes", "--fixture-log", rpcLog];
+    let runtime: EnsureAgentRuntimeResult | undefined;
+    let harness: CoreHarness | undefined;
+    let recoveredRuntime: EnsureAgentRuntimeResult["handle"] | undefined;
+    try {
+      await mkdir(cwd, { recursive: true });
+      await mkdir(otherCwd, { recursive: true });
+      runtime = await ensureAgentRuntime({ stateDir, botUid: bot.uid, ompCommand: process.execPath, ompExtraArgs: commonArgs });
+      const worker = await runtime.client.createWorker({ taskId, runId: "old-run", workerOptions: { cwd, sessionDir: cwd } });
+      await worker.dispatch({ dispatchId: taskId, kind: "prompt", text: "original prompt" });
+      expect((await worker.watchRun(taskId, 0, () => {})).state).toBe("completed");
+      expect(await worker.stop()).toBe(true);
+      const snapshot = (await runtime.client.listWorkers()).find(value => value.taskId === taskId)!;
+      expect(snapshot.stage).toBe("exited-confirmed");
+      await runtime.client.disconnect();
+      await runtime.handle.shutdown();
+      runtime = undefined;
+
+      const digest = createHash("sha256").update(stateDir).update("\0").update(bot.uid).digest("hex").slice(0, 24);
+      const workersPath = join(stateDir, "agent-runtime", digest, "workers.json");
+      const workers = JSON.parse(await readFile(workersPath, "utf8")) as Array<{
+        taskId: string;
+        dispatchMap: Record<string, { dispatchId: string; state: string; result?: unknown; error?: string }>;
+      }>;
+      const dispatch = workers.find(value => value.taskId === taskId)!.dispatchMap[taskId]!;
+      dispatch.state = "unknown";
+      delete dispatch.result;
+      delete dispatch.error;
+      if (mismatch) {
+        dispatch.dispatchId = "other-dispatch";
+        workers.find(value => value.taskId === taskId)!.dispatchMap["other-dispatch"] = dispatch;
+        delete workers.find(value => value.taskId === taskId)!.dispatchMap[taskId];
+      }
+      await writeFile(workersPath, JSON.stringify(workers));
+
+      await withStore(root, store => {
+        store.ensureBinding({ botUid: bot.uid, ...target, sessionId: snapshot.sessionId, sessionFile: snapshot.sessionFile, cwd });
+        store.ensureBinding({ botUid: bot.uid, ...other, sessionId: "other-session", sessionFile: null, cwd: otherCwd });
+        seedQueuedTask(store, taskRow({ id: taskId, botUid: bot.uid, ...target, sessionId: snapshot.sessionId, cwd }));
+        expect(store.markStarted(taskId)).toBe(true);
+        store.markTaskPromptStarted(taskId, snapshot.sessionId);
+        store.markTaskPromptAccepted(taskId);
+        store.createQuestion({
+          id: questionId,
+          botUid: bot.uid,
+          taskId,
+          ...target,
+          payload: JSON.stringify({ question: "Continue?", toolCallId: "fixture-tool-call-1" }),
+        });
+        seedQueuedTask(store, taskRow({
+          id: "independent-task",
+          botUid: bot.uid,
+          ...other,
+          cwd: otherCwd,
+          text: "independent prompt",
+        }));
+      });
+
+      harness = await createCoreHarness({
+        root,
+        bot,
+        agentRuntime: {
+          ompCommand: process.execPath,
+          ompExtraArgs: [
+            ...commonArgs,
+            "--fixture-context-receipt",
+            "yes",
+            "--fixture-retry-ask",
+            "yes",
+            "--host-tool-name",
+            "ask",
+            "--host-tool-args",
+            JSON.stringify({ questions: [{ question: "Continue?" }] }),
+          ],
+          startupTimeoutMs: 5_000,
+        },
+      });
+      recoveredRuntime = (harness.service as unknown as { agentRuntime: EnsureAgentRuntimeResult }).agentRuntime.handle;
+      const runtimeState = harness.service as unknown as {
+        agentRuntime: EnsureAgentRuntimeResult;
+        unknownDispatchScopes: Map<string, unknown>;
+      };
+      expect((await runtimeState.agentRuntime.client.listWorkers()).find(value => value.taskId === taskId)
+        ?.dispatches[0]?.state).toBe("unknown");
+      expect(runtimeState.unknownDispatchScopes.has(taskId)).toBe(true);
+      const observer = await openChannelStore(stateDir);
+      try {
+        const independent = await waitForTaskUntil(
+          () => observer.getTask("independent-task"),
+          task => task.state === "completed" || task.state === "failed",
+          "independent task",
+        );
+        expect(independent.state).toBe("completed");
+        if (mismatch) {
+          expect((harness.service as unknown as { blockedDirectories: Set<string> }).blockedDirectories.has(cwd)).toBe(true);
+          expect(observer.getTask(taskId)?.state).toBe("running");
+          expect(observer.getQuestion(questionId)?.state).toBe("pending");
+          expect(await readFile(rpcLog, "utf8")).not.toContain('"message":"/retry"');
+          return;
+        }
+
+        expect(observer.getQuestion(questionId)?.state).toBe("pending");
+        await submitAndWaitForIngressHandoff(harness, inbound({ messageId: "later", ...target, text: "/queue later prompt" }));
+        const later = observer.getLatestTask(bot.uid, target);
+        if (!later || later.id === taskId) throw new Error("later task was not accepted");
+        expect(later.state).toBe("queued");
+        await submitAndWaitForIngressHandoff(harness, inbound({ messageId: "answer", ...target, text: "yes" }));
+        const resumed = await waitForTaskUntil(
+          () => observer.getTask(taskId),
+          task => task.state === "completed" || task.state === "failed",
+          "recovered question task",
+        );
+        expect(resumed.state).toBe("completed");
+        expect(observer.getTask(later.id)?.state).toBe("queued");
+        expect(observer.getQuestion(questionId)).toMatchObject({ state: "answered", answer: "yes", answeredBy: "owner-1" });
+        await submitAndWaitForIngressHandoff(harness, inbound({ messageId: "commit", ...target, text: "/commit" }));
+        await waitForStatus(harness.service, target, status => status.outbox === 0);
+        expect(harness.transport.sent.some(({ target: sent, text }) =>
+          sent.channelId === target.channelId && text.includes("原任务的运行状态尚未确认"))).toBe(true);
+        const log = (await readFile(rpcLog, "utf8")).trim().split("\n")
+          .map(line => JSON.parse(line) as { kind: string; message?: string; result?: string });
+        expect(log.filter(entry => entry.kind === "prompt" && entry.message === "original prompt")).toHaveLength(1);
+        expect(log.filter(entry => entry.kind === "prompt" && entry.message === "later prompt")).toHaveLength(0);
+        expect(log.filter(entry => entry.kind === "prompt" && entry.message === "independent prompt")).toHaveLength(1);
+        const answers = log.filter(entry => entry.kind === "retry_ask_result");
+        expect(answers).toHaveLength(1);
+        expect(JSON.parse(answers[0]!.result!)).toMatchObject({
+          answers: [{ questionId, answer: "yes", answeredBy: "owner-1" }],
+        });
+      } finally {
+        observer.close();
+      }
+    } finally {
+      if (harness) await closeCoreHarness(harness, { remove: false });
+      if (runtime) {
+        await runtime.client.disconnect().catch(() => {});
+        await runtime.handle.shutdown().catch(() => {});
+      }
+      if (recoveredRuntime) await recoveredRuntime.shutdown().catch(() => {});
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+}
