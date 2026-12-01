@@ -612,6 +612,109 @@ describe("agent runtime channel recovery", () => {
       }
     });
   });
+  test("recovery stops only the worker with its exact persisted process identity", async () => {
+    await withRuntime("normal", async harness => {
+      const taskIds = ["task-recovery-confirmed-identity", "task-recovery-unknown-identity"];
+      for (const taskId of taskIds) {
+        const worker = await harness.client.createWorker({
+          taskId,
+          runId: `run-${taskId}`,
+          workerOptions: harness.workerOptions(),
+        });
+        expect(await worker.stop()).toBe(true);
+      }
+      const runtimeManifestPath = await manifestPath(harness.stateDir);
+      await harness.client.disconnect();
+      await harness.handle.shutdown();
+      await waitUntil(() => !processIsAlive(harness.handle.pid), 15_000);
+
+      type StoredWorker = {
+        taskId: string;
+        stage: string;
+        process: { pid: number; pgid: number; identity: string; cwd: string } | null;
+      };
+      const ledgerPath = join(dirname(runtimeManifestPath), "workers.json");
+      const ledger = JSON.parse(await readFile(ledgerPath, "utf8")) as StoredWorker[];
+      const children: Array<{
+        pid: number;
+        kill(signal?: NodeJS.Signals): void;
+        exited: Promise<number>;
+      }> = [];
+      const spawnSentinel = async () => {
+        const child = Bun.spawn(["/bin/sleep", "30"], {
+          cwd: harness.tempDir,
+          detached: true,
+          stdin: "ignore",
+          stdout: "ignore",
+          stderr: "ignore",
+        });
+        children.push(child);
+        await waitUntil(async () => (await queryProcess(child.pid)) !== undefined);
+        const identity = await queryProcess(child.pid);
+        if (!identity) throw new Error("Could not verify recovery sentinel process identity");
+        return {
+          pid: child.pid,
+          pgid: identity.pgid,
+          identity: identity.identity,
+          cwd: harness.tempDir,
+        };
+      };
+
+      let replacement: EnsureAgentRuntimeResult | undefined;
+      try {
+        const confirmed = await spawnSentinel();
+        const unknown = await spawnSentinel();
+        const confirmedRecord = ledger.find(worker => worker.taskId === taskIds[0]);
+        const unknownRecord = ledger.find(worker => worker.taskId === taskIds[1]);
+        if (!confirmedRecord || !unknownRecord) throw new Error("recovery worker ledger entries are missing");
+        confirmedRecord.process = confirmed;
+        confirmedRecord.stage = "active";
+        unknownRecord.process = { ...unknown, identity: `${unknown.identity}-mismatch` };
+        unknownRecord.stage = "active";
+        await writeFile(ledgerPath, JSON.stringify(ledger));
+
+        replacement = await ensureAgentRuntime({
+          stateDir: harness.stateDir,
+          botUid,
+          ompCommand: process.execPath,
+          ompExtraArgs: [
+            fixturePath,
+            "--mode",
+            "interactive",
+            "--approval-mode",
+            "always-ask",
+            "--fixture-scenario",
+            "normal",
+            "--fixture-log",
+            harness.logPath,
+          ],
+          startupTimeoutMs: 5_000,
+          cancelTimeoutMs: 500,
+        });
+        const recovered = await replacement.client.listWorkers();
+        expect(recovered.find(worker => worker.taskId === taskIds[0])).toMatchObject({
+          stage: "exited-confirmed",
+          process: confirmed,
+        });
+        expect(recovered.find(worker => worker.taskId === taskIds[1])).toMatchObject({
+          stage: "unknown",
+          process: { ...unknown, identity: `${unknown.identity}-mismatch` },
+        });
+        await waitUntil(() => !processIsAlive(confirmed.pid), 5_000);
+        expect(processIsAlive(unknown.pid)).toBe(true);
+      } finally {
+        if (replacement) {
+          await replacement.client.disconnect().catch(() => {});
+          await replacement.handle.shutdown().catch(() => {});
+        }
+        for (const child of children) {
+          if (processIsAlive(child.pid)) child.kill("SIGTERM");
+          await child.exited.catch(() => -1);
+        }
+      }
+    });
+  }, 30_000);
+
 
   test("retains a bounded startup diagnostic when OMP exits before ready", async () => {
     await withRuntime("normal", async harness => {

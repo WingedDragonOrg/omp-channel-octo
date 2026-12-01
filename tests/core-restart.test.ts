@@ -1591,6 +1591,173 @@ test("a question timeout closes unclaimed recovery rows in the same commit", asy
     await closeCoreHarness(restarted);
   }
 });
+test("settled terminal runtime history releases queued work in the same cwd", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "omp-terminal-runtime-history-")));
+  const cwd = join(root, "tmp");
+  const stateDir = join(root, "state");
+  const rpcLog = join(root, "rpc.log");
+  const bot = { uid: "bot-terminal-history", name: "Fixture Bot" };
+  const target: ChatTarget = { channelId: "terminal-history-chat", channelType: 1 };
+  const queuedTaskId = "terminal-history-followup";
+  const fixture = join(import.meta.dir, "fixtures/omp-rpc-worker.ts");
+  const runtimeOptions = {
+    ompCommand: process.execPath,
+    ompExtraArgs: [
+      fixture,
+      "--fixture-scenario",
+      "retry-resume",
+      "--fixture-session-by-cwd",
+      "yes",
+      "--fixture-log",
+      rpcLog,
+    ],
+    startupTimeoutMs: 5_000,
+  };
+  let harness: CoreHarness | undefined;
+  let observer: ChannelStore | undefined;
+  let runtimeHandle: EnsureAgentRuntimeResult["handle"] | undefined;
+  try {
+    await mkdir(cwd, { recursive: true });
+    harness = await createCoreHarness({ root, bot, agentRuntime: runtimeOptions });
+    await submitAndWaitForIngressHandoff(
+      harness,
+      inbound({ messageId: "terminal-history-original", ...target, text: "settled prompt" }),
+    );
+    observer = await openChannelStore(stateDir);
+    const completedTask = await waitForTaskUntil(
+      () => observer!.getLatestTask(bot.uid, target),
+      task => task.state === "completed",
+      "original terminal task",
+    );
+    const runtimeState = harness.service as unknown as {
+      agentRuntime: EnsureAgentRuntimeResult;
+      scheduler: { waitForTaskSettlement(taskId: string): Promise<void> };
+    };
+    runtimeHandle = runtimeState.agentRuntime.handle;
+    await runtimeState.scheduler.waitForTaskSettlement(completedTask.id);
+    const completedSnapshot = (await runtimeState.agentRuntime.client.listWorkers())
+      .find(snapshot => snapshot.taskId === completedTask.id);
+    if (!completedSnapshot) throw new Error("completed task runtime history is missing");
+    expect(completedSnapshot.stage).toBe("exited-confirmed");
+    expect(completedSnapshot.dispatches).toMatchObject([
+      { dispatchId: completedTask.id, state: "completed" },
+    ]);
+    expect(observer.getWorkerLedgerForTask(completedTask.id)?.state).toBe("stopped");
+
+    observer.close();
+    observer = undefined;
+    await closeCoreHarness(harness, { remove: false });
+    await runtimeHandle.shutdown();
+    runtimeHandle = undefined;
+    harness = undefined;
+
+    const digest = createHash("sha256").update(stateDir).update("\0").update(bot.uid).digest("hex").slice(0, 24);
+    const workersPath = join(stateDir, "agent-runtime", digest, "workers.json");
+    type StoredDispatch = {
+      dispatchId: string;
+      kind: "prompt" | "resume" | "goal";
+      state: "active" | "completed" | "failed" | "unknown";
+      nextSeq: number;
+      fingerprint: string;
+      events: unknown[];
+      result?: unknown;
+      error?: string;
+    };
+    type StoredWorker = {
+      taskId: string;
+      runId: string;
+      sessionId: string;
+      sessionFile: string;
+      process: AgentRuntimeWorkerSnapshot["process"];
+      stage: AgentRuntimeWorkerSnapshot["stage"];
+      activeDispatchId: string | null;
+      dispatchMap: Record<string, StoredDispatch>;
+      startupFailure?: { code: string; diagnostic?: string };
+      startupCwd?: string;
+      startupFenced?: boolean;
+      sessionKeys?: string[];
+    };
+    const storedWorkers = JSON.parse(await readFile(workersPath, "utf8")) as StoredWorker[];
+    const completedRecord = storedWorkers.find(worker => worker.taskId === completedTask.id);
+    if (!completedRecord) throw new Error("completed runtime ledger row is missing");
+    const completedDispatch = completedRecord.dispatchMap[completedTask.id];
+    if (!completedDispatch) throw new Error("completed runtime dispatch is missing");
+    const noSessionStartup = {
+      ...completedRecord,
+      runId: "old-no-session-startup",
+      sessionId: "",
+      sessionFile: "",
+      process: null,
+      stage: "not-spawned" as const,
+      activeDispatchId: null,
+      startupFailure: { code: "spawn-failed", diagnostic: "old startup attempt" },
+      startupCwd: cwd,
+      sessionKeys: [],
+      dispatchMap: {},
+    };
+    const unknownDispatch = { ...completedDispatch, state: "unknown" as const };
+    delete unknownDispatch.result;
+    delete unknownDispatch.error;
+    const oldUnknownRun = {
+      ...completedRecord,
+      runId: "old-unknown-dispatch",
+      dispatchMap: { [completedTask.id]: unknownDispatch },
+    };
+    await writeFile(workersPath, JSON.stringify([noSessionStartup, oldUnknownRun, completedRecord]));
+
+    await withStore(root, store => {
+      seedQueuedTask(store, taskRow({
+        id: queuedTaskId,
+        botUid: bot.uid,
+        ...target,
+        text: "queued after confirmed history",
+        sessionId: completedTask.sessionId,
+        cwd,
+      }));
+    });
+
+    harness = await createCoreHarness({ root, bot, agentRuntime: runtimeOptions });
+    observer = await openChannelStore(stateDir);
+    const followup = await waitForTaskUntil(
+      () => observer!.getTask(queuedTaskId),
+      task => task.state === "completed",
+      "same-directory queued task",
+    );
+    expect(followup).toMatchObject({ state: "completed", cwd });
+    const recoveredService = harness.service as unknown as { agentRuntime: EnsureAgentRuntimeResult };
+    const recoveredRuntime = recoveredService.agentRuntime;
+    runtimeHandle = recoveredRuntime.handle;
+    const retainedHistory = (await recoveredRuntime.client.listWorkers())
+      .filter(snapshot => snapshot.taskId === completedTask.id);
+    expect(retainedHistory.map(snapshot => snapshot.runId)).toEqual([
+      "old-no-session-startup",
+      "old-unknown-dispatch",
+      completedSnapshot.runId,
+    ]);
+    expect(retainedHistory[0]).toMatchObject({
+      stage: "not-spawned",
+      sessionId: "",
+      activeDispatchId: null,
+      dispatches: [],
+    });
+    expect(retainedHistory[1]?.dispatches).toMatchObject([
+      { dispatchId: completedTask.id, state: "unknown" },
+    ]);
+    expect(retainedHistory[2]?.dispatches).toMatchObject([
+      { dispatchId: completedTask.id, state: "completed" },
+    ]);
+    const rpcEntries = (await readFile(rpcLog, "utf8")).trim().split("\n")
+      .map(line => JSON.parse(line) as { kind: string; message?: string });
+    expect(rpcEntries.some(entry =>
+      entry.kind === "prompt" && entry.message === "queued after confirmed history")).toBe(true);
+  } finally {
+    observer?.close();
+    if (harness) await closeCoreHarness(harness, { remove: false });
+    if (runtimeHandle) await runtimeHandle.shutdown().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
 for (const mismatch of [false, true]) {
   test(`unknown runtime dispatch ${mismatch ? "with a mismatched ID remains blocked" : "recovers its ask while preserving scope isolation"}`, async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), "oco-unknown-ask-")));
@@ -1637,7 +1804,25 @@ for (const mismatch of [false, true]) {
         workers.find(value => value.taskId === taskId)!.dispatchMap["other-dispatch"] = dispatch;
         delete workers.find(value => value.taskId === taskId)!.dispatchMap[taskId];
       }
-      await writeFile(workersPath, JSON.stringify(workers));
+      const priorRecord = workers.find(value => value.taskId === taskId)!;
+      const emptyStartupAttempt = {
+        ...priorRecord,
+        sessionId: "",
+        sessionFile: "",
+        process: null,
+        stage: "not-spawned",
+        activeDispatchId: null,
+        dispatches: [],
+        startupFailure: { code: "spawn-failed", diagnostic: "fixture startup before session" },
+        startupCwd: cwd,
+        sessionKeys: [],
+        dispatchMap: {},
+      };
+      await writeFile(workersPath, JSON.stringify([
+        ...workers,
+        { ...emptyStartupAttempt, runId: "old-no-session-startup-1" },
+        { ...emptyStartupAttempt, runId: "old-no-session-startup-2" },
+      ]));
 
       await withStore(root, store => {
         store.ensureBinding({ botUid: bot.uid, ...target, sessionId: snapshot.sessionId, sessionFile: snapshot.sessionFile, cwd });
@@ -1688,6 +1873,15 @@ for (const mismatch of [false, true]) {
       };
       expect((await runtimeState.agentRuntime.client.listWorkers()).find(value => value.taskId === taskId)
         ?.dispatches[0]?.state).toBe("unknown");
+      const taskHistory = (await runtimeState.agentRuntime.client.listWorkers())
+        .filter(value => value.taskId === taskId);
+      expect(taskHistory).toHaveLength(3);
+      expect(taskHistory.filter(value => value.sessionId === ""
+        && value.activeDispatchId === null && value.dispatches.length === 0)).toHaveLength(2);
+      expect(taskHistory.find(value => value.runId === "old-run")).toMatchObject({
+        stage: "exited-confirmed",
+        process: snapshot.process,
+      });
       expect(runtimeState.unknownDispatchScopes.has(taskId)).toBe(true);
       const observer = await openChannelStore(stateDir);
       try {
@@ -1717,16 +1911,19 @@ for (const mismatch of [false, true]) {
           "recovered question task",
         );
         expect(resumed.state).toBe("completed");
-        expect(observer.getTask(later.id)?.state).toBe("queued");
+        const resumedLater = await waitForTaskUntil(
+          () => observer.getTask(later.id),
+          task => task.state === "completed",
+          "queued follow-up after confirmed old runtime exit",
+        );
+        expect(resumedLater.state).toBe("completed");
+        expect(runtimeState.unknownDispatchScopes.has(taskId)).toBe(false);
         expect(observer.getQuestion(questionId)).toMatchObject({ state: "answered", answer: "yes", answeredBy: "owner-1" });
-        await submitAndWaitForIngressHandoff(harness, inbound({ messageId: "commit", ...target, text: "/commit" }));
-        await waitForStatus(harness.service, target, status => status.outbox === 0);
-        expect(harness.transport.sent.some(({ target: sent, text }) =>
-          sent.channelId === target.channelId && text.includes("原任务的运行状态尚未确认"))).toBe(true);
         const log = (await readFile(rpcLog, "utf8")).trim().split("\n")
           .map(line => JSON.parse(line) as { kind: string; message?: string; result?: string });
         expect(log.filter(entry => entry.kind === "prompt" && entry.message === "original prompt")).toHaveLength(1);
-        expect(log.filter(entry => entry.kind === "prompt" && entry.message === "later prompt")).toHaveLength(0);
+        expect(log.filter(entry => entry.kind === "prompt" && entry.message === "/retry")).toHaveLength(1);
+        expect(log.filter(entry => entry.kind === "prompt" && entry.message === "later prompt")).toHaveLength(1);
         expect(log.filter(entry => entry.kind === "prompt" && entry.message === "independent prompt")).toHaveLength(1);
         const answers = log.filter(entry => entry.kind === "retry_ask_result");
         expect(answers).toHaveLength(1);

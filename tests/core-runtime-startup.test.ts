@@ -188,6 +188,9 @@ for (const conflict of ["foreign", "cwd", "other-run", "dispatch", "ledger"] as 
       expect(store.getTask(task.id)?.state).toBe("running");
       expect(harness.transport.sent.some(message => message.target.channelId === target.channelId
         && message.text.includes("任务未启动"))).toBe(false);
+      const notice = await harness.transport.waitForRemoteText(message =>
+        message.target.channelId === target.channelId && message.text.includes("运行进程状态无法确认"));
+      expect(notice.text).toContain("后续任务等待");
     } finally {
       store?.close();
       if (harness) await closeCoreHarness(harness, { remove: false });

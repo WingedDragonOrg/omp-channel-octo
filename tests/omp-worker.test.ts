@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -15,6 +15,7 @@ import type {
 	WorkerOptions,
 	WorkerProcess,
 } from "../src/contracts.ts";
+import { groupAlive, queryProcess } from "../src/omp/process.ts";
 import type { RpcChild } from "../src/omp/process.ts";
 import { isRecord } from "../src/omp/rpc.ts";
 import { formatAgentGuidance } from "../src/session/agent-context.ts";
@@ -3655,13 +3656,77 @@ describe("OMP RPC worker", () => {
 		}
 	});
 
-	test("accepts recovery only for an actively owned process identity", async () => {
-		await withHarness("normal", async harness => {
+	test("recovers and stops the same process group when its original cwd disappears", async () => {
+		await withHarness("cancel", async harness => {
 			expect(harness.spawned).toBeDefined();
+			const processInfo = harness.spawned!;
+			const prompt = harness.worker.prompt("long running operation", () => {}).catch(() => undefined);
+			await waitUntil(() => existsSync(harness.markerPath));
+			const descendantPid = Number(readFileSync(harness.markerPath, "utf8").trim());
+			const movedCwd = `${harness.tempDir}-moved`;
+			await rename(harness.tempDir, movedCwd);
+			try {
+				expect(existsSync(processInfo.cwd)).toBe(false);
+				const factory = createWorkerFactory({ ompCommand: process.execPath, cancelTimeoutMs: 800 });
+				await expect(factory.recover(processInfo)).resolves.toBe(true);
+				await prompt;
+				await waitForProcessExit(descendantPid);
+				expect(processIsAlive(processInfo.pid)).toBe(false);
+				expect(processIsAlive(descendantPid)).toBe(false);
+				expect(groupAlive(processInfo.pgid)).toBe(false);
+			} finally {
+				await rename(movedCwd, harness.tempDir);
+			}
+		}, { descendantDelayMs: 2_000 });
+	});
+
+	test("confirms recovery after the recorded process group has exited", async () => {
+		await withHarness("normal", async harness => {
+			const processInfo = harness.spawned!;
+			await harness.worker.stop();
+			await waitForProcessExit(processInfo.pid);
+			expect(groupAlive(processInfo.pgid)).toBe(false);
 			const factory = createWorkerFactory({ ompCommand: process.execPath });
-			await expect(factory.recover(harness.spawned!)).resolves.toBe(true);
-			await waitForProcessExit(harness.spawned!.pid);
-			expect(processIsAlive(harness.spawned!.pid)).toBe(false);
+			await expect(factory.recover({
+				...processInfo,
+				cwd: join(harness.tempDir, "deleted-cwd"),
+			})).resolves.toBe(true);
+		});
+	});
+
+	test("does not signal a live group when the persisted leader identity differs", async () => {
+		await withHarness("normal", async harness => {
+			const processInfo = harness.spawned!;
+			const factory = createWorkerFactory({ ompCommand: process.execPath });
+			await expect(factory.recover({
+				...processInfo,
+				identity: "reused-pid-identity",
+			})).resolves.toBe(false);
+			expect(processIsAlive(processInfo.pid)).toBe(true);
+			expect(groupAlive(processInfo.pgid)).toBe(true);
+		});
+	});
+
+	test("confirms the old group is gone without signaling a PID with a different identity", async () => {
+		await withHarness("normal", async harness => {
+			const previous = harness.spawned!;
+			await harness.worker.stop();
+			await waitForProcessExit(previous.pid);
+			expect(groupAlive(previous.pgid)).toBe(false);
+			const factory = createWorkerFactory({ ompCommand: process.execPath });
+			const currentProcess = await queryProcess(process.pid);
+			expect(currentProcess).toBeDefined();
+			await expect(factory.recover({
+				...previous,
+				pid: process.pid,
+			})).resolves.toBe(true);
+			expect(processIsAlive(process.pid)).toBe(true);
+			await expect(factory.recover({
+				...previous,
+				pid: process.pid,
+				pgid: currentProcess!.pgid,
+			})).resolves.toBe(false);
+			expect(processIsAlive(process.pid)).toBe(true);
 		});
 	});
 	test("does not settle BTW from its acknowledgement and waits for the complete record answer", async () => {

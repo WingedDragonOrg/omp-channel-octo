@@ -26,19 +26,25 @@ export type ProcessSnapshot = {
 	pgid: number;
 };
 
+export type ProcessGroupMember = {
+	pid: number;
+	identity: string;
+	pgid: number;
+};
+
 export const PROCESS_POLL_INTERVAL_MS = 20;
+export const PROCESS_QUERY_TIMEOUT_MS = 1_000;
 export const SAFE_MIN_PID = 2;
 
 export function isSafeGroupId(pgid: number): boolean {
 	return Number.isSafeInteger(pgid) && pgid >= SAFE_MIN_PID && pgid !== process.pid;
 }
 
-export async function queryProcess(pid: number): Promise<ProcessSnapshot | undefined> {
-	if (!Number.isSafeInteger(pid) || pid < SAFE_MIN_PID) return undefined;
+async function queryPs(args: string[]): Promise<{ output: string; exitCode: number } | undefined> {
 	if (process.platform === "win32") return undefined;
 	let child: RpcChild;
 	try {
-		child = Bun.spawn(["/bin/ps", "-p", String(pid), "-o", "lstart=", "-o", "pgid="], {
+		child = Bun.spawn(["/bin/ps", ...args], {
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "ignore",
@@ -46,9 +52,31 @@ export async function queryProcess(pid: number): Promise<ProcessSnapshot | undef
 	} catch {
 		return undefined;
 	}
-	const [output, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited.catch(() => -1)]);
-	if (exitCode !== 0) return undefined;
-	const match = output.trim().match(/^(.*?)\s+(\d+)$/s);
+	const query = Promise.all([
+		new Response(child.stdout).text(),
+		child.exited.catch(() => -1),
+	]).then(([output, exitCode]) => ({ output, exitCode }), () => undefined);
+	const { promise: timedOut, resolve: resolveTimedOut } = Promise.withResolvers<undefined>();
+	const timer = setTimeout(() => resolveTimedOut(undefined), PROCESS_QUERY_TIMEOUT_MS);
+	const result = await Promise.race([query, timedOut]);
+	clearTimeout(timer);
+	if (!result) {
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			// A timed-out ps process may have exited concurrently.
+		}
+		await waitForExit(child, 100);
+		return undefined;
+	}
+	return result.exitCode === 0 ? result : undefined;
+}
+
+export async function queryProcess(pid: number): Promise<ProcessSnapshot | undefined> {
+	if (!Number.isSafeInteger(pid) || pid < SAFE_MIN_PID) return undefined;
+	const result = await queryPs(["-p", String(pid), "-o", "lstart=", "-o", "pgid="]);
+	if (!result) return undefined;
+	const match = result.output.trim().match(/^(.*?)\s+(\d+)$/s);
 	if (!match) return undefined;
 	const startTime = match[1];
 	const pgidText = match[2];
@@ -56,6 +84,33 @@ export async function queryProcess(pid: number): Promise<ProcessSnapshot | undef
 	const pgid = Number(pgidText);
 	if (!Number.isSafeInteger(pgid) || pgid < SAFE_MIN_PID) return undefined;
 	return { identity: `pid=${pid};start=${startTime.trim()}`, pgid };
+}
+
+export async function queryProcessGroup(pgid: number): Promise<readonly ProcessGroupMember[] | undefined> {
+	if (!isSafeGroupId(pgid)) return undefined;
+	const result = await queryPs(["-Ax", "-o", "pid=", "-o", "lstart=", "-o", "pgid="]);
+	if (!result) return undefined;
+	const members: ProcessGroupMember[] = [];
+	for (const line of result.output.split(/\r?\n/)) {
+		const match = line.trim().match(/^(\d+)\s+(.+?)\s+(\d+)$/);
+		if (!match) continue;
+		const pid = Number(match[1]);
+		const startTime = match[2];
+		const memberPgid = Number(match[3]);
+		if (
+			!Number.isSafeInteger(pid) ||
+			pid < SAFE_MIN_PID ||
+			startTime === undefined ||
+			!Number.isSafeInteger(memberPgid) ||
+			memberPgid !== pgid
+		) continue;
+		members.push({
+			pid,
+			identity: `pid=${pid};start=${startTime.trim()}`,
+			pgid: memberPgid,
+		});
+	}
+	return members;
 }
 
 export function processAlive(pid: number): boolean {
@@ -117,7 +172,41 @@ export async function terminateProcessGroup(pgid: number, cancelTimeoutMs: numbe
 	signalGroup(pgid, "SIGKILL");
 	return waitForGroupGone(pgid, Math.min(1_000, cancelTimeoutMs));
 }
-
+/**
+ * Terminates a recovered group only while a process observed in its initial membership snapshot
+ * still proves that this is the same group. This also permits escalation after the leader exits.
+ */
+export async function terminateVerifiedProcessGroup(
+	pid: number,
+	pgid: number,
+	identity: string,
+	cancelTimeoutMs: number,
+): Promise<boolean> {
+	if (process.platform === "win32" || !Number.isSafeInteger(pid) || pid < SAFE_MIN_PID || !isSafeGroupId(pgid)) {
+		return false;
+	}
+	const initialMembers = await queryProcessGroup(pgid);
+	if (!initialMembers?.some(member => member.pid === pid && member.identity === identity)) return false;
+	const originalMemberRemains = async (): Promise<boolean> => {
+		const currentMembers = await queryProcessGroup(pgid);
+		return currentMembers?.some(current =>
+			initialMembers.some(original => original.pid === current.pid && original.identity === current.identity),
+		) ?? false;
+	};
+	const groupAndOwnerGone = async (): Promise<boolean> => {
+		if (groupAlive(pgid)) return false;
+		const snapshot = await queryProcess(pid);
+		if (snapshot) return snapshot.identity !== identity;
+		return !processAlive(pid);
+	};
+	if (!(await originalMemberRemains())) return groupAndOwnerGone();
+	signalGroup(pgid, "SIGTERM");
+	if (await waitForGroupGone(pgid, cancelTimeoutMs)) return groupAndOwnerGone();
+	if (!(await originalMemberRemains())) return groupAndOwnerGone();
+	signalGroup(pgid, "SIGKILL");
+	if (!(await waitForGroupGone(pgid, Math.min(1_000, cancelTimeoutMs)))) return false;
+	return groupAndOwnerGone();
+}
 export async function terminateOwnedProcess(child: RpcChild, pgid: number, cancelTimeoutMs: number): Promise<boolean> {
 	const safeGroup = process.platform !== "win32" && isSafeGroupId(pgid);
 	if (safeGroup) signalGroup(pgid, "SIGTERM");

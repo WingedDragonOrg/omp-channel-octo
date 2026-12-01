@@ -229,8 +229,6 @@ function failure(id: string | undefined, command: string, error: string, code?: 
 }
 
 async function runDescendant(marker: string, delayMs: number): Promise<void> {
-	writeFileSync(marker, `${process.pid}\n`, "utf8");
-	appendLog({ kind: "descendant_started", pid: process.pid, marker });
 	let stopping = false;
 	const stop = () => {
 		if (stopping) return;
@@ -246,6 +244,8 @@ async function runDescendant(marker: string, delayMs: number): Promise<void> {
 	process.on("SIGTERM", stop);
 	process.on("SIGINT", stop);
 	process.on("SIGHUP", stop);
+	writeFileSync(marker, `${process.pid}\n`, "utf8");
+	appendLog({ kind: "descendant_started", pid: process.pid, marker });
 	await new Promise<never>(() => {
 		// Keep the descendant alive until the worker's process-group stop path
 		// signals it.  The marker is removed only as the child exits.

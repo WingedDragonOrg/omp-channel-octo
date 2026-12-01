@@ -50,11 +50,13 @@ import {
 	createWatchdog,
 	groupAlive,
 	isSafeGroupId,
+	processAlive,
 	queryProcess,
+	SAFE_MIN_PID,
 	signalGroup,
 	stopWatchdog,
 	terminateOwnedProcess,
-	terminateProcessGroup,
+	terminateVerifiedProcessGroup,
 } from "./process.ts";
 import {
 	resolveOmpSessionRootForCwd,
@@ -2940,17 +2942,31 @@ class OmpWorkerFactory implements WorkerFactory {
 	}
 
 	async recover(processInfo: WorkerProcess): Promise<boolean> {
-		if (!processInfo || !isSafeGroupId(processInfo.pgid) || !isAbsolute(processInfo.cwd) || !processInfo.identity) return false;
-		if (!existsSync(processInfo.cwd)) return false;
+		if (
+			!processInfo ||
+			!Number.isSafeInteger(processInfo.pid) ||
+			processInfo.pid < SAFE_MIN_PID ||
+			!isSafeGroupId(processInfo.pgid) ||
+			!isAbsolute(processInfo.cwd) ||
+			!processInfo.identity
+		) return false;
 		const snapshot = await queryProcess(processInfo.pid);
-		if (snapshot) {
-			if (snapshot.pgid !== processInfo.pgid || snapshot.identity !== processInfo.identity) return false;
-			if (!groupAlive(processInfo.pgid)) return true;
-			return terminateProcessGroup(processInfo.pgid, this.#cancelTimeoutMs);
+		if (snapshot?.identity === processInfo.identity) {
+			if (snapshot.pgid !== processInfo.pgid) return false;
+			if (groupAlive(processInfo.pgid)) {
+				return terminateVerifiedProcessGroup(
+					processInfo.pid,
+					processInfo.pgid,
+					processInfo.identity,
+					this.#cancelTimeoutMs,
+				);
+			}
+			const current = await queryProcess(processInfo.pid);
+			if (current) return current.identity !== processInfo.identity;
+			return !processAlive(processInfo.pid);
 		}
-		// A missing worker PID is recoverable only when the whole persisted group
-		// is definitely gone.  A live or permission-denied group is ambiguous.
-		return !groupAlive(processInfo.pgid);
+		if (groupAlive(processInfo.pgid)) return false;
+		return snapshot !== undefined || !processAlive(processInfo.pid);
 	}
 }
 
