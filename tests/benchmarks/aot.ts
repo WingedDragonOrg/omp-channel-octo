@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { runRestartBenchmark } from "./restart.ts";
@@ -9,7 +9,13 @@ import { connectAgentRuntime, type EnsureAgentRuntimeResult } from "../../src/ru
 const checkout = resolve(import.meta.dir, "../..");
 const root = await realpath(await mkdtemp(join(tmpdir(), "oco-aot-benchmark-")));
 const binary = join(root, "dist", "oco");
-const runtimeAssets = join(dirname(binary), "runtime", "omp");
+async function makeDirectoriesWritable(directory: string): Promise<void> {
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    if (entry.isDirectory()) await makeDirectoriesWritable(join(directory, entry.name));
+  }
+  await chmod(directory, 0o700);
+}
+
 
 async function connectToAotRuntime(
   child: Bun.Subprocess,
@@ -105,7 +111,6 @@ async function verifyAotRuntimeRestart(runtimeExecutable: string, root: string):
   }
 }
 
-const agentRuntimeExecutable = join(dirname(binary), "oco-agent-runtime");
 try {
   const build = Bun.spawn([process.execPath, join(checkout, "scripts/build-aot.ts"), binary], {
     cwd: checkout,
@@ -115,7 +120,10 @@ try {
   });
   const buildCode = await build.exited;
   assert.equal(buildCode, 0, "AOT channel build succeeds");
-  assert.ok(existsSync(join(dirname(binary), "oco-watchdog")), "AOT watchdog companion is built");
+  const artifactDir = dirname(await realpath(binary));
+  const agentRuntimeExecutable = join(artifactDir, "oco-agent-runtime");
+  const runtimeAssets = join(artifactDir, "runtime", "omp");
+  assert.ok(existsSync(join(artifactDir, "oco-watchdog")), "AOT watchdog companion is built");
 
   assert.ok(existsSync(agentRuntimeExecutable), "AOT agent runtime daemon is a separate executable");
   const extensionPath = join(runtimeAssets, "context-extension.ts");
@@ -132,7 +140,7 @@ try {
     goalConfigPath,
   ], { cwd: root, stdin: "ignore", stdout: "inherit", stderr: "inherit" });
   assert.equal(await loader.exited, 0, "an independent Bun/OMP process loads the external extension and goal config");
-  const previewTestPath = join(dirname(binary), "tests", "preview-card.acceptance.test.ts");
+  const previewTestPath = join(artifactDir, "tests", "preview-card.acceptance.test.ts");
   assert.ok(existsSync(previewTestPath), "AOT preview test is a packaged external Bun test asset");
   await verifyAotRuntimeRestart(agentRuntimeExecutable, root);
   const previewBin = join(root, "preview-bin");
@@ -240,5 +248,6 @@ exit 2
   await runRestartBenchmark(binary);
   console.log("AOT offline CLI, standalone agent-runtime cold start/restart, supervisor detection, watchdog, extension assets, and normal message path passed");
 } finally {
+  await makeDirectoriesWritable(root);
   await rm(root, { recursive: true, force: true });
 }

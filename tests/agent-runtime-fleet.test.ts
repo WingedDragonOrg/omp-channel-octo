@@ -1,0 +1,760 @@
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { describe, expect, test } from "bun:test";
+import { agentRuntimeDomainPaths, ensureAgentRuntime, type EnsureAgentRuntimeResult } from "../src/runtime/agent-runtime.ts";
+import {
+  AGENT_RUNTIME_SESSION_BUSY_CODE,
+  AGENT_RUNTIME_SUPERSEDED_CODE,
+  ensureAgentRuntimeFleet,
+  type AgentRuntimeFleet,
+  type AgentRuntimeSettledTaskReceipt,
+} from "../src/runtime/agent-runtime-fleet.ts";
+import { AgentRuntimeFleetStore, AgentRuntimeSessionBusyError } from "../src/runtime/agent-runtime-fleet-store.ts";
+import type { AgentRuntimeWorkerSnapshot } from "../src/runtime/agent-runtime-protocol.ts";
+import { getAgentRuntimeBuildIdentity } from "../src/runtime/aot-runtime.ts";
+
+const fixturePath = resolve(import.meta.dir, "fixtures/omp-rpc-worker.ts");
+const botUid = "agent-runtime-fleet-test-bot";
+
+function workerOptions(cwd: string, sessionFile?: string) {
+  return {
+    cwd,
+    sessionDir: cwd,
+    ...(sessionFile === undefined ? {} : { sessionFile }),
+  };
+}
+
+function emptySettlementEvidence() {
+  return {
+    outputs: [],
+    hostCallTrackingStartedAt: 1,
+    hostCalls: [],
+  };
+}
+
+async function settledReceiptForTask(
+  fleet: AgentRuntimeFleet,
+  taskId: string,
+  terminalState: AgentRuntimeSettledTaskReceipt["terminalState"],
+): Promise<AgentRuntimeSettledTaskReceipt> {
+  const snapshots: AgentRuntimeWorkerSnapshot[] = [];
+  for (const runtime of fleet.all()) {
+    snapshots.push(...(await runtime.client.listWorkers()).filter(snapshot => snapshot.taskId === taskId));
+  }
+  const runs = snapshots.map(snapshot => {
+    if (snapshot.stage !== "exited-confirmed" && snapshot.stage !== "not-spawned") {
+      throw new Error(`Test receipt cannot settle live worker ${snapshot.runId}`);
+    }
+    const dispatches = snapshot.dispatches.map(dispatch => {
+      if (!["completed", "failed", "unknown"].includes(dispatch.state)) {
+        throw new Error(`Test receipt cannot settle active dispatch ${dispatch.dispatchId}`);
+      }
+      return {
+        dispatchId: dispatch.dispatchId,
+        state: dispatch.state as "completed" | "failed" | "unknown",
+      };
+    });
+    return {
+      runtimeId: snapshot.runtimeId,
+      runId: snapshot.runId,
+      stage: snapshot.stage,
+      process: snapshot.process === null ? null : {
+        pid: snapshot.process.pid,
+        pgid: snapshot.process.pgid,
+        identity: snapshot.process.identity,
+      },
+      dispatches,
+    };
+  });
+  const witness = runs.flatMap(run => run.dispatches.map(dispatch => ({ run, dispatch })))
+    .find(({ dispatch }) => dispatch.state === "completed" || dispatch.state === "failed");
+  return {
+    taskId,
+    terminalState,
+    resultHash: "a".repeat(64),
+    settledBy: witness
+      ? { runtimeId: witness.run.runtimeId, runId: witness.run.runId, dispatchId: witness.dispatch.dispatchId }
+      : null,
+    ...emptySettlementEvidence(),
+    runs,
+  };
+}
+
+
+function launchOptions(stateDir: string, fixtureLog: string) {
+  return {
+    stateDir,
+    botUid,
+    ompCommand: process.execPath,
+    ompExtraArgs: [fixturePath, "--mode", "interactive", "--fixture-scenario", "normal", "--fixture-session-by-cwd", "yes", "--fixture-log", fixtureLog],
+    startupTimeoutMs: 5_000,
+    cancelTimeoutMs: 500,
+  };
+}
+
+async function processIsAlive(pid: number): Promise<boolean> {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    if ((error as NodeJS.ErrnoException).code === "EPERM") return true;
+    throw error;
+  }
+}
+
+// Real detached runtime processes must be observed through the OS; fake timers cannot verify shutdown ordering.
+async function waitForExit(pid: number): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    if (!await processIsAlive(pid)) return;
+    await Bun.sleep(10);
+  }
+  throw new Error(`runtime ${pid} did not exit`);
+}
+async function expectRuntimeErrorCode(operation: Promise<unknown>, code: string): Promise<void> {
+  const error = await operation.then(() => undefined, reason => reason);
+  expect(error).toMatchObject({ code });
+}
+test("source runtime identity is content-derived rather than a protocol version", () => {
+  const buildIdentity = getAgentRuntimeBuildIdentity();
+  expect(buildIdentity).toMatch(/^source:[0-9a-f]{64}$/u);
+  expect(getAgentRuntimeBuildIdentity()).toBe(buildIdentity);
+});
+
+test("extends a settled receipt when later terminal runtime history is discovered", async () => {
+  const tempDir = await realpath(await mkdtemp(join(tmpdir(), "agent-runtime-receipt-expansion-test-")));
+  const buildIdentity = "source:receipt-expansion-test";
+  const sessionFile = join(tempDir, "expanded-session.jsonl");
+  const store = new AgentRuntimeFleetStore(join(tempDir, "fleet.sqlite"));
+  store.registerDomain({
+    buildIdentity,
+    runtimeDir: tempDir,
+    manifestPath: join(tempDir, "runtime.json"),
+    ledgerPath: join(tempDir, "workers.json"),
+    legacy: false,
+  });
+  const snapshot = (
+    runId: string,
+    stage: AgentRuntimeWorkerSnapshot["stage"],
+    dispatches: AgentRuntimeWorkerSnapshot["dispatches"] = [],
+  ): AgentRuntimeWorkerSnapshot => ({
+    botUid,
+    taskId: "receipt-expansion-task",
+    runId,
+    runtimeId: "runtime-receipt-expansion",
+    sessionId: "receipt-expansion-session",
+    sessionFile,
+    process: null,
+    stage,
+    activeDispatchId: null,
+    dispatches,
+  });
+  const evidence = (
+    worker: AgentRuntimeWorkerSnapshot,
+  ): AgentRuntimeSettledTaskReceipt["runs"][number] => ({
+    runtimeId: worker.runtimeId,
+    runId: worker.runId,
+    stage: worker.stage as "exited-confirmed" | "not-spawned",
+    process: worker.process,
+    dispatches: worker.dispatches.map(dispatch => ({
+      dispatchId: dispatch.dispatchId,
+      state: dispatch.state as "completed" | "failed" | "unknown",
+    })),
+  });
+  const receiptFor = (runs: AgentRuntimeSettledTaskReceipt["runs"]): AgentRuntimeSettledTaskReceipt => ({
+    taskId: "receipt-expansion-task",
+    terminalState: "completed",
+    resultHash: "c".repeat(64),
+    settledBy: {
+      runtimeId: "runtime-receipt-expansion",
+      runId: "original-run",
+      dispatchId: "original-dispatch",
+    },
+    ...emptySettlementEvidence(),
+    runs,
+  });
+  try {
+    const original = snapshot("original-run", "exited-confirmed", [{
+      dispatchId: "original-dispatch",
+      kind: "prompt",
+      state: "completed",
+      nextSeq: 1,
+    }]);
+    store.importWorkerSnapshot(buildIdentity, original);
+    const initialReceipt = receiptFor([evidence(original)]);
+    store.reconcileSettledTaskHistory([initialReceipt], [{ buildIdentity, snapshot: original }]);
+    expect(store.hasSettledTaskReceipt(initialReceipt)).toBe(true);
+
+    const notSpawned = snapshot("later-not-spawned-run", "not-spawned");
+    const unknownDispatchRun = snapshot("later-unknown-dispatch-run", "exited-confirmed", [{
+      dispatchId: "legacy-duplicate-dispatch",
+      kind: "prompt",
+      state: "unknown",
+      nextSeq: 0,
+    }]);
+    store.importWorkerSnapshot(buildIdentity, notSpawned);
+    store.importWorkerSnapshot(buildIdentity, unknownDispatchRun);
+    const expandedReceipt = receiptFor([
+      evidence(original),
+      evidence(notSpawned),
+      evidence(unknownDispatchRun),
+    ]);
+    store.reconcileSettledTaskHistory([expandedReceipt], [
+      { buildIdentity, snapshot: original },
+      { buildIdentity, snapshot: notSpawned },
+      { buildIdentity, snapshot: unknownDispatchRun },
+    ]);
+    expect(store.hasSettledTaskReceipt(expandedReceipt)).toBe(true);
+    expect(store.hasSettledTaskReceipt(initialReceipt)).toBe(false);
+  } finally {
+    store.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+test("settles historical runs across a persisted runtime alias without crossing domains", async () => {
+  const tempDir = await realpath(await mkdtemp(join(tmpdir(), "agent-runtime-alias-settlement-test-")));
+  const store = new AgentRuntimeFleetStore(join(tempDir, "fleet.sqlite"));
+  const buildIdentity = "source:runtime-alias-settlement";
+  const oldRuntimeId = "runtime-before-restart";
+  const currentRuntimeId = "runtime-after-restart";
+  const sessionFile = join(tempDir, "shared-session.jsonl");
+  try {
+    store.registerDomain({
+      buildIdentity,
+      runtimeDir: tempDir,
+      manifestPath: join(tempDir, "runtime.json"),
+      ledgerPath: join(tempDir, "workers.json"),
+      legacy: false,
+    });
+    store.updateDomainRuntime(buildIdentity, oldRuntimeId, 18, 10_001, "runtime-process-before");
+    store.recoverRuntimeStart(buildIdentity, currentRuntimeId, 18, 10_002, "runtime-process-after");
+    store.setDomainStatus(buildIdentity, "current");
+
+    const snapshot = (runId: string, pid: number, identity: string, dispatchId: string): AgentRuntimeWorkerSnapshot => ({
+      botUid,
+      taskId: "alias-settlement-task",
+      runId,
+      runtimeId: currentRuntimeId,
+      sessionId: "alias-settlement-session",
+      sessionFile,
+      process: { pid, pgid: pid, identity, cwd: tempDir },
+      stage: "exited-confirmed",
+      activeDispatchId: null,
+      dispatches: [{ dispatchId, kind: "prompt", state: "completed", nextSeq: 1 }],
+    });
+    const evidenceFor = (
+      worker: AgentRuntimeWorkerSnapshot,
+      runtimeId: string,
+    ): AgentRuntimeSettledTaskReceipt["runs"][number] => ({
+      runtimeId,
+      runId: worker.runId,
+      stage: "exited-confirmed",
+      process: worker.process === null ? null : {
+        pid: worker.process.pid,
+        pgid: worker.process.pgid,
+        identity: worker.process.identity,
+      },
+      dispatches: worker.dispatches.map(dispatch => ({
+        dispatchId: dispatch.dispatchId,
+        state: dispatch.state as "completed" | "failed" | "unknown",
+      })),
+    });
+    const receiptFor = (
+      taskId: string,
+      runs: AgentRuntimeSettledTaskReceipt["runs"],
+      settledBy: AgentRuntimeSettledTaskReceipt["settledBy"],
+    ): AgentRuntimeSettledTaskReceipt => ({
+      taskId,
+      terminalState: "completed",
+      resultHash: "b".repeat(64),
+      settledBy,
+      ...emptySettlementEvidence(),
+      runs,
+    });
+
+    const first = snapshot("historical-run-one", 20_001, "worker-process-one", "dispatch-one");
+    const second = snapshot("historical-run-two", 20_002, "worker-process-two", "dispatch-two");
+    store.importWorkerSnapshot(buildIdentity, first);
+    store.importWorkerSnapshot(buildIdentity, second);
+    const receipt = receiptFor(
+      "alias-settlement-task",
+      [evidenceFor(first, oldRuntimeId), evidenceFor(second, oldRuntimeId)],
+      { runtimeId: oldRuntimeId, runId: first.runId, dispatchId: "dispatch-one" },
+    );
+    expect(store.findDomainByRuntimeId(oldRuntimeId)?.buildIdentity).toBe(buildIdentity);
+    expect(store.findDomainByRuntimeId(currentRuntimeId)?.buildIdentity).toBe(buildIdentity);
+    store.reconcileSettledTaskHistory([receipt], [
+      { buildIdentity, snapshot: first },
+      { buildIdentity, snapshot: second },
+    ]);
+    expect(store.hasSettledTaskReceipt(receipt)).toBe(true);
+
+    const otherBuildIdentity = "source:other-runtime-alias-domain";
+    const otherRuntimeId = "runtime-other-domain";
+    store.registerDomain({
+      buildIdentity: otherBuildIdentity,
+      runtimeDir: tempDir,
+      manifestPath: join(tempDir, "other-runtime.json"),
+      ledgerPath: join(tempDir, "other-workers.json"),
+      legacy: false,
+    });
+    store.updateDomainRuntime(otherBuildIdentity, otherRuntimeId, 18, 10_003, "other-runtime-process");
+    const crossDomainSnapshot: AgentRuntimeWorkerSnapshot = {
+      ...snapshot("cross-domain-run", 20_003, "worker-process-cross-domain", "dispatch-cross-domain"),
+      taskId: "cross-domain-alias-task",
+      sessionId: "cross-domain-alias-session",
+      sessionFile: join(tempDir, "cross-domain-session.jsonl"),
+    };
+    store.importWorkerSnapshot(buildIdentity, crossDomainSnapshot);
+    const crossDomainReceipt = receiptFor(
+      "cross-domain-alias-task",
+      [evidenceFor(crossDomainSnapshot, otherRuntimeId)],
+      { runtimeId: otherRuntimeId, runId: crossDomainSnapshot.runId, dispatchId: "dispatch-cross-domain" },
+    );
+    expect(() => store.reconcileSettledTaskHistory([crossDomainReceipt], [
+      { buildIdentity, snapshot: crossDomainSnapshot },
+    ])).toThrow("Agent runtime task receipt does not match worker history");
+  } finally {
+    store.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("terminal histories share a session claim until a complete receipt settles every run", async () => {
+  const tempDir = await realpath(await mkdtemp(join(tmpdir(), "agent-runtime-claims-test-")));
+  const buildIdentity = "source:terminal-claim-test";
+  const sessionFile = join(tempDir, "shared-session.jsonl");
+  const store = new AgentRuntimeFleetStore(join(tempDir, "fleet.sqlite"));
+  store.registerDomain({
+    buildIdentity,
+    runtimeDir: tempDir,
+    manifestPath: join(tempDir, "runtime.json"),
+    ledgerPath: join(tempDir, "workers.json"),
+    legacy: false,
+  });
+  const snapshot = (
+    runId: string,
+    stage: AgentRuntimeWorkerSnapshot["stage"],
+    taskId = "shared-task",
+  ): AgentRuntimeWorkerSnapshot => ({
+    botUid,
+    taskId,
+    runId,
+    runtimeId: "runtime-claim-test",
+    sessionId: "shared-session",
+    sessionFile,
+    process: null,
+    stage,
+    activeDispatchId: null,
+    dispatches: [],
+  });
+  const evidence = (
+    worker: AgentRuntimeWorkerSnapshot,
+  ): AgentRuntimeSettledTaskReceipt["runs"][number] => {
+    if (worker.stage !== "exited-confirmed" && worker.stage !== "not-spawned") {
+      throw new Error("Test receipt must describe a terminal worker");
+    }
+    return {
+      runtimeId: worker.runtimeId,
+      runId: worker.runId,
+      stage: worker.stage,
+      process: worker.process,
+      dispatches: [],
+    };
+  };
+  try {
+    const first = snapshot("terminal-before", "exited-confirmed");
+    const second = snapshot("terminal-also-unsettled", "exited-confirmed");
+    store.importWorkerSnapshot(buildIdentity, first);
+    store.importWorkerSnapshot(buildIdentity, second);
+    expect(() => store.importWorkerSnapshot(
+      buildIdentity,
+      snapshot("competing-before-settle", "active"),
+    )).toThrow(AgentRuntimeSessionBusyError);
+    const allRuns = [
+      { buildIdentity, snapshot: first },
+      { buildIdentity, snapshot: second },
+    ];
+    const receipt: AgentRuntimeSettledTaskReceipt = {
+      taskId: "shared-task",
+      terminalState: "cancelled",
+      resultHash: "a".repeat(64),
+      settledBy: null,
+      ...emptySettlementEvidence(),
+      runs: [evidence(first), evidence(second)],
+    };
+    expect(() => store.reconcileSettledTaskHistory([{
+      ...receipt,
+      runs: receipt.runs.slice(0, 1),
+    }], allRuns.slice(0, 1))).toThrow(/omits unsettled worker history/);
+    expect(() => store.importWorkerSnapshot(
+      buildIdentity,
+      snapshot("competing-after-partial-receipt", "active"),
+    )).toThrow(AgentRuntimeSessionBusyError);
+    store.reconcileSettledTaskHistory([receipt], allRuns);
+    expect(store.isDomainDrained(buildIdentity)).toBe(true);
+
+    const partialSessionFile = join(tempDir, "partial-session.jsonl");
+    const partialSnapshot = (
+      runId: string,
+      stage: AgentRuntimeWorkerSnapshot["stage"],
+      taskId = "partial-task",
+    ) => ({
+      ...snapshot(runId, stage, taskId),
+      sessionId: "partial-session",
+      sessionFile: partialSessionFile,
+    });
+    store.importWorkerSnapshot(buildIdentity, partialSnapshot("partial-first", "not-spawned"));
+    store.importWorkerSnapshot(buildIdentity, partialSnapshot("partial-second", "not-spawned"));
+    store.sealTask("partial-task");
+    const claimOnlyReceipt: AgentRuntimeSettledTaskReceipt = {
+      taskId: "partial-task",
+      terminalState: "cancelled",
+      resultHash: "b".repeat(64),
+      settledBy: null,
+      ...emptySettlementEvidence(),
+      runs: [],
+    };
+    expect(store.reconcileNotSpawnedTaskReceipt(claimOnlyReceipt, {
+      runtimeId: "runtime-claim-test",
+      runId: "partial-first",
+    })).toBe(true);
+    expect(store.hasSettledTaskReceipt(claimOnlyReceipt)).toBe(false);
+    expect(() => store.importWorkerSnapshot(
+      buildIdentity,
+      partialSnapshot("competing-partial", "active", "competing-partial-task"),
+    )).toThrow(AgentRuntimeSessionBusyError);
+    expect(store.reconcileNotSpawnedTaskReceipt(claimOnlyReceipt, {
+      runtimeId: "runtime-claim-test",
+      runId: "partial-second",
+    })).toBe(true);
+    expect(store.hasSettledTaskReceipt(claimOnlyReceipt)).toBe(true);
+    expect(() => store.importWorkerSnapshot(
+      buildIdentity,
+      partialSnapshot("after-partial-settlement", "active", "after-partial-task"),
+    )).not.toThrow();
+
+    store.importWorkerSnapshot(buildIdentity, snapshot("live-writer", "active", "live-task"));
+    expect(() => store.importWorkerSnapshot(
+      buildIdentity,
+      snapshot("terminal-history", "exited-confirmed", "live-task"),
+    )).toThrow(AgentRuntimeSessionBusyError);
+    expect(() => store.importWorkerSnapshot(
+      buildIdentity,
+      snapshot("competing-writer", "active", "live-task"),
+    )).toThrow(AgentRuntimeSessionBusyError);
+    store.updateRunStage({
+      buildIdentity,
+      runtimeId: "runtime-claim-test",
+      taskId: "live-task",
+      runId: "live-writer",
+      stage: "exited-confirmed",
+    });
+    expect(() => store.importWorkerSnapshot(
+      buildIdentity,
+      snapshot("competing-after-terminal-stage", "active", "live-task"),
+    )).toThrow(AgentRuntimeSessionBusyError);
+  } finally {
+    store.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+
+
+describe("agent runtime fleet", () => {
+  test("imports unresolved terminal history from a real legacy ledger without releasing its session", async () => {
+    const tempDir = await realpath(await mkdtemp(join(tmpdir(), "agent-runtime-legacy-history-test-")));
+    const stateDir = join(tempDir, "state");
+    const fixtureLog = join(tempDir, "omp-fixture.jsonl");
+    const sessionFile = join(tempDir, "shared-session.jsonl");
+    const legacyPaths = agentRuntimeDomainPaths(stateDir, botUid, "legacy");
+    const options = launchOptions(stateDir, fixtureLog);
+    let legacy: EnsureAgentRuntimeResult | undefined;
+    let fleet: AgentRuntimeFleet | undefined;
+    const handles = new Map<string, EnsureAgentRuntimeResult["handle"]>();
+
+    try {
+      legacy = await ensureAgentRuntime(options);
+      const legacyRuntimeId = legacy.handle.runtimeId;
+      handles.set(legacyRuntimeId, legacy.handle);
+      for (const runId of ["run-old-unknown", "run-final-completed"]) {
+        const dispatchId = `dispatch-${runId}`;
+        const worker = await legacy.client.createWorker({
+          taskId: "task-legacy-history",
+          runId,
+          workerOptions: workerOptions(tempDir, sessionFile),
+        });
+        await worker.dispatch({ dispatchId, kind: "prompt", text: `complete ${runId}` });
+        expect((await worker.watchRun(dispatchId, 0, () => {})).state).toBe("completed");
+        expect(await worker.stop()).toBe(true);
+      }
+
+      await legacy.client.disconnect();
+      await legacy.handle.shutdown();
+      await waitForExit(legacy.handle.pid);
+
+      type LedgerEntry = {
+        readonly runId: string;
+        readonly dispatchMap: Record<string, { state: string }>;
+      };
+      const ledger = JSON.parse(await readFile(legacyPaths.ledgerPath, "utf8")) as LedgerEntry[];
+      const unresolved = ledger.find(entry => entry.runId === "run-old-unknown");
+      const finalRun = ledger.find(entry => entry.runId === "run-final-completed");
+      if (!unresolved?.dispatchMap["dispatch-run-old-unknown"]) {
+        throw new Error("The legacy fixture did not persist its first dispatch");
+      }
+      if (!finalRun?.dispatchMap["dispatch-run-final-completed"]) {
+        throw new Error("The legacy fixture did not persist its final dispatch");
+      }
+      unresolved.dispatchMap["dispatch-run-old-unknown"].state = "unknown";
+      expect(finalRun.dispatchMap["dispatch-run-final-completed"].state).toBe("completed");
+      await writeFile(legacyPaths.ledgerPath, JSON.stringify(ledger));
+
+      const recoveredFleet = await ensureAgentRuntimeFleet(options);
+      fleet = recoveredFleet;
+      const recoveredLegacy = recoveredFleet.byRuntimeId(legacyRuntimeId);
+      expect(recoveredLegacy).toBeDefined();
+      expect(recoveredLegacy!.handle.processIdentity).not.toBe(legacy.handle.processIdentity);
+      await expectRuntimeErrorCode(recoveredFleet.current.client.createWorker({
+        taskId: "task-competing-legacy-history",
+        runId: "run-competing-legacy-history",
+        workerOptions: workerOptions(tempDir, sessionFile),
+      }), AGENT_RUNTIME_SESSION_BUSY_CODE);
+    } finally {
+      if (fleet) {
+        const runtimes = fleet.all();
+        await fleet.disconnect().catch(() => {});
+        for (const runtime of runtimes) handles.set(runtime.handle.runtimeId, runtime.handle);
+      }
+      if (legacy) {
+        await legacy.client.disconnect().catch(() => {});
+        await legacy.handle.shutdown().catch(() => {});
+      }
+      for (const handle of handles.values()) {
+        await handle.shutdown().catch(() => {});
+        await waitForExit(handle.pid).catch(() => {});
+      }
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+  test("keeps claim-only sessions busy when the runtime cannot be connected", async () => {
+    const tempDir = await realpath(await mkdtemp(join(tmpdir(), "agent-runtime-unreachable-claim-test-")));
+    const stateDir = join(tempDir, "state");
+    const runtimePaths = agentRuntimeDomainPaths(stateDir, botUid, getAgentRuntimeBuildIdentity());
+    let fleet: AgentRuntimeFleet | undefined;
+    let runtimeHandle: EnsureAgentRuntimeResult["handle"] | undefined;
+    let store: AgentRuntimeFleetStore | undefined;
+    let originalManifest: string | undefined;
+    try {
+      fleet = await ensureAgentRuntimeFleet(launchOptions(stateDir, join(tempDir, "fixture.jsonl")));
+      runtimeHandle = fleet.current.handle;
+      originalManifest = await readFile(runtimePaths.manifestPath, "utf8");
+      await fleet.claimSession({
+        taskId: "task-unreachable-claim",
+        runId: "run-unreachable-claim",
+        sessionId: "unreachable-session",
+      });
+      const manifest = JSON.parse(originalManifest) as Record<string, unknown>;
+      manifest.secret = "invalid-runtime-secret";
+      await writeFile(runtimePaths.manifestPath, JSON.stringify(manifest));
+      await fleet.current.client.disconnect();
+
+      const receipt: AgentRuntimeSettledTaskReceipt = {
+        taskId: "task-unreachable-claim",
+        terminalState: "cancelled",
+        resultHash: "a".repeat(64),
+        settledBy: null,
+        ...emptySettlementEvidence(),
+        runs: [],
+      };
+      expect(fleet.isTaskReceiptSettled(receipt)).toBe(false);
+      expect(await fleet.releaseSession({
+        runtimeId: runtimeHandle.runtimeId,
+        taskId: "task-unreachable-claim",
+        runId: "run-unreachable-claim",
+        receipt,
+      })).toBe(false);
+      expect(fleet.isTaskReceiptSettled(receipt)).toBe(false);
+
+      store = new AgentRuntimeFleetStore(runtimePaths.fleetStorePath);
+      expect(() => store!.claimSession({
+        runtimeId: runtimeHandle!.runtimeId,
+        taskId: "task-unreachable-competitor",
+        runId: "run-unreachable-competitor",
+        sessionId: "unreachable-session",
+      }, getAgentRuntimeBuildIdentity())).toThrow(AgentRuntimeSessionBusyError);
+    } finally {
+      if (originalManifest !== undefined) {
+        await writeFile(runtimePaths.manifestPath, originalManifest);
+      }
+      store?.close();
+      if (fleet) await fleet.disconnect().catch(() => {});
+      if (runtimeHandle) {
+        await runtimeHandle.shutdown().catch(() => {});
+        await waitForExit(runtimeHandle.pid).catch(() => {});
+      }
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+  test("adopts a live legacy domain, excludes the same session, fences cancellation across domains, and drains only after settlement", async () => {
+    const tempDir = await realpath(await mkdtemp(join(tmpdir(), "agent-runtime-fleet-test-")));
+    const stateDir = join(tempDir, "state");
+    const fixtureLog = join(tempDir, "omp-fixture.jsonl");
+    const sharedSessionFile = join(tempDir, "shared-session.jsonl");
+    const legacyOptions = launchOptions(stateDir, fixtureLog);
+    let legacy: EnsureAgentRuntimeResult | undefined;
+    let fleet: AgentRuntimeFleet | undefined;
+    const domainHandles = new Map<string, EnsureAgentRuntimeResult["handle"]>();
+
+    try {
+      legacy = await ensureAgentRuntime(legacyOptions);
+      domainHandles.set(legacy.handle.runtimeId, legacy.handle);
+      const legacyWorker = await legacy.client.createWorker({
+        taskId: "task-cross-domain-cancel",
+        runId: "run-legacy",
+        workerOptions: workerOptions(tempDir, sharedSessionFile),
+      });
+
+      fleet = await ensureAgentRuntimeFleet(legacyOptions);
+      for (const runtime of fleet.all()) domainHandles.set(runtime.handle.runtimeId, runtime.handle);
+      await expectRuntimeErrorCode(legacy.client.listWorkers(), AGENT_RUNTIME_SUPERSEDED_CODE);
+      expect(fleet.current.client.connected).toBe(true);
+
+      const firstCurrentRuntimeId = fleet.current.handle.runtimeId;
+      const firstCurrentHandle = fleet.current.handle;
+      await fleet.disconnect();
+      await firstCurrentHandle.shutdown();
+      await waitForExit(firstCurrentHandle.pid);
+      fleet = await ensureAgentRuntimeFleet(legacyOptions);
+      for (const runtime of fleet.all()) domainHandles.set(runtime.handle.runtimeId, runtime.handle);
+      expect(fleet.current.handle.runtimeId).not.toBe(firstCurrentRuntimeId);
+      expect(fleet.sameRuntimeDomain(firstCurrentRuntimeId, fleet.current.handle.runtimeId)).toBe(true);
+
+      const adoptedLegacy = fleet.byRuntimeId(legacy.handle.runtimeId);
+      expect(adoptedLegacy).toBeDefined();
+      expect(fleet.sameRuntimeDomain(legacy.handle.runtimeId, fleet.current.handle.runtimeId)).toBe(false);
+      expect(fleet.all().map(runtime => runtime.handle.runtimeId)).toContain(legacy.handle.runtimeId);
+      expect(adoptedLegacy!.handle.runtimeId).toBe(legacy.handle.runtimeId);
+
+      const claimReceipt: AgentRuntimeSettledTaskReceipt = {
+        taskId: "task-claim-session",
+        terminalState: "cancelled",
+        resultHash: "a".repeat(64),
+        settledBy: null,
+        ...emptySettlementEvidence(),
+        runs: [],
+      };
+      expect(fleet.isTaskReceiptSettled(claimReceipt)).toBe(false);
+      expect(await fleet.releaseSession({
+        runtimeId: fleet.current.handle.runtimeId,
+        taskId: "task-claim-session",
+        runId: "run-claim-session",
+        receipt: claimReceipt,
+      })).toBe(false);
+      await fleet.claimSession({
+        taskId: "task-claim-session",
+        runId: "run-claim-session",
+        sessionId: "claim-only-session",
+      });
+      expect(await fleet.releaseSession({
+        runtimeId: fleet.current.handle.runtimeId,
+        taskId: "task-claim-session",
+        runId: "run-claim-session",
+        receipt: claimReceipt,
+      })).toBe(true);
+      expect(fleet.isTaskReceiptSettled(claimReceipt)).toBe(true);
+
+      const alteredReceipt: AgentRuntimeSettledTaskReceipt = {
+        ...claimReceipt,
+        runs: [{
+          runtimeId: "forged-runtime",
+          runId: "forged-run",
+          stage: "not-spawned",
+          process: null,
+          dispatches: [],
+        }],
+      };
+      expect(fleet.isTaskReceiptSettled(alteredReceipt)).toBe(false);
+      await expectRuntimeErrorCode(fleet.current.client.createWorker({
+        taskId: "task-competing-session",
+        runId: "run-competing-session",
+        workerOptions: workerOptions(tempDir, sharedSessionFile),
+      }), AGENT_RUNTIME_SESSION_BUSY_CODE);
+
+      const attachedLegacy = await adoptedLegacy!.client.attachWorker({
+        taskId: legacyWorker.snapshot.taskId,
+        runId: legacyWorker.snapshot.runId,
+        sessionId: legacyWorker.sessionId,
+      });
+      const currentCwd = join(tempDir, "current-cwd");
+      await mkdir(currentCwd);
+      const currentWorker = await fleet.current.client.createWorker({
+        taskId: "task-cross-domain-cancel",
+        runId: "run-current",
+        workerOptions: workerOptions(currentCwd, join(currentCwd, "current-session.jsonl")),
+      });
+
+      const seals = await fleet.sealTask("task-cross-domain-cancel");
+      expect(seals.flatMap(seal => seal.workers).map(worker => worker.runId).sort()).toEqual([
+        "run-current",
+        "run-legacy",
+      ]);
+      expect(await attachedLegacy.stop()).toBe(true);
+      expect(await currentWorker.stop()).toBe(true);
+      const cancellationReceipt = await settledReceiptForTask(
+        fleet,
+        "task-cross-domain-cancel",
+        "cancelled",
+      );
+      expect(await fleet.releaseSession({
+        runtimeId: legacy.handle.runtimeId,
+        taskId: "task-cross-domain-cancel",
+        runId: "run-legacy",
+        receipt: cancellationReceipt,
+      })).toBe(true);
+      expect(await fleet.releaseSession({
+        runtimeId: fleet.current.handle.runtimeId,
+        taskId: "task-cross-domain-cancel",
+        runId: "run-current",
+        receipt: cancellationReceipt,
+      })).toBe(true);
+
+      const replacement = await fleet.current.client.createWorker({
+        taskId: "task-session-after-release",
+        runId: "run-session-after-release",
+        workerOptions: workerOptions(tempDir, sharedSessionFile),
+      });
+      expect(replacement.sessionFile).toBe(sharedSessionFile);
+      expect(await replacement.stop()).toBe(true);
+      expect(await fleet.releaseSession({
+        runtimeId: fleet.current.handle.runtimeId,
+        taskId: "task-session-after-release",
+        runId: "run-session-after-release",
+        receipt: await settledReceiptForTask(fleet, "task-session-after-release", "cancelled"),
+      })).toBe(true);
+
+      await fleet.drainRetired();
+      await waitForExit(legacy.handle.pid);
+      expect(fleet.byRuntimeId(legacy.handle.runtimeId)).toBeUndefined();
+    } finally {
+      if (fleet) {
+        const all = fleet.all();
+        await fleet.disconnect().catch(() => {});
+        for (const runtime of all) {
+          await runtime.handle.shutdown().catch(() => {});
+          domainHandles.set(runtime.handle.runtimeId, runtime.handle);
+        }
+      }
+      if (legacy) {
+        await legacy.client.disconnect().catch(() => {});
+        await legacy.handle.shutdown().catch(() => {});
+      }
+      for (const handle of domainHandles.values()) await handle.shutdown().catch(() => {});
+      for (const handle of domainHandles.values()) await waitForExit(handle.pid).catch(() => {});
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+});

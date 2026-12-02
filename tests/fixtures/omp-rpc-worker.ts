@@ -31,6 +31,8 @@ type Scenario =
 	| "fork"
 	| "fork-not-ready"
 	| "session-settled"
+	| "session-settled-output"
+	| "steer-session-settled"
 	| "goal-run"
 	| "goal-no-generation"
 	| "goal-no-progress"
@@ -90,6 +92,7 @@ type Scenario =
 	| "host-tool-retry-second-only"
 	| "host-tool-retry-reverse-order"
 	| "host-tool-retry-unmatched"
+	| "host-tool-retry-identical-null-id"
 	| "host-unknown"
 	| "host-cancel"
 	| "host-stop"
@@ -273,11 +276,34 @@ const sessionFile = forkArg
 const sessionScope = flag("--fixture-session-by-cwd") === "yes"
 	? `-${createHash("sha256").update(resolve(cwdArg)).digest("hex").slice(0, 12)}`
 	: "";
+let resumedSessionId: string | undefined;
+if (resumeArg && existsSync(sessionFile)) {
+	const headerLine = readFileSync(sessionFile, "utf8").split(/\r?\n/u, 1)[0];
+	let header: unknown;
+	try {
+		header = JSON.parse(headerLine ?? "");
+	} catch {
+		throw new Error("resumed fixture session has an invalid header");
+	}
+	if (
+		typeof header !== "object"
+		|| header === null
+		|| Array.isArray(header)
+		|| !("type" in header)
+		|| header.type !== "session"
+		|| !("id" in header)
+		|| typeof header.id !== "string"
+		|| header.id.length === 0
+	) {
+		throw new Error("resumed fixture session has no valid identity");
+	}
+	resumedSessionId = header.id;
+}
 const sessionId = forkArg && forkState === "same-session"
 	? flag("--fixture-source-session-id") ?? `fixture-session-${scenario}${sessionScope}`
 	: forkArg
 		? `fixture-session-${scenario}${sessionScope}-forked`
-		: `fixture-session-${scenario}${sessionScope}`;
+		: resumedSessionId ?? `fixture-session-${scenario}${sessionScope}`;
 /**
  * `--model` mirrors the real CLI: the first slash separates provider from model id, an optional
  * `:level` suffix sets the thinking level, and a worker started with it reports both.
@@ -377,7 +403,7 @@ let pendingHostToolCallId: string | undefined;
 let pendingHostToolName: string | undefined;
 type PendingHostToolRetryBatch = {
 	requestIds: readonly string[];
-	toolCallId: string;
+	toolCallId: string | null | undefined;
 	toolName: string;
 	acceptedRequestIds: readonly string[];
 	results: Map<string, Frame>;
@@ -464,9 +490,9 @@ function persistSessionHeader(): void {
 	writeFileSync(sessionFile, `${JSON.stringify(header)}\n`, "utf8");
 }
 
-// Resume selects an existing session; native fork creates a distinct one before
+// Resume preserves an existing session identity; native fork creates a distinct one before
 // startup finishes. Neither path receives a prompt during initialization.
-if (resumeArg || forkArg) persistSessionHeader();
+if (forkArg || (resumeArg && !existsSync(sessionFile))) persistSessionHeader();
 
 appendLog({
 	kind: "startup",
@@ -681,6 +707,19 @@ async function emitSessionSettledScenario(id: string | undefined): Promise<void>
 	await holdFixtureGate(markerPath);
 	emitHostToolCall();
 	appendLog({ kind: "second_turn_started", id });
+}
+async function emitSessionSettledOutputScenario(id: string | undefined): Promise<void> {
+	emit({ type: "agent_start" });
+	emitAssistantMessage("fixture initial output", 0);
+	emit({ type: "agent_end", messages: [], isTerminal: true });
+	const markerPath = flag("--fixture-marker");
+	if (!markerPath) throw new Error("session-settled-output fixture needs a marker path");
+	await holdFixtureGate(markerPath);
+	const logPath = flag("--fixture-log");
+	if (!logPath) throw new Error("session-settled-output fixture needs a log path");
+	await holdFixtureGate(`${logPath}.settled`);
+	emit({ type: "session_settled" });
+	appendLog({ kind: "session_settled", id });
 }
 async function emitMessageEndScenario(id: string | undefined): Promise<void> {
 	const messageId = "fixture-message-end-1";
@@ -1120,14 +1159,14 @@ function emitHostToolCall(): void {
 
 function emitHostToolRetryCalls(): void {
 	const requestIds = ["fixture-host-retry-1", "fixture-host-retry-2"] as const;
-	const acceptedRequestIds = scenario === "host-tool-retry-both"
+	const acceptedRequestIds = scenario === "host-tool-retry-both" || scenario === "host-tool-retry-identical-null-id"
 		? requestIds
 		: scenario === "host-tool-retry-first-only"
 			? [requestIds[0]]
 			: scenario === "host-tool-retry-second-only" || scenario === "host-tool-retry-unmatched"
 				? [requestIds[1]]
 				: [requestIds[1], requestIds[0]];
-	const toolCallId = "fixture-tool-call-retry";
+	const toolCallId = scenario === "host-tool-retry-identical-null-id" ? null : "fixture-tool-call-retry";
 	const toolName = flag("--host-tool-name") ?? "fixture_echo";
 	pendingHostToolRetry = {
 		requestIds,
@@ -2763,6 +2802,10 @@ async function handlePrompt(id: string | undefined, message: string): Promise<vo
 		emit({ type: "agent_end", messages: [], willContinue: false });
 		return;
 	}
+	if (scenario === "session-settled-output") {
+		promptTimer = setTimeout(() => void emitSessionSettledOutputScenario(id), 35);
+		return;
+	}
 	if (scenario === "session-settled") {
 		promptTimer = setTimeout(() => void emitSessionSettledScenario(id), 35);
 		return;
@@ -2837,6 +2880,7 @@ async function handlePrompt(id: string | undefined, message: string): Promise<vo
 		|| scenario === "host-tool-retry-second-only"
 		|| scenario === "host-tool-retry-reverse-order"
 		|| scenario === "host-tool-retry-unmatched"
+		|| scenario === "host-tool-retry-identical-null-id"
 	) {
 		emitHostToolRetryCalls();
 		return;
@@ -2863,7 +2907,7 @@ async function handlePrompt(id: string | undefined, message: string): Promise<vo
 		}, 15);
 		return;
 	}
-	if (scenario === "steer") {
+	if (scenario === "steer" || scenario === "steer-session-settled") {
 		// The run stays open until a steering frame arrives; only that frame ends it.
 		emit({ type: "agent_start" });
 		emitAssistantMessage("fixture first turn", 1, true);
@@ -3499,6 +3543,7 @@ function handleCommand(command: Frame): void {
 			|| scenario === "host-tool-retry-second-only"
 			|| scenario === "host-tool-retry-reverse-order"
 			|| scenario === "host-tool-retry-unmatched"
+			|| scenario === "host-tool-retry-identical-null-id"
 		) {
 			handleHostToolRetryResult(id, command);
 			return;
@@ -3552,6 +3597,10 @@ function handleCommand(command: Frame): void {
 		emit({ type: "message_end", message: steerMessage });
 		emitAssistantMessage(`fixture steered turn: ${steered}`, 2, true);
 		emit({ type: "agent_end", messages: [], willContinue: false });
+		if (scenario === "steer-session-settled") {
+			emit({ type: "session_settled" });
+			appendLog({ kind: "session_settled", id });
+		}
 		streaming = false;
 		return;
 	}

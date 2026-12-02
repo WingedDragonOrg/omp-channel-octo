@@ -9,8 +9,10 @@ import type { ChatTarget, RestartPort } from "../src/contracts";
 import type { ChannelStore } from "../src/store";
 import { openChannelStore } from "../src/store";
 import type { TaskRecord } from "../src/store/store-records";
-import { ensureAgentRuntime, type EnsureAgentRuntimeResult } from "../src/runtime/agent-runtime.ts";
+import { agentRuntimeDomainPaths, ensureAgentRuntime, type EnsureAgentRuntimeResult } from "../src/runtime/agent-runtime.ts";
 import type { AgentRuntimeWorkerSnapshot } from "../src/runtime/agent-runtime-protocol.ts";
+import { getAgentRuntimeBuildIdentity } from "../src/runtime/aot-runtime.ts";
+import type { AgentRuntimeFleet } from "../src/runtime/agent-runtime-fleet.ts";
 
 import {
   FakeTransport,
@@ -701,13 +703,13 @@ test("confirmed startup exit reschedules related queued work without reversing F
       listWorkers(): Promise<readonly AgentRuntimeWorkerSnapshot[]>;
     };
     const internal = harness.service as unknown as {
-      agentRuntime: { handle: { runtimeId: string }; client: RuntimeClientForTest };
+      agentRuntimeFleet: AgentRuntimeFleet;
       scheduler: {
         settle(): Promise<unknown>;
         waitForTaskSettlement(taskId: string): Promise<void>;
       };
     };
-    const client = internal.agentRuntime.client;
+    const client = internal.agentRuntimeFleet.current.client as unknown as RuntimeClientForTest;
     client.createWorker = async input => {
       const run = { taskId: input.taskId, runId: input.runId, cwd: input.workerOptions.cwd };
       createOrder.push(run.taskId);
@@ -731,7 +733,7 @@ test("confirmed startup exit reschedules related queued work without reversing F
         botUid: bot.uid,
         taskId: lastRun.taskId,
         runId: lastRun.runId,
-        runtimeId: internal.agentRuntime.handle.runtimeId,
+        runtimeId: internal.agentRuntimeFleet.current.handle.runtimeId,
         sessionId: "fixture-session",
         sessionFile: join(lastRun.cwd, "fixture-session.jsonl"),
         process: {
@@ -789,7 +791,7 @@ test("confirmed startup exit reschedules related queued work without reversing F
       botUid: bot.uid,
       taskId: firstRun.taskId,
       runId: firstRun.runId,
-      runtimeId: internal.agentRuntime.handle.runtimeId,
+      runtimeId: internal.agentRuntimeFleet.current.handle.runtimeId,
       sessionId: "fixture-session",
       sessionFile: join(firstRun.cwd, "fixture-session.jsonl"),
       process: {
@@ -815,7 +817,7 @@ test("confirmed startup exit reschedules related queued work without reversing F
   } finally {
     releaseCreation.resolve();
     releaseProbe.resolve([]);
-    if (harness) await closeCoreHarness(harness, { remove: false });
+    if (harness) await closeCoreHarness(harness, { remove: false, shutdownRuntimes: true });
     if (runtime) {
       await runtime.client.disconnect();
       await runtime.handle.shutdown().catch(() => {});
@@ -865,13 +867,13 @@ test("cancel racing an unconfirmed runtime worker creation keeps related queued 
       listWorkers(): Promise<readonly AgentRuntimeWorkerSnapshot[]>;
     };
     const internal = harness.service as unknown as {
-      agentRuntime: { handle: { runtimeId: string }; client: RuntimeClientForTest };
+      agentRuntimeFleet: AgentRuntimeFleet;
       scheduler: {
         settle(): Promise<unknown>;
         waitForTaskSettlement(taskId: string): Promise<void>;
       };
     };
-    const client = internal.agentRuntime.client;
+    const client = internal.agentRuntimeFleet.current.client as unknown as RuntimeClientForTest;
     Object.defineProperty(client, "protocolVersion", { configurable: true, value: 3 });
     client.createWorker = async input => {
       createCalls += 1;
@@ -911,7 +913,7 @@ test("cancel racing an unconfirmed runtime worker creation keeps related queued 
       botUid: bot.uid,
       taskId: run.taskId,
       runId: run.runId,
-      runtimeId: internal.agentRuntime.handle.runtimeId,
+      runtimeId: internal.agentRuntimeFleet.current.handle.runtimeId,
       sessionId: task.sessionId,
       sessionFile: join(run.cwd, "unknown.jsonl"),
       process: {
@@ -945,7 +947,7 @@ test("cancel racing an unconfirmed runtime worker creation keeps related queued 
   } finally {
     releaseCreation.resolve();
     releaseProbe.resolve([]);
-    if (harness) await closeCoreHarness(harness, { remove: false });
+    if (harness) await closeCoreHarness(harness, { remove: false, shutdownRuntimes: true });
     if (runtime) {
       await runtime.client.disconnect();
       await runtime.handle.shutdown().catch(() => {});
@@ -1630,12 +1632,12 @@ test("settled terminal runtime history releases queued work in the same cwd", as
       "original terminal task",
     );
     const runtimeState = harness.service as unknown as {
-      agentRuntime: EnsureAgentRuntimeResult;
+      agentRuntimeFleet: AgentRuntimeFleet;
       scheduler: { waitForTaskSettlement(taskId: string): Promise<void> };
     };
-    runtimeHandle = runtimeState.agentRuntime.handle;
+    runtimeHandle = runtimeState.agentRuntimeFleet.current.handle;
     await runtimeState.scheduler.waitForTaskSettlement(completedTask.id);
-    const completedSnapshot = (await runtimeState.agentRuntime.client.listWorkers())
+    const completedSnapshot = (await runtimeState.agentRuntimeFleet.current.client.listWorkers())
       .find(snapshot => snapshot.taskId === completedTask.id);
     if (!completedSnapshot) throw new Error("completed task runtime history is missing");
     expect(completedSnapshot.stage).toBe("exited-confirmed");
@@ -1643,6 +1645,34 @@ test("settled terminal runtime history releases queued work in the same cwd", as
       { dispatchId: completedTask.id, state: "completed" },
     ]);
     expect(observer.getWorkerLedgerForTask(completedTask.id)?.state).toBe("stopped");
+    const receiptBeforeRestart = observer.getTaskSettlementReceipt(bot.uid, completedTask.id);
+    if (receiptBeforeRestart === null || receiptBeforeRestart.settledBy === null) {
+      throw new Error("completed task settlement receipt is missing its settled run");
+    }
+    const priorSettlement = receiptBeforeRestart.settledBy;
+    const priorReceiptRun = receiptBeforeRestart.runs.find(run => run.runId === completedSnapshot.runId);
+    if (priorReceiptRun === undefined) throw new Error("completed task settlement receipt run is missing");
+    expect(priorSettlement).toMatchObject({
+      runId: completedSnapshot.runId,
+      dispatchId: completedTask.id,
+    });
+    expect(priorReceiptRun.runtimeId).toBe(priorSettlement.runtimeId);
+    expect(runtimeState.agentRuntimeFleet.sameRuntimeDomain(
+      priorReceiptRun.runtimeId,
+      completedSnapshot.runtimeId,
+    )).toBe(true);
+    expect(priorReceiptRun).toMatchObject({
+      stage: "exited-confirmed",
+      dispatches: [{ dispatchId: completedTask.id, state: "completed" }],
+    });
+    if (priorReceiptRun.process === null || completedSnapshot.process === null) {
+      throw new Error("completed task process identity is missing from settlement evidence");
+    }
+    expect(priorReceiptRun.process).toEqual({
+      pid: completedSnapshot.process.pid,
+      pgid: completedSnapshot.process.pgid,
+      identity: completedSnapshot.process.identity,
+    });
 
     observer.close();
     observer = undefined;
@@ -1651,8 +1681,7 @@ test("settled terminal runtime history releases queued work in the same cwd", as
     runtimeHandle = undefined;
     harness = undefined;
 
-    const digest = createHash("sha256").update(stateDir).update("\0").update(bot.uid).digest("hex").slice(0, 24);
-    const workersPath = join(stateDir, "agent-runtime", digest, "workers.json");
+    const workersPath = agentRuntimeDomainPaths(stateDir, bot.uid, getAgentRuntimeBuildIdentity()).ledgerPath;
     type StoredDispatch = {
       dispatchId: string;
       kind: "prompt" | "resume" | "goal";
@@ -1686,9 +1715,9 @@ test("settled terminal runtime history releases queued work in the same cwd", as
       ...completedRecord,
       runId: "old-no-session-startup",
       sessionId: "",
-      sessionFile: "",
-      process: null,
-      stage: "not-spawned" as const,
+      sessionFile: completedRecord.sessionFile,
+      process: completedRecord.process,
+      stage: "exited-confirmed" as const,
       activeDispatchId: null,
       startupFailure: { code: "spawn-failed", diagnostic: "old startup attempt" },
       startupCwd: cwd,
@@ -1724,8 +1753,17 @@ test("settled terminal runtime history releases queued work in the same cwd", as
       "same-directory queued task",
     );
     expect(followup).toMatchObject({ state: "completed", cwd });
-    const recoveredService = harness.service as unknown as { agentRuntime: EnsureAgentRuntimeResult };
-    const recoveredRuntime = recoveredService.agentRuntime;
+    const receiptAfterRestart = observer.getTaskSettlementReceipt(bot.uid, completedTask.id);
+    if (receiptAfterRestart === null) throw new Error("recovered task settlement receipt is missing");
+    expect(receiptAfterRestart.settledBy).toEqual(receiptBeforeRestart.settledBy);
+    expect(receiptAfterRestart.runs.filter(run => run.runId === priorReceiptRun.runId)).toEqual([priorReceiptRun]);
+    const recoveredService = harness.service as unknown as { agentRuntimeFleet: AgentRuntimeFleet };
+    const recoveredRuntime = recoveredService.agentRuntimeFleet.current;
+    expect(recoveredRuntime.handle.runtimeId).not.toBe(priorSettlement.runtimeId);
+    expect(recoveredService.agentRuntimeFleet.sameRuntimeDomain(
+      priorSettlement.runtimeId,
+      recoveredRuntime.handle.runtimeId,
+    )).toBe(true);
     runtimeHandle = recoveredRuntime.handle;
     const retainedHistory = (await recoveredRuntime.client.listWorkers())
       .filter(snapshot => snapshot.taskId === completedTask.id);
@@ -1735,7 +1773,7 @@ test("settled terminal runtime history releases queued work in the same cwd", as
       completedSnapshot.runId,
     ]);
     expect(retainedHistory[0]).toMatchObject({
-      stage: "not-spawned",
+      stage: "exited-confirmed",
       sessionId: "",
       activeDispatchId: null,
       dispatches: [],
@@ -1808,9 +1846,9 @@ for (const mismatch of [false, true]) {
       const emptyStartupAttempt = {
         ...priorRecord,
         sessionId: "",
-        sessionFile: "",
-        process: null,
-        stage: "not-spawned",
+        sessionFile: snapshot.sessionFile,
+        process: snapshot.process,
+        stage: "exited-confirmed",
         activeDispatchId: null,
         dispatches: [],
         startupFailure: { code: "spawn-failed", diagnostic: "fixture startup before session" },
@@ -1838,6 +1876,7 @@ for (const mismatch of [false, true]) {
           ...target,
           payload: JSON.stringify({ question: "Continue?", toolCallId: "fixture-tool-call-1" }),
         });
+        if (!mismatch) store.setQuestionCard(questionId, "fixture-existing-ask-card");
         seedQueuedTask(store, taskRow({
           id: "independent-task",
           botUid: bot.uid,
@@ -1866,15 +1905,34 @@ for (const mismatch of [false, true]) {
           startupTimeoutMs: 5_000,
         },
       });
-      recoveredRuntime = (harness.service as unknown as { agentRuntime: EnsureAgentRuntimeResult }).agentRuntime.handle;
+      harness.transport.cardSupported = true;
       const runtimeState = harness.service as unknown as {
-        agentRuntime: EnsureAgentRuntimeResult;
+        agentRuntimeFleet: AgentRuntimeFleet;
         unknownDispatchScopes: Map<string, unknown>;
+        coldRuntimeHandoffs: Map<string, unknown>;
+        hotTaskSnapshots: Map<string, unknown>;
+        scheduler: { waitForTaskSettlement(taskId: string): Promise<void> };
+        releaseSettledRuntimeTaskClaims: (
+          botUid: string,
+          taskId: string,
+          expectedRuns: readonly {
+            readonly runtimeId: string;
+            readonly runId: string;
+            readonly process?: AgentRuntimeWorkerSnapshot["process"];
+          }[],
+          knownSnapshots?: readonly AgentRuntimeWorkerSnapshot[],
+          settledBy?: { readonly runtimeId: string; readonly runId: string; readonly dispatchId: string } | null,
+        ) => Promise<boolean>;
       };
-      expect((await runtimeState.agentRuntime.client.listWorkers()).find(value => value.taskId === taskId)
-        ?.dispatches[0]?.state).toBe("unknown");
-      const taskHistory = (await runtimeState.agentRuntime.client.listWorkers())
-        .filter(value => value.taskId === taskId);
+      const domainHistories = await Promise.all(runtimeState.agentRuntimeFleet.all().map(async runtime => ({
+        runtime,
+        workers: await runtime.client.listWorkers(),
+      })));
+      const taskDomain = domainHistories.find(domain => domain.workers.some(value => value.taskId === taskId));
+      if (!taskDomain) throw new Error("recovered runtime task is missing from the fleet");
+      recoveredRuntime = taskDomain.runtime.handle;
+      expect(taskDomain.workers.find(value => value.taskId === taskId)?.dispatches[0]?.state).toBe("unknown");
+      const taskHistory = taskDomain.workers.filter(value => value.taskId === taskId);
       expect(taskHistory).toHaveLength(3);
       expect(taskHistory.filter(value => value.sessionId === ""
         && value.activeDispatchId === null && value.dispatches.length === 0)).toHaveLength(2);
@@ -1900,17 +1958,71 @@ for (const mismatch of [false, true]) {
         }
 
         expect(observer.getQuestion(questionId)?.state).toBe("pending");
+        expect(harness.transport.sentCards).toHaveLength(0);
         await submitAndWaitForIngressHandoff(harness, inbound({ messageId: "later", ...target, text: "/queue later prompt" }));
         const later = observer.getLatestTask(bot.uid, target);
         if (!later || later.id === taskId) throw new Error("later task was not accepted");
         expect(later.state).toBe("queued");
+        let partialHistoryVerified = false;
+        const settlementService = harness.service as unknown as {
+          releaseSettledRuntimeTaskClaims: typeof runtimeState.releaseSettledRuntimeTaskClaims;
+        };
+        const releaseSettlement = runtimeState.releaseSettledRuntimeTaskClaims.bind(harness.service);
+        settlementService.releaseSettledRuntimeTaskClaims = async (
+          releaseBotUid,
+          releaseTaskId,
+          expectedRuns,
+          knownSnapshots,
+          settledBy,
+        ) => {
+          if (releaseTaskId === taskId && knownSnapshots === undefined && !partialHistoryVerified) {
+            const partialSnapshots = (await runtimeState.agentRuntimeFleet.current.client.listWorkers())
+              .filter(snapshot => snapshot.botUid === bot.uid && snapshot.taskId === taskId);
+            expect(partialSnapshots.length).toBeGreaterThan(0);
+            const claimsBefore = runtimeState.agentRuntimeFleet.unsettledRunsForTask(taskId);
+            expect(claimsBefore).toHaveLength(4);
+            const draftBefore = observer.getTaskSettlementReceipt(bot.uid, taskId);
+            if (draftBefore === null) throw new Error("completed task settlement draft is missing");
+            expect(await releaseSettlement(
+              releaseBotUid,
+              releaseTaskId,
+              expectedRuns,
+              partialSnapshots,
+              settledBy,
+            )).toBe(false);
+            expect(runtimeState.agentRuntimeFleet.unsettledRunsForTask(taskId)).toEqual(claimsBefore);
+            expect(observer.getTaskSettlementReceipt(bot.uid, taskId)).toEqual(draftBefore);
+            partialHistoryVerified = true;
+          }
+          return await releaseSettlement(
+            releaseBotUid,
+            releaseTaskId,
+            expectedRuns,
+            knownSnapshots,
+            settledBy,
+          );
+        };
         await submitAndWaitForIngressHandoff(harness, inbound({ messageId: "answer", ...target, text: "yes" }));
+        expect(observer.getQuestion(questionId))
+          .toMatchObject({ state: "answered", answer: "yes", answeredBy: "owner-1" });
         const resumed = await waitForTaskUntil(
           () => observer.getTask(taskId),
           task => task.state === "completed" || task.state === "failed",
           "recovered question task",
         );
         expect(resumed.state).toBe("completed");
+        await runtimeState.scheduler.waitForTaskSettlement(taskId);
+        expect(partialHistoryVerified).toBe(true);
+        const receiptAfterResume = observer.getTaskSettlementReceipt(bot.uid, taskId);
+        if (receiptAfterResume === null) throw new Error("resumed task settlement receipt is missing");
+        expect(receiptAfterResume.runs.map(run => run.runId).sort()).toEqual([
+          "old-no-session-startup-1",
+          "old-no-session-startup-2",
+          "old-run",
+          receiptAfterResume.settledBy?.runId ?? "",
+        ].sort());
+        expect(runtimeState.agentRuntimeFleet.unsettledRunsForTask(taskId)).toEqual([]);
+        expect(runtimeState.unknownDispatchScopes.has(taskId)).toBe(false);
         const resumedLater = await waitForTaskUntil(
           () => observer.getTask(later.id),
           task => task.state === "completed",
@@ -1934,7 +2046,7 @@ for (const mismatch of [false, true]) {
         observer.close();
       }
     } finally {
-      if (harness) await closeCoreHarness(harness, { remove: false });
+      if (harness) await closeCoreHarness(harness, { remove: false, shutdownRuntimes: true });
       if (runtime) {
         await runtime.client.disconnect().catch(() => {});
         await runtime.handle.shutdown().catch(() => {});

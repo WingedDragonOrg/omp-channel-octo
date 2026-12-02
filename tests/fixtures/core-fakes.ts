@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
+import type { AgentRuntimeFleet } from "../../src/runtime/agent-runtime-fleet.ts";
 import type {
   AllowlistWriteback,
   AskConfig,
@@ -2113,9 +2114,13 @@ export async function createCoreHarness(options: CoreHarnessOptions = {}): Promi
 
 export async function closeCoreHarness(
   harness: CoreHarness,
-  options: { remove?: boolean } = {},
+  options: { remove?: boolean; shutdownRuntimes?: boolean } = {},
 ): Promise<void> {
+  // Tests own the fleet but the public service interface intentionally does not expose it.
+  const internals = harness.service as unknown as { agentRuntimeFleet: AgentRuntimeFleet };
+  const runtimes = options.shutdownRuntimes ? internals.agentRuntimeFleet.all() : [];
   await harness.service.stop();
+  await Promise.all(runtimes.map(({ handle }) => handle.shutdown()));
   if (options.remove ?? true) {
     await rm(harness.root, { recursive: true, force: true });
   }

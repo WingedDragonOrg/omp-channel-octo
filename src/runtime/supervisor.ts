@@ -69,6 +69,10 @@ export interface SupervisorClient {
 
 const DEFAULT_RUN_TIMEOUT_MS = 10_000;
 const CLI_HINTS = ["cli.ts", "/oco", " oco "];
+const MAX_SHELL_SCRIPT_CHARS = 16_384;
+const MAX_SHELL_TOKENS = 256;
+const MAX_SHELL_TOKEN_CHARS = 4_096;
+
 
 /**
  * True when the program's command line reaches this project's CLI, either through the checkout
@@ -99,6 +103,122 @@ function commandLineContainsPath(line: string, path: string): boolean {
   }
   return false;
 }
+function shellTokens(script: string): string[] {
+  if (script.length > MAX_SHELL_SCRIPT_CHARS) return [];
+
+  const tokens: string[] = [];
+  let token = "";
+  let quote: "'" | '"' | undefined;
+  let escaped = false;
+  let comment = false;
+  const pushToken = (): boolean => {
+    if (token.length > MAX_SHELL_TOKEN_CHARS) return false;
+    if (token.length > 0) tokens.push(token);
+    token = "";
+    return tokens.length <= MAX_SHELL_TOKENS;
+  };
+
+  for (let index = 0; index < script.length; index += 1) {
+    const character = script[index]!;
+    if (comment) {
+      if (character !== "\n") continue;
+      comment = false;
+      if (!pushToken()) return [];
+      tokens.push("\n");
+      if (tokens.length > MAX_SHELL_TOKENS) return [];
+      continue;
+    }
+    if (escaped) {
+      token += character;
+      escaped = false;
+      if (token.length > MAX_SHELL_TOKEN_CHARS) return [];
+      continue;
+    }
+    if (quote !== undefined) {
+      if (character === quote) quote = undefined;
+      else if (character === "\\" && quote === '"') escaped = true;
+      else token += character;
+      if (token.length > MAX_SHELL_TOKEN_CHARS) return [];
+      continue;
+    }
+    if (character === "'" || character === '"') {
+      quote = character;
+      continue;
+    }
+    if (character === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (character === "#" && token.length === 0) {
+      comment = true;
+      continue;
+    }
+    if (character === "\n") {
+      if (!pushToken()) return [];
+      tokens.push("\n");
+      if (tokens.length > MAX_SHELL_TOKENS) return [];
+      continue;
+    }
+    if (/\s/u.test(character)) {
+      if (!pushToken()) return [];
+      continue;
+    }
+    if (";|&()<>".includes(character)) {
+      if (!pushToken()) return [];
+      const next = script[index + 1];
+      const operator = (character === "|" || character === "&") && next === character
+        ? `${character}${next}`
+        : character;
+      if (operator.length === 2) index += 1;
+      tokens.push(operator);
+      if (tokens.length > MAX_SHELL_TOKENS) return [];
+      continue;
+    }
+    token += character;
+    if (token.length > MAX_SHELL_TOKEN_CHARS) return [];
+  }
+
+  if (quote !== undefined || escaped || !pushToken()) return [];
+  return tokens;
+}
+
+function shellExecPaths(program: SupervisorProgram): string[] {
+  if (program.args.length > MAX_SHELL_TOKENS) return [];
+  const commandIndex = program.args.indexOf("-c");
+  const script = program.args[commandIndex + 1];
+  if (commandIndex < 0 || script === undefined) return [];
+
+  const tokens = shellTokens(script);
+  const paths: string[] = [];
+  let atCommandStart = true;
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    if ([";", "|", "||", "&", "&&", "\n", "(", ")"].includes(token)) {
+      atCommandStart = true;
+      continue;
+    }
+    if (["then", "do", "else", "elif"].includes(token)) {
+      atCommandStart = true;
+      continue;
+    }
+    if (!atCommandStart) continue;
+    if (token === "exec") {
+      const path = tokens[index + 1];
+      if (path?.startsWith("/") && path.length <= MAX_SHELL_TOKEN_CHARS) paths.push(path);
+    }
+    atCommandStart = false;
+  }
+  return paths;
+}
+
+async function resolvesTo(path: string, target: string): Promise<boolean> {
+  try {
+    return await realpath(path) === target;
+  } catch {
+    return false;
+  }
+}
+
 
 
 export function parseSuperExport(value: unknown): SupervisorProgram[] {
@@ -248,8 +368,19 @@ export function createSupervisorClient(options: SupervisorClientOptions): Superv
       for (const program of programs) {
         const command = await normalizePath(program.command);
         const line = [program.command, ...program.args].join(" ");
-        if (command !== executable && !paths.some((path) => commandLineContainsPath(line, path))) continue;
-        matches.push({ kind: "super", program: program.name });
+        if (command === executable || paths.some((path) => commandLineContainsPath(line, path))) {
+          matches.push({ kind: "super", program: program.name });
+          continue;
+        }
+        for (const path of shellExecPaths(program)) {
+          if (
+            commandLineContainsPath(line, path)
+            && await resolvesTo(path, executable)
+          ) {
+            matches.push({ kind: "super", program: program.name });
+            break;
+          }
+        }
       }
       return matches;
     },

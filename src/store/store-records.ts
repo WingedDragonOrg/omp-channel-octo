@@ -108,6 +108,63 @@ export interface TaskRecord extends ChatTarget {
   relaySuppressed: boolean;
 }
 
+export interface TaskSettlementOutputReceiptRecord {
+  readonly outboxId: string;
+  readonly kind: "text" | "file";
+  readonly payloadHash: string;
+  readonly deliveryState: "pending" | "unknown" | "sent" | "dead";
+  readonly committedAt: number;
+  readonly streamMessageId: string | null;
+  readonly segmentIndex: number;
+  readonly desiredVersion: number;
+  readonly ackedVersion: number;
+  readonly streamFinal: boolean | null;
+}
+
+export interface TaskSettlementHostCallReceiptRecord {
+  readonly runtimeCallId: string | null;
+  readonly runtimeId: string | null;
+  readonly runId: string | null;
+  readonly dispatchId: string | null;
+  readonly toolCallId: string | null;
+  readonly toolName: string;
+  readonly state: "pending" | "returned" | "rejected";
+  readonly resultHash: string | null;
+  readonly settledAt: number | null;
+}
+
+export interface TaskSettlementReceiptRecord {
+  readonly taskId: string;
+  readonly terminalState: "completed" | "failed" | "cancelled" | "interrupted";
+  readonly resultHash: string;
+  readonly settledBy: {
+    readonly runtimeId: string;
+    readonly runId: string;
+    readonly dispatchId: string;
+  } | null;
+  readonly runs: readonly {
+    readonly runtimeId: string;
+    readonly runId: string;
+    readonly stage: "exited-confirmed" | "not-spawned";
+    readonly process: { readonly pid: number; readonly pgid: number; readonly identity: string } | null;
+    readonly dispatches: readonly {
+      readonly dispatchId: string;
+      readonly state: "completed" | "failed" | "unknown";
+    }[];
+  }[];
+  readonly outputs: readonly TaskSettlementOutputReceiptRecord[];
+  readonly hostCallTrackingStartedAt: number | null;
+  readonly hostCalls: readonly TaskSettlementHostCallReceiptRecord[];
+}
+
+export interface TaskSettlementEvidence {
+  readonly outputs: readonly TaskSettlementOutputReceiptRecord[];
+  readonly hostCallTrackingStartedAt: number | null;
+  readonly hostCalls: readonly TaskSettlementHostCallReceiptRecord[];
+}
+
+export type TaskSettlementReceiptSettledBy = TaskSettlementReceiptRecord["settledBy"];
+
 /** Durable quarantine for one task's exact OMP session while its old worker is unconfirmed. */
 export interface TaskSessionHoldRecord extends ChatTarget {
   taskId: string;

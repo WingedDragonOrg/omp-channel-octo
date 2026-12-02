@@ -10,9 +10,11 @@ import {
   connectAgentRuntime,
   ensureAgentRuntime,
   type AgentRuntimeHandle,
+  type EnsureAgentRuntimeResult,
 } from "../src/runtime/agent-runtime.ts";
 import { queryProcess } from "../src/omp/process.ts";
 import { AGENT_RUNTIME_PROTOCOL_VERSION, type AgentRuntimeWorkerOptions } from "../src/runtime/agent-runtime-protocol.ts";
+import type { HostToolRuntimeCallSettled, HostToolRuntimeCallStarted } from "../src/contracts.ts";
 
 const fixturePath = resolve(import.meta.dir, "fixtures/omp-rpc-worker.ts");
 const botUid = "agent-runtime-test-bot";
@@ -80,7 +82,8 @@ async function withRuntime<T>(
     | "host-tool-retry-first-only"
     | "host-tool-retry-second-only"
     | "host-tool-retry-reverse-order"
-    | "host-tool-retry-unmatched",
+    | "host-tool-retry-unmatched"
+    | "host-tool-retry-identical-null-id",
   run: (harness: RuntimeHarness) => Promise<T>,
   launch: { readonly ompCommand?: string; readonly ompExtraArgs?: readonly string[] } = {},
 ): Promise<T> {
@@ -832,6 +835,9 @@ describe("agent runtime channel recovery", () => {
       const toolGate = Promise.withResolvers<void>();
       let executions = 0;
       const acceptedResult = Promise.withResolvers<{ toolCallId: string; resultHash: string }>();
+      const startedCalls: HostToolRuntimeCallStarted[] = [];
+      const settledCalls: HostToolRuntimeCallSettled[] = [];
+      const lifecycleOrder: string[] = [];
       const tool = {
         name: "fixture_echo",
         description: "Echo fixture input",
@@ -843,6 +849,14 @@ describe("agent runtime channel recovery", () => {
           return "completed once";
         },
         onResultAccepted: (toolCallId: string, resultHash: string) => acceptedResult.resolve({ toolCallId, resultHash }),
+        onRuntimeCallStarted: (call: HostToolRuntimeCallStarted) => {
+          lifecycleOrder.push("started");
+          startedCalls.push(call);
+        },
+        onRuntimeCallSettled: (call: HostToolRuntimeCallSettled) => {
+          lifecycleOrder.push("settled");
+          settledCalls.push(call);
+        },
       };
       const worker = await harness.client.createWorker({
         taskId: "task-runtime-reconnect",
@@ -862,6 +876,7 @@ describe("agent runtime channel recovery", () => {
       try {
         await toolStarted.promise;
         await waitUntil(() => consumedSeqs.length > 0);
+        expect(lifecycleOrder).toEqual(["started"]);
         const replacement = await harness.reconnect();
         await replacement.disconnect();
 
@@ -878,10 +893,68 @@ describe("agent runtime channel recovery", () => {
         expect(consumedSeqs.length).toBeGreaterThan(0);
         expect(new Set(consumedSeqs).size).toBe(consumedSeqs.length);
         expect(consumedSeqs).toEqual([...consumedSeqs].sort((left, right) => left - right));
+        expect(startedCalls).toHaveLength(1);
+        expect(settledCalls).toHaveLength(1);
+        expect(lifecycleOrder).toEqual(["started", "settled"]);
+        expect(startedCalls[0]).toMatchObject({
+          runtimeId: harness.client.runtimeId,
+          taskId: "task-runtime-reconnect",
+          runId: "run-runtime-reconnect",
+          dispatchId,
+          toolName: "fixture_echo",
+          runtimeCallId: expect.any(String),
+          toolCallId: accepted.toolCallId,
+        });
+        expect(settledCalls[0]).toMatchObject({
+          ...startedCalls[0],
+          state: "returned",
+          resultHash: accepted.resultHash,
+        });
       } finally {
         toolGate.resolve();
         await watching.catch(() => {});
       }
+    });
+  });
+
+  test("does not execute a host call when durable start handling skips a replay", async () => {
+    await withRuntime("host-tool", async harness => {
+      const started = Promise.withResolvers<HostToolRuntimeCallStarted>();
+      let executions = 0;
+      let settlements = 0;
+      const tool = {
+        name: "fixture_echo",
+        description: "Echo fixture input",
+        parameters: { type: "object" },
+        execute: async () => {
+          executions += 1;
+          return "must not execute";
+        },
+        onRuntimeCallStarted: (call: HostToolRuntimeCallStarted) => {
+          started.resolve(call);
+          return "skip" as const;
+        },
+        onRuntimeCallSettled: (_call: HostToolRuntimeCallSettled) => {
+          settlements += 1;
+        },
+      };
+      const worker = await harness.client.createWorker({
+        taskId: "task-runtime-skipped-host-call",
+        runId: "run-runtime-skipped-host-call",
+        workerOptions: harness.workerOptions(),
+      }, [tool]);
+      await worker.dispatch({
+        dispatchId: "dispatch-runtime-skipped-host-call",
+        kind: "prompt",
+        text: "do not replay side effects",
+        context: { tools: [tool] },
+      });
+
+      const call = await started.promise;
+      expect(call.runtimeId).toBe(harness.client.runtimeId);
+      expect(call.runtimeCallId).toBeTruthy();
+      expect(executions).toBe(0);
+      expect(settlements).toBe(0);
     });
   });
 
@@ -895,12 +968,59 @@ describe("agent runtime channel recovery", () => {
     await assertHostToolRetryResultHashes("host-tool-retry-second-only", ["retry result"]);
   });
 
-  test("accepts one of duplicate identical results for the same native call", async () => {
+  test("fails closed when identical results cannot be matched to a native call", async () => {
     await assertHostToolRetryResultHashes(
       "host-tool-retry-second-only",
-      ["same result"],
+      [],
       ["same result", "same result"],
     );
+  });
+
+  test("does not settle ambiguous identical results without a native tool-call ID", async () => {
+    await withRuntime("host-tool-retry-identical-null-id", async harness => {
+      const startedCalls: HostToolRuntimeCallStarted[] = [];
+      const settledCalls: HostToolRuntimeCallSettled[] = [];
+      const acceptedNativeCalls: string[] = [];
+      const tool = {
+        name: "fixture_echo",
+        description: "Echo fixture input",
+        parameters: { type: "object" },
+        execute: async () => "same result",
+        onResultAccepted: (toolCallId: string) => {
+          acceptedNativeCalls.push(toolCallId);
+        },
+        onRuntimeCallStarted: (call: HostToolRuntimeCallStarted) => {
+          startedCalls.push(call);
+        },
+        onRuntimeCallSettled: (call: HostToolRuntimeCallSettled) => {
+          settledCalls.push(call);
+        },
+      };
+      const worker = await harness.client.createWorker({
+        taskId: "task-runtime-ambiguous-host-calls",
+        runId: "run-runtime-ambiguous-host-calls",
+        workerOptions: harness.workerOptions(),
+      }, [tool]);
+      const dispatchId = "dispatch-runtime-ambiguous-host-calls";
+      await worker.dispatch({
+        dispatchId,
+        kind: "prompt",
+        text: "return the same result for concurrent calls",
+        context: { tools: [tool] },
+      });
+      const watching = worker.watchRun(dispatchId, 0, () => {});
+      try {
+        expect((await watching).state).toBe("completed");
+        await waitUntil(() => startedCalls.length === 2);
+        expect(startedCalls.map(call => call.runtimeId)).toEqual([harness.client.runtimeId, harness.client.runtimeId]);
+        expect(startedCalls.every(call => call.toolCallId === undefined)).toBe(true);
+        expect(new Set(startedCalls.map(call => call.runtimeCallId)).size).toBe(2);
+        expect(settledCalls).toEqual([]);
+        expect(acceptedNativeCalls).toEqual([]);
+      } finally {
+        await watching.catch(() => {});
+      }
+    });
   });
   test("matches accepted retry results in OMP's result order rather than call order", async () => {
     await assertHostToolRetryResultHashes("host-tool-retry-reverse-order", ["retry result", "original result"]);

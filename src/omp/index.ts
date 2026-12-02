@@ -2594,8 +2594,7 @@ class RpcWorker implements OmpWorker {
 			});
 	}
 	#rememberHostToolResultHash(toolName: string, toolCallId: string | undefined, result: string): void {
-		if (toolCallId === undefined) return;
-		const key = JSON.stringify([toolName, toolCallId]);
+		const key = JSON.stringify([toolName, toolCallId ?? null]);
 		const hashes = this.#hostToolResultHashes.get(key) ?? [];
 		hashes.push(createHash("sha256").update(result).digest("hex"));
 		this.#hostToolResultHashes.set(key, hashes);
@@ -2630,20 +2629,31 @@ class RpcWorker implements OmpWorker {
 	#emitWorkerEvent(active: PromptRun, frame: RpcFrame): void {
 		try {
 			if (frame.type === "tool_execution_end") {
-				const toolCallId = typeof frame.toolCallId === "string" ? frame.toolCallId : "";
+				const toolCallId = typeof frame.toolCallId === "string" && frame.toolCallId.length > 0
+					? frame.toolCallId
+					: undefined;
 				const toolName = typeof frame.toolName === "string" ? frame.toolName : "";
-				if (toolCallId.length > 0 && toolName.length > 0) {
-					const key = JSON.stringify([toolName, toolCallId]);
+				if (toolName.length > 0) {
+					const key = JSON.stringify([toolName, toolCallId ?? null]);
 					const hashes = this.#hostToolResultHashes.get(key);
 					const resultHash = this.#resultHashFromToolExecutionEnd(frame);
 					const activeTool = this.#activeTools.get(toolName);
-					if (hashes && resultHash !== undefined && activeTool?.onResultAccepted) {
-						// Identical digests under this tool identity have equivalent acceptance outcomes.
-						const matchIndex = hashes.indexOf(resultHash);
-						if (matchIndex !== -1) {
+					if (hashes && resultHash !== undefined && activeTool) {
+						let matchIndex = -1;
+						let ambiguous = false;
+						for (let index = 0; index < hashes.length; index++) {
+							if (hashes[index] !== resultHash) continue;
+							if (matchIndex !== -1) {
+								ambiguous = true;
+								break;
+							}
+							matchIndex = index;
+						}
+						if (matchIndex !== -1 && !ambiguous) {
 							hashes.splice(matchIndex, 1);
 							if (hashes.length === 0) this.#hostToolResultHashes.delete(key);
-							activeTool.onResultAccepted(toolCallId, resultHash);
+							if (toolCallId !== undefined) activeTool.onResultAccepted?.(toolCallId, resultHash);
+							activeTool.onRuntimeResultAccepted?.(toolCallId, resultHash);
 						}
 					}
 				}

@@ -2,15 +2,21 @@
  * 任务与 inbound 认领：去重声明、命令声明与状态、任务状态迁移、重启通知。
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import { Database } from "bun:sqlite";
 import type { ChatTarget } from "../contracts.ts";
 import type { CommandClaimState, GoalStoppedRecovery, GoalStopIntent, GoalTaskRequest, InboundClaim, StoppedTaskRecovery, TaskRecord, TaskRestartRecovery, TaskStopIntent } from "./store-records.ts";
+import type {
+  TaskSettlementEvidence,
+  TaskSettlementHostCallReceiptRecord,
+  TaskSettlementReceiptRecord,
+  TaskSettlementReceiptSettledBy,
+} from "./store-records.ts";
 import { getGoalSession, getGoalTask, hasActiveGoalTask, insertGoalTask, revokedGoalTaskIds, stopGoalContinuation, stopGoalContinuationForTask, undispatchedGoalAcceptanceIds } from "./store-goals.ts";
 import { allocateScheduleOrder, asNumber, asNullableString, asStopIntent, asString, query, run, targetValues, targetWhere, taskFromRow, transaction } from "./store-schema.ts";
 import { cancelTaskQuestions } from "./store-questions.ts";
-import { enqueueOutbox } from "./store-outbox.ts";
+import { enqueueOutbox, listTaskSettlementOutputReceipts } from "./store-outbox.ts";
 
 import { queueThreadTaskEvent } from "./store-thread-listen.ts";
 
@@ -403,33 +409,544 @@ export function setTaskFinalResultText(db: Database, taskId: string, text: strin
   );
 }
 
-export function markCompleted(db: Database, taskId: string, resultText: string | null): void {
+export function markCompleted(
+  db: Database,
+  taskId: string,
+  resultText: string | null,
+  settledBy?: TaskSettlementReceiptSettledBy,
+): void {
   transaction(db, () => {
     const completed = run(db,
       "UPDATE tasks SET state = 'completed', finished_at = ?, result_text = ?, error_text = NULL, stop_intent = NULL WHERE id = ?",
       [Date.now(), resultText, taskId],
     ).changes === 1;
-    // 终态与关闭本任务待答提问同事务提交：commit 与 finally 清题之间被杀，旧卡不能再唤醒新回合。
-    // 任务自行结束记 `ended`——它没有用户明确停止，迟到提交按新输入接受。
     if (completed) {
+      clearTaskSettlementReceipt(db, taskId);
+      if (settledBy !== undefined) writeTaskSettlementReceiptDraft(db, taskId, "completed", settledBy);
       queueThreadTaskEvent(db, taskId);
       cancelTaskQuestions(db, taskId, "ended");
     }
   });
 }
 
-export function markFailed(db: Database, taskId: string, errorText: string): void {
+export function markFailed(
+  db: Database,
+  taskId: string,
+  errorText: string,
+  settledBy?: TaskSettlementReceiptSettledBy,
+): void {
   transaction(db, () => {
     const failed = run(db,
       "UPDATE tasks SET state = 'failed', finished_at = ?, error_text = ?, result_text = NULL, stop_intent = NULL WHERE id = ?",
       [Date.now(), errorText, taskId],
     ).changes === 1;
     if (failed) {
+      clearTaskSettlementReceipt(db, taskId);
+      if (settledBy !== undefined) writeTaskSettlementReceiptDraft(db, taskId, "failed", settledBy);
       queueThreadTaskEvent(db, taskId);
       cancelTaskQuestions(db, taskId, "ended");
     }
   });
 }
+
+export function markTaskHostCallTrackingStarted(db: Database, taskId: string): number {
+  return transaction(db, () => {
+    const row = query(db,
+      "SELECT state, host_call_tracking_started_at FROM tasks WHERE id = ?",
+      [taskId],
+    )[0];
+    if (row === undefined || asString(row.state) !== "started") {
+      throw new Error(`task ${taskId} is not started; host call tracking must precede worker execution`);
+    }
+    if (typeof row.host_call_tracking_started_at === "number") return row.host_call_tracking_started_at;
+    const startedAt = Date.now();
+    const marked = run(db,
+      "UPDATE tasks SET host_call_tracking_started_at = ? WHERE id = ? AND state = 'started' AND host_call_tracking_started_at IS NULL",
+      [startedAt, taskId],
+    ).changes === 1;
+    if (!marked) throw new Error(`task ${taskId} host call tracking marker changed concurrently`);
+    return startedAt;
+  });
+}
+
+export function beginTaskHostToolCall(
+  db: Database,
+  taskId: string,
+  input: {
+    readonly runtimeCallId: string;
+    readonly runtimeId: string | null;
+    readonly runId: string | null;
+    readonly dispatchId: string | null;
+    readonly toolCallId: string | null;
+    readonly toolName: string;
+  },
+): "execute" | "pending" | "settled" {
+  if (input.runtimeCallId.trim().length === 0 || input.toolName.trim().length === 0
+    || input.runtimeId === null || input.runtimeId.trim().length === 0
+    || input.runId === null || input.runId.trim().length === 0
+    || input.dispatchId === null || input.dispatchId.trim().length === 0
+    || (input.toolCallId !== null && input.toolCallId.trim().length === 0)) {
+    throw new Error("runtime host call identity is incomplete");
+  }
+  return transaction(db, () => {
+    const task = query(db,
+      "SELECT state, host_call_tracking_started_at FROM tasks WHERE id = ?",
+      [taskId],
+    )[0];
+    const alreadyRecorded = query(db,
+      "SELECT runtime_call_id FROM task_host_tool_calls WHERE task_id = ? AND runtime_call_id = ?",
+      [taskId, input.runtimeCallId],
+    )[0] !== undefined;
+    if (task === undefined || typeof task.host_call_tracking_started_at !== "number"
+      || (asString(task.state) !== "started" && !alreadyRecorded)) {
+      throw new Error(`task ${taskId} has no active host call tracking ledger`);
+    }
+    const inserted = run(db,
+      `INSERT INTO task_host_tool_calls(
+         task_id, runtime_call_id, runtime_id, run_id, dispatch_id, tool_call_id,
+         tool_name, state, result_hash, started_at, settled_at
+       ) VALUES(?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)
+       ON CONFLICT(task_id, runtime_call_id) DO NOTHING`,
+      [
+        taskId,
+        input.runtimeCallId,
+        input.runtimeId,
+        input.runId,
+        input.dispatchId,
+        input.toolCallId,
+        input.toolName,
+        Date.now(),
+      ],
+    ).changes === 1;
+    const persisted = query(db,
+      `SELECT runtime_id, run_id, dispatch_id, tool_call_id, tool_name, state
+       FROM task_host_tool_calls WHERE task_id = ? AND runtime_call_id = ?`,
+      [taskId, input.runtimeCallId],
+    )[0];
+    const persistedState = asString(persisted?.state);
+    if (persisted === undefined
+      || asNullableString(persisted.runtime_id) !== input.runtimeId
+      || asNullableString(persisted.run_id) !== input.runId
+      || asNullableString(persisted.dispatch_id) !== input.dispatchId
+      || asNullableString(persisted.tool_call_id) !== input.toolCallId
+      || asString(persisted.tool_name) !== input.toolName
+      || (persistedState !== "pending" && persistedState !== "returned" && persistedState !== "rejected")) {
+      throw new Error(`runtime host call ${input.runtimeCallId} was replayed with a different identity`);
+    }
+    return inserted ? "execute" : persistedState === "pending" ? "pending" : "settled";
+  });
+}
+
+export function settleTaskHostToolCall(
+  db: Database,
+  taskId: string,
+  input: {
+    readonly runtimeCallId: string;
+    readonly runtimeId: string | null;
+    readonly runId: string | null;
+    readonly dispatchId: string | null;
+    readonly toolCallId: string | null;
+    readonly toolName: string;
+    readonly state: "returned" | "rejected";
+    readonly resultHash: string;
+  },
+): boolean {
+  if (!/^[0-9a-f]{64}$/u.test(input.resultHash)) return false;
+  return transaction(db, () => {
+    const row = query(db,
+      `SELECT runtime_id, run_id, dispatch_id, tool_call_id, tool_name,
+              state, result_hash, settled_at
+       FROM task_host_tool_calls WHERE task_id = ? AND runtime_call_id = ?`,
+      [taskId, input.runtimeCallId],
+    )[0];
+    if (row === undefined
+      || asNullableString(row.runtime_id) !== input.runtimeId
+      || asNullableString(row.run_id) !== input.runId
+      || asNullableString(row.dispatch_id) !== input.dispatchId
+      || asNullableString(row.tool_call_id) !== input.toolCallId
+      || asString(row.tool_name) !== input.toolName) return false;
+    if (asString(row.state) === input.state) {
+      return asNullableString(row.result_hash) === input.resultHash && typeof row.settled_at === "number";
+    }
+    if (asString(row.state) !== "pending") return false;
+    return run(db,
+      `UPDATE task_host_tool_calls SET state = ?, result_hash = ?, settled_at = ?
+       WHERE task_id = ? AND runtime_call_id = ? AND state = 'pending'`,
+      [input.state, input.resultHash, Date.now(), taskId, input.runtimeCallId],
+    ).changes === 1;
+  });
+}
+
+export function getTaskSettlementEvidence(db: Database, taskId: string): TaskSettlementEvidence {
+  const task = query(db,
+    "SELECT host_call_tracking_started_at FROM tasks WHERE id = ?",
+    [taskId],
+  )[0];
+  const hostCalls: TaskSettlementHostCallReceiptRecord[] = query(db,
+    `SELECT runtime_call_id, runtime_id, run_id, dispatch_id, tool_call_id, tool_name,
+            state, result_hash, settled_at
+     FROM task_host_tool_calls WHERE task_id = ? ORDER BY started_at ASC, runtime_call_id ASC`,
+    [taskId],
+  ).map((row) => {
+    const state = asString(row.state);
+    if (state !== "pending" && state !== "returned" && state !== "rejected") {
+      throw new Error("runtime host call settlement state is invalid");
+    }
+    return {
+      runtimeCallId: asNullableString(row.runtime_call_id),
+      runtimeId: asNullableString(row.runtime_id),
+      runId: asNullableString(row.run_id),
+      dispatchId: asNullableString(row.dispatch_id),
+      toolCallId: asNullableString(row.tool_call_id),
+      toolName: asString(row.tool_name),
+      state,
+      resultHash: asNullableString(row.result_hash),
+      settledAt: typeof row.settled_at === "number" ? row.settled_at : null,
+    };
+  });
+  return {
+    outputs: listTaskSettlementOutputReceipts(db, taskId),
+    hostCallTrackingStartedAt: typeof task?.host_call_tracking_started_at === "number"
+      ? task.host_call_tracking_started_at
+      : null,
+    hostCalls,
+  };
+}
+
+function settlementEvidenceIsComplete(evidence: TaskSettlementEvidence): boolean {
+  return evidence.hostCallTrackingStartedAt !== null
+    && evidence.outputs.every(output => output.streamMessageId === null || output.streamFinal === true)
+    && evidence.hostCalls.every(call =>
+      call.runtimeCallId !== null
+      && call.runtimeId !== null
+      && call.runId !== null
+      && call.dispatchId !== null
+      && call.state !== "pending"
+      && call.resultHash !== null
+      && call.settledAt !== null);
+}
+
+function settlementEvidenceMatches(receipt: TaskSettlementReceiptRecord, current: TaskSettlementEvidence): boolean {
+  if (receipt.hostCallTrackingStartedAt !== current.hostCallTrackingStartedAt
+    || receipt.outputs.length !== current.outputs.length
+    || receipt.hostCalls.length !== current.hostCalls.length) return false;
+  for (let index = 0; index < receipt.outputs.length; index += 1) {
+    const expected = receipt.outputs[index]!;
+    const actual = current.outputs[index]!;
+    if (expected.outboxId !== actual.outboxId
+      || expected.kind !== actual.kind
+      || expected.payloadHash !== actual.payloadHash
+      || expected.committedAt !== actual.committedAt
+      || expected.streamMessageId !== actual.streamMessageId
+      || expected.segmentIndex !== actual.segmentIndex
+      || expected.desiredVersion !== actual.desiredVersion
+      || expected.streamFinal !== actual.streamFinal) return false;
+  }
+  for (let index = 0; index < receipt.hostCalls.length; index += 1) {
+    const expected = receipt.hostCalls[index]!;
+    const actual = current.hostCalls[index]!;
+    if (expected.runtimeCallId !== actual.runtimeCallId
+      || expected.runtimeId !== actual.runtimeId
+      || expected.runId !== actual.runId
+      || expected.dispatchId !== actual.dispatchId
+      || expected.toolCallId !== actual.toolCallId
+      || expected.toolName !== actual.toolName
+      || expected.state !== actual.state
+      || expected.resultHash !== actual.resultHash
+      || expected.settledAt !== actual.settledAt) return false;
+  }
+  return true;
+}
+
+function writeTaskSettlementReceiptDraft(
+  db: Database,
+  taskId: string,
+  terminalState: TaskSettlementReceiptRecord["terminalState"],
+  settledBy: TaskSettlementReceiptSettledBy,
+): void {
+  const resultHash = taskSettlementResultHash(db, taskId, terminalState);
+  if (resultHash === null) return;
+  const receipt: TaskSettlementReceiptRecord = {
+    taskId,
+    terminalState,
+    resultHash,
+    settledBy,
+    runs: [],
+    ...getTaskSettlementEvidence(db, taskId),
+  };
+  run(db,
+    `UPDATE tasks SET settlement_receipt_json = ?, settlement_receipt_released_at = NULL
+     WHERE id = ? AND state = ?`,
+    [JSON.stringify(receipt), taskId, terminalState],
+  );
+}
+
+function clearTaskSettlementReceipt(db: Database, taskId: string): void {
+  run(db,
+    "UPDATE tasks SET settlement_receipt_json = NULL, settlement_receipt_released_at = NULL WHERE id = ?",
+    [taskId],
+  );
+}
+
+function taskSettlementResultHash(db: Database, taskId: string, terminalState: TaskSettlementReceiptRecord["terminalState"]): string | null {
+  const row = query(db,
+    `SELECT state, result_text, error_text, final_result_text FROM tasks WHERE id = ?`,
+    [taskId],
+  )[0];
+  if (row === undefined || asString(row.state) !== terminalState) return null;
+  return taskSettlementResultHashFromRow(row, terminalState);
+}
+
+function taskSettlementResultHashFromRow(
+  row: Record<string, unknown>,
+  terminalState: TaskSettlementReceiptRecord["terminalState"],
+): string | null {
+  const result = terminalState === "completed"
+    ? asNullableString(row.result_text) ?? asNullableString(row.final_result_text)
+    : asNullableString(row.error_text);
+  return result === null ? null : createHash("sha256").update(result).digest("hex");
+}
+
+function isTaskSettlementReceiptRun(
+  value: unknown,
+): value is TaskSettlementReceiptRecord["runs"][number] {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const runEvidence = value as {
+    runtimeId?: unknown;
+    runId?: unknown;
+    stage?: unknown;
+    process?: unknown;
+    dispatches?: unknown;
+  };
+  if (typeof runEvidence.runtimeId !== "string" || runEvidence.runtimeId.length === 0
+    || typeof runEvidence.runId !== "string" || runEvidence.runId.length === 0
+    || (runEvidence.stage !== "exited-confirmed" && runEvidence.stage !== "not-spawned")
+    || !Array.isArray(runEvidence.dispatches)) return false;
+  if (runEvidence.stage === "not-spawned") {
+    if (runEvidence.process !== null || runEvidence.dispatches.length > 0) return false;
+  } else {
+    const process = runEvidence.process;
+    if (typeof process !== "object" || process === null || Array.isArray(process)) return false;
+    const processIdentity = process as { pid?: unknown; pgid?: unknown; identity?: unknown };
+    if (typeof processIdentity.pid !== "number" || !Number.isSafeInteger(processIdentity.pid)
+      || processIdentity.pid <= 0
+      || typeof processIdentity.pgid !== "number" || !Number.isSafeInteger(processIdentity.pgid)
+      || processIdentity.pgid <= 0
+      || typeof processIdentity.identity !== "string" || processIdentity.identity.length === 0) return false;
+  }
+  return runEvidence.dispatches.every((dispatch: unknown) => {
+    if (typeof dispatch !== "object" || dispatch === null || Array.isArray(dispatch)) return false;
+    const dispatchSnapshot = dispatch as { dispatchId?: unknown; state?: unknown };
+    return typeof dispatchSnapshot.dispatchId === "string" && dispatchSnapshot.dispatchId.length > 0
+      && (dispatchSnapshot.state === "completed" || dispatchSnapshot.state === "failed"
+        || dispatchSnapshot.state === "unknown");
+  });
+}
+
+function isTaskSettlementOutputReceipt(value: unknown): value is TaskSettlementEvidence["outputs"][number] {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const output = value as {
+    outboxId?: unknown;
+    kind?: unknown;
+    payloadHash?: unknown;
+    deliveryState?: unknown;
+    committedAt?: unknown;
+    streamMessageId?: unknown;
+    segmentIndex?: unknown;
+    desiredVersion?: unknown;
+    ackedVersion?: unknown;
+    streamFinal?: unknown;
+  };
+  return typeof output.outboxId === "string" && output.outboxId.length > 0
+    && (output.kind === "text" || output.kind === "file")
+    && typeof output.payloadHash === "string" && /^[0-9a-f]{64}$/u.test(output.payloadHash)
+    && (output.deliveryState === "pending" || output.deliveryState === "unknown"
+      || output.deliveryState === "sent" || output.deliveryState === "dead")
+    && typeof output.committedAt === "number" && Number.isSafeInteger(output.committedAt) && output.committedAt > 0
+    && (output.streamMessageId === null || (typeof output.streamMessageId === "string" && output.streamMessageId.length > 0))
+    && typeof output.segmentIndex === "number" && Number.isSafeInteger(output.segmentIndex) && output.segmentIndex >= 0
+    && typeof output.desiredVersion === "number" && Number.isSafeInteger(output.desiredVersion) && output.desiredVersion >= 0
+    && typeof output.ackedVersion === "number" && Number.isSafeInteger(output.ackedVersion) && output.ackedVersion >= 0
+    && (output.streamFinal === null || typeof output.streamFinal === "boolean")
+    && (output.streamMessageId === null ? output.streamFinal === null : typeof output.streamFinal === "boolean");
+}
+
+function isTaskSettlementHostCallReceipt(value: unknown): value is TaskSettlementHostCallReceiptRecord {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const call = value as {
+    runtimeCallId?: unknown;
+    runtimeId?: unknown;
+    runId?: unknown;
+    dispatchId?: unknown;
+    toolCallId?: unknown;
+    toolName?: unknown;
+    state?: unknown;
+    resultHash?: unknown;
+    settledAt?: unknown;
+  };
+  const optionalId = (id: unknown): boolean => id === null || (typeof id === "string" && id.length > 0);
+  const stateValid = call.state === "pending"
+    ? call.resultHash === null && call.settledAt === null
+    : (call.state === "returned" || call.state === "rejected")
+      && typeof call.resultHash === "string" && /^[0-9a-f]{64}$/u.test(call.resultHash)
+      && typeof call.settledAt === "number" && Number.isSafeInteger(call.settledAt) && call.settledAt > 0;
+  return optionalId(call.runtimeCallId)
+    && optionalId(call.runtimeId)
+    && optionalId(call.runId)
+    && optionalId(call.dispatchId)
+    && optionalId(call.toolCallId)
+    && typeof call.toolName === "string" && call.toolName.length > 0
+    && stateValid;
+}
+
+function isTaskSettlementReceipt(value: unknown): value is TaskSettlementReceiptRecord {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const candidate = value as {
+    taskId?: unknown;
+    terminalState?: unknown;
+    resultHash?: unknown;
+    settledBy?: unknown;
+    runs?: unknown;
+    outputs?: unknown;
+    hostCallTrackingStartedAt?: unknown;
+    hostCalls?: unknown;
+  };
+  if (typeof candidate.taskId !== "string" || candidate.taskId.length === 0
+    || (candidate.terminalState !== "completed" && candidate.terminalState !== "failed"
+      && candidate.terminalState !== "cancelled" && candidate.terminalState !== "interrupted")
+    || typeof candidate.resultHash !== "string" || !/^[0-9a-f]{64}$/u.test(candidate.resultHash)
+    || !Array.isArray(candidate.runs) || !candidate.runs.every(runEvidence => isTaskSettlementReceiptRun(runEvidence))
+    || !Array.isArray(candidate.outputs) || !candidate.outputs.every(output => isTaskSettlementOutputReceipt(output))
+    || (candidate.hostCallTrackingStartedAt !== null
+      && (typeof candidate.hostCallTrackingStartedAt !== "number"
+        || !Number.isSafeInteger(candidate.hostCallTrackingStartedAt)
+        || candidate.hostCallTrackingStartedAt <= 0))
+    || !Array.isArray(candidate.hostCalls) || !candidate.hostCalls.every(call => isTaskSettlementHostCallReceipt(call))) {
+    return false;
+  }
+  const runs = candidate.runs as TaskSettlementReceiptRecord["runs"];
+  if (candidate.settledBy === null) {
+    return runs.every(runEvidence => runEvidence.dispatches.length === 0);
+  }
+  if (typeof candidate.settledBy !== "object" || Array.isArray(candidate.settledBy)) return false;
+  const settledBy = candidate.settledBy as { runtimeId?: unknown; runId?: unknown; dispatchId?: unknown };
+  return typeof settledBy.runtimeId === "string" && settledBy.runtimeId.length > 0
+    && typeof settledBy.runId === "string" && settledBy.runId.length > 0
+    && typeof settledBy.dispatchId === "string" && settledBy.dispatchId.length > 0;
+}
+
+function parseTaskSettlementReceipt(value: string): TaskSettlementReceiptRecord | null {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return isTaskSettlementReceipt(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasSettledByRun(receipt: TaskSettlementReceiptRecord): boolean {
+  const settledBy = receipt.settledBy;
+  if (settledBy === null) {
+    return receipt.runs.every(runEvidence => runEvidence.dispatches.length === 0);
+  }
+  return receipt.runs.some(runEvidence =>
+    runEvidence.runtimeId === settledBy.runtimeId
+    && runEvidence.runId === settledBy.runId
+    && runEvidence.stage === "exited-confirmed"
+    && runEvidence.dispatches.some(dispatch =>
+      dispatch.dispatchId === settledBy.dispatchId
+      && (dispatch.state === "completed" || dispatch.state === "failed")));
+}
+
+export function listTaskSettlementReceipts(db: Database, botUid: string): TaskSettlementReceiptRecord[] {
+  const receipts: TaskSettlementReceiptRecord[] = [];
+  for (const row of query(db,
+    `SELECT id, state, result_text, error_text, final_result_text, settlement_receipt_json
+     FROM tasks
+     WHERE bot_uid = ? AND settlement_receipt_json IS NOT NULL
+       AND settlement_receipt_released_at IS NULL`,
+    [botUid],
+  )) {
+    const receipt = parseTaskSettlementReceipt(asString(row.settlement_receipt_json));
+    if (receipt === null
+      || receipt.taskId !== asString(row.id)
+      || receipt.terminalState !== asString(row.state)
+      || taskSettlementResultHashFromRow(row, receipt.terminalState) !== receipt.resultHash) continue;
+    receipts.push(receipt);
+  }
+  return receipts;
+}
+export function getTaskSettlementReceipt(
+  db: Database,
+  botUid: string,
+  taskId: string,
+): TaskSettlementReceiptRecord | null {
+  const row = query(db,
+    `SELECT id, state, result_text, error_text, final_result_text, settlement_receipt_json
+     FROM tasks
+     WHERE bot_uid = ? AND id = ? AND settlement_receipt_json IS NOT NULL`,
+    [botUid, taskId],
+  )[0];
+  if (row === undefined) return null;
+  const receipt = parseTaskSettlementReceipt(asString(row.settlement_receipt_json));
+  if (receipt === null
+    || receipt.taskId !== asString(row.id)
+    || receipt.terminalState !== asString(row.state)
+    || taskSettlementResultHashFromRow(row, receipt.terminalState) !== receipt.resultHash) return null;
+  return receipt;
+}
+
+export function saveTaskSettlementReceipt(db: Database, receipt: TaskSettlementReceiptRecord): boolean {
+  return transaction(db, () => {
+    if (!isTaskSettlementReceipt(receipt) || !hasSettledByRun(receipt)
+      || !settlementEvidenceIsComplete(receipt)) return false;
+    const row = query(db,
+      `SELECT bot_uid, state, result_text, error_text, final_result_text
+       FROM tasks WHERE id = ?`,
+      [receipt.taskId],
+    )[0];
+    if (row === undefined || asString(row.state) !== receipt.terminalState
+      || taskSettlementResultHashFromRow(row, receipt.terminalState) !== receipt.resultHash
+      || !settlementEvidenceMatches(receipt, getTaskSettlementEvidence(db, receipt.taskId))) return false;
+    return run(db,
+      `UPDATE tasks SET settlement_receipt_json = ?, settlement_receipt_released_at = NULL
+       WHERE id = ? AND bot_uid = ? AND state = ?`,
+      [JSON.stringify(receipt), receipt.taskId, asString(row.bot_uid), receipt.terminalState],
+    ).changes === 1;
+  });
+}
+
+export function markTaskSettlementReceiptReleased(
+  db: Database,
+  taskId: string,
+  resultHash: string,
+): boolean {
+  return transaction(db, () => {
+    const row = query(db,
+      `SELECT state, result_text, error_text, final_result_text,
+              settlement_receipt_json, settlement_receipt_released_at
+       FROM tasks WHERE id = ?`,
+      [taskId],
+    )[0];
+    if (row === undefined || row.settlement_receipt_released_at !== null) return false;
+    const receiptText = asNullableString(row.settlement_receipt_json);
+    if (receiptText === null) return false;
+    const receipt = parseTaskSettlementReceipt(receiptText);
+    if (receipt === null
+      || receipt.resultHash !== resultHash
+      || asString(row.state) !== receipt.terminalState
+      || taskSettlementResultHashFromRow(row, receipt.terminalState) !== receipt.resultHash
+      || !hasSettledByRun(receipt)
+      || !settlementEvidenceIsComplete(receipt)
+      || !settlementEvidenceMatches(receipt, getTaskSettlementEvidence(db, taskId))) return false;
+    return run(db,
+      `UPDATE tasks SET settlement_receipt_released_at = ?
+       WHERE id = ? AND settlement_receipt_json = ? AND settlement_receipt_released_at IS NULL`,
+      [Date.now(), taskId, receiptText],
+    ).changes === 1;
+  });
+}
+
 /** Settle a startup failure only when the runtime proves no prompt or worker was accepted. */
 export function settleUndispatchedStartupFailure(
   db: Database,
@@ -480,7 +997,12 @@ export function deferRuntimeRecovery(db: Database, taskId: string): boolean {
 }
 
 
-export function markCancelled(db: Database, taskId: string, errorText = "cancelled"): void {
+export function markCancelled(
+  db: Database,
+  taskId: string,
+  errorText = "cancelled",
+  settledBy?: TaskSettlementReceiptSettledBy,
+): void {
   transaction(db, () => {
     const cancelled = run(db,
       "UPDATE tasks SET state = 'cancelled', finished_at = ?, error_text = ?, stop_intent = NULL WHERE id = ? AND state IN ('queued', 'started')",
@@ -488,6 +1010,8 @@ export function markCancelled(db: Database, taskId: string, errorText = "cancell
     ).changes === 1;
     // 用户取消是终态：待答提问与任务终态同事务关闭，迟到的回答不再唤醒新回合。
     if (cancelled) {
+      clearTaskSettlementReceipt(db, taskId);
+      if (settledBy !== undefined) writeTaskSettlementReceiptDraft(db, taskId, "cancelled", settledBy);
       queueThreadTaskEvent(db, taskId);
       cancelTaskQuestions(db, taskId, "cancelled");
       stopGoalContinuationForTask(db, taskId, "cancel");
@@ -499,7 +1023,12 @@ export function markCancelled(db: Database, taskId: string, errorText = "cancell
  * 停下这一回合。持久停止意图决定遗留提问是否失效；`cancel` 落为 cancelled，`interrupt` 落为
  * interrupted，`question_timeout` 与无意图的中断路径保持提问可答。
  */
-export function markInterrupted(db: Database, taskId: string, errorText: string): void {
+export function markInterrupted(
+  db: Database,
+  taskId: string,
+  errorText: string,
+  settledBy?: TaskSettlementReceiptSettledBy,
+): void {
   transaction(db, () => {
     const intent = asStopIntent(query(db, "SELECT stop_intent FROM tasks WHERE id = ?", [taskId])[0]?.stop_intent);
     const state = intent === "cancel" ? "cancelled" : "interrupted";
@@ -507,14 +1036,18 @@ export function markInterrupted(db: Database, taskId: string, errorText: string)
       "UPDATE tasks SET state = ?, finished_at = ?, error_text = ?, stop_intent = NULL WHERE id = ? AND state IN ('queued', 'started')",
       [state, Date.now(), errorText, taskId],
     ).changes === 1;
-    if (interrupted && intent === "cancel") {
-      queueThreadTaskEvent(db, taskId);
-      cancelTaskQuestions(db, taskId, "cancelled");
-    } else if (interrupted && intent === "interrupt") {
-      queueThreadTaskEvent(db, taskId);
-      cancelTaskQuestions(db, taskId, "interrupted");
-    } else if (interrupted) {
-      queueThreadTaskEvent(db, taskId);
+    if (interrupted) {
+      clearTaskSettlementReceipt(db, taskId);
+      if (settledBy !== undefined) writeTaskSettlementReceiptDraft(db, taskId, state, settledBy);
+      if (intent === "cancel") {
+        queueThreadTaskEvent(db, taskId);
+        cancelTaskQuestions(db, taskId, "cancelled");
+      } else if (intent === "interrupt") {
+        queueThreadTaskEvent(db, taskId);
+        cancelTaskQuestions(db, taskId, "interrupted");
+      } else {
+        queueThreadTaskEvent(db, taskId);
+      }
     }
   });
 }

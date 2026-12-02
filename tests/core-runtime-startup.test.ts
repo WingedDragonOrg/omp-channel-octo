@@ -3,6 +3,7 @@ import { chmod, mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { EnsureAgentRuntimeResult } from "../src/runtime/agent-runtime.ts";
+import type { AgentRuntimeFleet } from "../src/runtime/agent-runtime-fleet.ts";
 import { openChannelStore } from "../src/store/index.ts";
 import { closeCoreHarness, createCoreHarness, inbound, submitAndWaitForIngressHandoff, type CoreHarness } from "./fixtures/core-fakes.ts";
 
@@ -21,10 +22,10 @@ test("a v2 runtime starts and completes a real group worker", async () => {
     await chmod(command, 0o755);
     harness = await createCoreHarness({ root, bot, allowedGroupIds: [target.channelId], agentRuntime: { ompCommand: command, startupTimeoutMs: 5_000 } });
     const service = harness.service as unknown as {
-      agentRuntime: EnsureAgentRuntimeResult;
+      agentRuntimeFleet: AgentRuntimeFleet;
       scheduler: { waitForTaskSettlement(taskId: string): Promise<void> };
     };
-    runtime = service.agentRuntime;
+    runtime = service.agentRuntimeFleet.current;
     expect(runtime.client.protocolVersion).toBe(4);
     await submitAndWaitForIngressHandoff(harness, inbound({
       ...target, messageId: "normal-group", text: "start", mentionedUserIds: [bot.uid],
@@ -64,10 +65,10 @@ for (const scenario of ["exited", "exited-lost", "cwd-missing", "spawn-failed"] 
       }
       harness = await createCoreHarness({ root, bot, allowedGroupIds: [target.channelId], agentRuntime: { ompCommand: command, startupTimeoutMs: 3_000 } });
       const service = harness.service as unknown as {
-        agentRuntime: EnsureAgentRuntimeResult;
+        agentRuntimeFleet: AgentRuntimeFleet;
         scheduler: { waitForTaskSettlement(taskId: string): Promise<void> };
       };
-      runtime = service.agentRuntime;
+      runtime = service.agentRuntimeFleet.current;
       const create = runtime.client.createWorker.bind(runtime.client);
       if (scenario === "cwd-missing") {
         runtime.client.createWorker = async (...args) => {
@@ -111,7 +112,7 @@ for (const scenario of ["exited", "exited-lost", "cwd-missing", "spawn-failed"] 
         }
         await expect(create({
           taskId: task.id, runId: "late", workerOptions: { cwd, sessionDir: cwd },
-        })).rejects.toThrow("startup is already settled");
+        })).rejects.toThrow("Agent runtime task is sealed");
         if (scenario === "spawn-failed") {
           await closeCoreHarness(harness, { remove: false });
           harness = await createCoreHarness({
@@ -119,10 +120,10 @@ for (const scenario of ["exited", "exited-lost", "cwd-missing", "spawn-failed"] 
             agentRuntime: { ompCommand: command, startupTimeoutMs: 3_000 },
           });
           const restarted = harness.service as unknown as {
-            agentRuntime: EnsureAgentRuntimeResult;
+            agentRuntimeFleet: AgentRuntimeFleet;
             scheduler: { waitForTaskSettlement(taskId: string): Promise<void> };
           };
-          runtime = restarted.agentRuntime;
+          runtime = restarted.agentRuntimeFleet.current;
           await submitAndWaitForIngressHandoff(harness, inbound({
             ...target, messageId: "after-restart", text: "new task", mentionedUserIds: [bot.uid],
           }));
@@ -158,10 +159,10 @@ for (const conflict of ["foreign", "cwd", "other-run", "dispatch", "ledger"] as 
         agentRuntime: { ompCommand: join(root, "absent"), startupTimeoutMs: 3_000 },
       });
       const service = harness.service as unknown as {
-        agentRuntime: EnsureAgentRuntimeResult;
+        agentRuntimeFleet: AgentRuntimeFleet;
         scheduler: { waitForTaskSettlement(taskId: string): Promise<void> };
       };
-      runtime = service.agentRuntime;
+      runtime = service.agentRuntimeFleet.current;
       store = await openChannelStore(harness.stateDir);
       const list = runtime.client.listWorkers.bind(runtime.client);
       runtime.client.listWorkers = async () => {
@@ -223,8 +224,9 @@ test.skipIf(!legacyCheckout)("an actual legacy v1 runtime keeps its active worke
     const oldPid = held.process!.pid;
     await oldRuntime!.client.disconnect();
     harness = await createCoreHarness({ root, bot, allowedGroupIds: [target.channelId], agentRuntime: { ompCommand: command, startupTimeoutMs: 5_000 } });
-    const service = harness.service as unknown as { agentRuntime: EnsureAgentRuntimeResult; scheduler: { waitForTaskSettlement(id: string): Promise<void> } };
-    let runtime = service.agentRuntime;
+    const service = harness.service as unknown as { agentRuntimeFleet: AgentRuntimeFleet; scheduler: { waitForTaskSettlement(id: string): Promise<void> } };
+    let runtime = service.agentRuntimeFleet.byRuntimeId(oldRuntime!.handle.runtimeId);
+    if (runtime === undefined) throw new Error("legacy v1 runtime is not in the fleet");
     expect(runtime.client.protocolVersion).toBe(1);
     expect(runtime.handle.runtimeId).toBe(oldRuntime!.handle.runtimeId);
     await submitAndWaitForIngressHandoff(harness, inbound({ ...target, messageId: "legacy-new", text: "new task", mentionedUserIds: [bot.uid] }));
@@ -244,7 +246,8 @@ test.skipIf(!legacyCheckout)("an actual legacy v1 runtime keeps its active worke
       expect(store.getTask(uncertain.id)?.state).toBe("running");
       await closeCoreHarness(harness, { remove: false });
       harness = await createCoreHarness({ root, bot, allowedGroupIds: [target.channelId], agentRuntime: { ompCommand: command, startupTimeoutMs: 5_000 } });
-      runtime = (harness.service as unknown as { agentRuntime: EnsureAgentRuntimeResult }).agentRuntime;
+      runtime = (harness.service as unknown as { agentRuntimeFleet: AgentRuntimeFleet }).agentRuntimeFleet.byRuntimeId(oldRuntime!.handle.runtimeId);
+      if (runtime === undefined) throw new Error("legacy v1 runtime did not reconnect after restart");
       expect(store.getTask(uncertain.id)?.state).toBe("running");
       const uncertainRuns = (await runtime.client.listWorkers()).filter(worker => worker.taskId === uncertain.id);
       expect(uncertainRuns).toHaveLength(1);

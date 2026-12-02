@@ -402,8 +402,28 @@ export function applySchema(db: Database): void {
       prompt_accepted INTEGER NOT NULL DEFAULT 0,
       stop_intent TEXT,
       relay_suppressed INTEGER NOT NULL DEFAULT 0 CHECK(relay_suppressed IN (0, 1)),
-      final_result_text TEXT
+      settlement_receipt_json TEXT,
+      settlement_receipt_released_at INTEGER,
+      host_call_tracking_started_at INTEGER
     );
+    CREATE TABLE IF NOT EXISTS task_host_tool_calls (
+      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      runtime_call_id TEXT NOT NULL,
+      runtime_id TEXT,
+      run_id TEXT,
+      dispatch_id TEXT,
+      tool_call_id TEXT,
+      tool_name TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('pending', 'returned', 'rejected')),
+      result_hash TEXT,
+      started_at INTEGER NOT NULL,
+      settled_at INTEGER,
+      PRIMARY KEY(task_id, runtime_call_id),
+      CHECK((state = 'pending' AND result_hash IS NULL AND settled_at IS NULL)
+        OR (state IN ('returned', 'rejected') AND result_hash IS NOT NULL AND settled_at IS NOT NULL))
+    );
+    CREATE INDEX IF NOT EXISTS task_host_tool_calls_task
+      ON task_host_tool_calls(task_id, started_at, runtime_call_id);
     CREATE TABLE IF NOT EXISTS task_file_link_context (
       task_id TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
       cwd TEXT NOT NULL,
@@ -896,6 +916,9 @@ export function applySchema(db: Database): void {
     "ALTER TABLE tasks ADD COLUMN history_eligible INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE tasks ADD COLUMN stop_intent TEXT",
     "ALTER TABLE tasks ADD COLUMN final_result_text TEXT",
+    "ALTER TABLE tasks ADD COLUMN settlement_receipt_json TEXT",
+    "ALTER TABLE tasks ADD COLUMN host_call_tracking_started_at INTEGER",
+    "ALTER TABLE tasks ADD COLUMN settlement_receipt_released_at INTEGER",
     "ALTER TABLE chats ADD COLUMN cwd_pinned INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE chats ADD COLUMN session_switched_at INTEGER",
     "ALTER TABLE chats ADD COLUMN session_initialization_json TEXT",

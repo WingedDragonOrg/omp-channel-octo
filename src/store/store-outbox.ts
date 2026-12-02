@@ -2,10 +2,16 @@
  * 出站投递：outbox 的创建、版本推进、确认与失败收敛，以及 Bot 事件队列的游标。
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Database } from "bun:sqlite";
 import type { ChatTarget } from "../contracts.ts";
-import type { OutboxInsert, OutboxRecord, OutboxTextPayload, TextStreamOutboxCommit } from "./store-records.ts";
+import type {
+  OutboxInsert,
+  OutboxRecord,
+  OutboxTextPayload,
+  TaskSettlementOutputReceiptRecord,
+  TextStreamOutboxCommit,
+} from "./store-records.ts";
 import { SqlValue, asNullableString, asNumber, asString, outboxFromRow, query, run, targetValues, targetWhere, transaction } from "./store-schema.ts";
 
 export function enqueueOutbox(db: Database, record: OutboxInsert): void {
@@ -87,6 +93,52 @@ export function listTextStream(db: Database, botUid: string, taskId: string, str
      ORDER BY segment_index ASC, created_at ASC, rowid ASC`,
     [botUid, taskId, streamMessageId],
   ).map((row) => outboxFromRow(row));
+}
+
+export function listTaskSettlementOutputReceipts(
+  db: Database,
+  taskId: string,
+): TaskSettlementOutputReceiptRecord[] {
+  return query(db,
+    `SELECT id, kind, state, text, path, file_kind, client_msg_no, stream_message_id,
+            segment_index, desired_version, acked_version, mention_json, stream_final, created_at
+     FROM outbox WHERE task_id = ? ORDER BY created_at ASC, rowid ASC`,
+    [taskId],
+  ).map((row) => {
+    const kind = asString(row.kind);
+    const deliveryState = asString(row.state);
+    if ((kind !== "text" && kind !== "file")
+      || (deliveryState !== "pending" && deliveryState !== "unknown"
+        && deliveryState !== "sent" && deliveryState !== "dead")) {
+      throw new Error("outbox settlement evidence is invalid");
+    }
+    const streamMessageId = asNullableString(row.stream_message_id);
+    const streamFinal = streamMessageId === null ? null : asNumber(row.stream_final) !== 0;
+    const payloadHash = createHash("sha256").update(JSON.stringify([
+      kind,
+      asNullableString(row.text),
+      asNullableString(row.path),
+      asNullableString(row.file_kind),
+      asString(row.client_msg_no),
+      asNullableString(row.mention_json),
+      streamMessageId,
+      asNumber(row.segment_index),
+      asNumber(row.desired_version),
+      streamFinal,
+    ])).digest("hex");
+    return {
+      outboxId: asString(row.id),
+      kind,
+      payloadHash,
+      deliveryState,
+      committedAt: asNumber(row.created_at),
+      streamMessageId,
+      segmentIndex: asNumber(row.segment_index),
+      desiredVersion: asNumber(row.desired_version),
+      ackedVersion: asNumber(row.acked_version),
+      streamFinal,
+    };
+  });
 }
 function mentionJson(mention: OutboxTextPayload["mention"]): string | null {
   return mention === null ? null : JSON.stringify(mention);

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -118,6 +118,49 @@ test("AOT executable detection matches the compiled binary regardless of supervi
 
   expect(await client.detectExecutable(executable)).toEqual([{ kind: "super", program: "compiled-channel" }]);
   expect(await client.detectExecutable("/opt/oco/dist/not-oco")).toEqual([]);
+});
+test("AOT executable detection follows a shell exec symlink by its real target", async () => {
+  const root = await mkdtemp(join(tmpdir(), "oco-super-aot-"));
+  try {
+    const executable = join(root, "dist", "versions", "abc123", "oco");
+    const entry = join(root, "dist", "oco");
+    const lookalike = join(root, "dist", "other", "oco");
+    await mkdir(join(root, "dist", "versions", "abc123"), { recursive: true });
+    await mkdir(join(root, "dist", "other"), { recursive: true });
+    await writeFile(executable, "compiled binary");
+    await writeFile(lookalike, "different binary");
+    await symlink(executable, entry);
+
+    const shellQuote = (path: string) => `'${path.replaceAll("'", "'\\''")}'`;
+    const shellProgram = (name: string, script: string) => ({
+      name,
+      command: "/bin/sh",
+      args: ["-c", script],
+      cwd: "/var/lib/oco",
+    });
+    const programs = [
+      shellProgram("wrapped", ` . ./.envrc; exec ${shellQuote(entry)} start --config /tmp/config.json`),
+      shellProgram("same-basename", `exec ${shellQuote(lookalike)} start`),
+      shellProgram("path-prefix", `exec ${shellQuote(`${entry}-staging`)} start`),
+      shellProgram("argument-only", `printf '%s' ${shellQuote(entry)}; exec /bin/true`),
+    ];
+    const client = clientWith(() => ({ code: 0, stdout: exportDocument(programs), stderr: "" }));
+
+    expect(await client.detectExecutable(executable)).toEqual([{ kind: "super", program: "wrapped" }]);
+    expect(await client.detectExecutable(join(root, "dist", "versions", "other", "oco"))).toEqual([]);
+
+    const ambiguousClient = clientWith(() => ({
+      code: 0,
+      stdout: exportDocument([...programs, shellProgram("wrapped-staging", `exec ${shellQuote(entry)} start`)]),
+      stderr: "",
+    }));
+    expect((await ambiguousClient.detectExecutable(executable)).map((match) => match.program)).toEqual([
+      "wrapped",
+      "wrapped-staging",
+    ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 

@@ -637,6 +637,23 @@ export interface WorkerContextUsage {
   model: string | null;
 }
 
+export interface HostToolRuntimeCallStarted {
+  readonly runtimeCallId: string;
+  readonly runtimeId: string;
+  readonly taskId: string;
+  readonly runId: string;
+  readonly dispatchId: string;
+  readonly toolName: string;
+  readonly toolCallId?: string;
+}
+
+export type HostToolRuntimeCallStartDisposition = "execute" | "skip";
+
+export interface HostToolRuntimeCallSettled extends HostToolRuntimeCallStarted {
+  readonly state: "returned" | "rejected";
+  readonly resultHash: string;
+}
+
 export interface HostTool {
   name: string;
   description: string;
@@ -650,6 +667,23 @@ export interface HostTool {
   execute(args: Record<string, unknown>, signal: AbortSignal, toolCallId?: string): Promise<string>;
   /** Called when OMP accepts this exact native result; `resultHash` is SHA-256 of its raw UTF-8 text. */
   onResultAccepted?(toolCallId: string, resultHash: string): void;
+  /** Internal runtime bridge acknowledgement; not a replacement for the native-ID callback above. */
+  onRuntimeResultAccepted?(toolCallId: string | undefined, resultHash: string): void;
+  /**
+   * Called before a runtime host-tool request executes; the runtimeCallId is stable across
+   * transport retries for this request and independent of OMP's optional native toolCallId.
+   * Return "execute" for a newly persisted call, or to resume the exact persisted ask question
+   * through its native toolCallId compare-and-set. Return "skip" for other existing calls whose
+   * side-effect outcome is unknown; the runtime remains pending without re-execution.
+   */
+  onRuntimeCallStarted?(
+    call: HostToolRuntimeCallStarted,
+  ): void | HostToolRuntimeCallStartDisposition | Promise<void | HostToolRuntimeCallStartDisposition>;
+  /**
+   * Called only after OMP accepts the host-tool result; implementations should persist idempotently
+   * by runtimeCallId. Only identity, state and result hash are exposed, never arguments or result text.
+   */
+  onRuntimeCallSettled?(call: HostToolRuntimeCallSettled): void | Promise<void>;
 }
 
 export interface ContextInjection {

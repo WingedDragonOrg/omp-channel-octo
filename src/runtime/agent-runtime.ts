@@ -19,6 +19,7 @@ import type {
   OmpSubagentSnapshot,
   OmpWorker,
   HostTool,
+  HostToolRuntimeCallStartDisposition,
   PromptContext,
   WorkerContextUsage,
   WorkerEvent,
@@ -34,8 +35,13 @@ import { TaskStartupError, WorkerGoalError, WorkerSteerRejectedError } from "../
 import type { ProjectSessionState } from "../session/project-session.ts";
 import { createWorkerFactory } from "../omp/index.ts";
 import { OCTO_CLI_ENV_ALLOWLIST } from "./octo-cli.ts";
-import { queryProcess } from "../omp/process.ts";
+import { processAlive, queryProcess } from "../omp/process.ts";
 import { IS_AOT_BINARY } from "./aot-runtime.ts";
+import {
+  AGENT_RUNTIME_SESSION_BUSY_CODE,
+  AgentRuntimeFleetStore,
+  AgentRuntimeSessionBusyError,
+} from "./agent-runtime-fleet-store.ts";
 import {
   AGENT_RUNTIME_PROTOCOL_VERSION,
   AGENT_RUNTIME_TASK_SEAL_PROTOCOL_VERSION,
@@ -52,9 +58,9 @@ import {
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 const SOCKET_CONNECT_TIMEOUT_MS = 1_500;
 const DAEMON_START_TIMEOUT_MS = 15_000;
-const SESSION_BUSY_ERROR = "该 OMP session 已由另一个 runtime run 占用";
 
 type RuntimePaths = {
+  runtimeRoot: string;
   runtimeDir: string;
   socketDir: string;
   socketPath: string;
@@ -63,7 +69,16 @@ type RuntimePaths = {
   lockPath: string;
   configPath: string;
   taskFencesPath: string;
+  fleetStorePath: string;
 };
+
+export interface AgentRuntimeDomainPaths {
+  readonly runtimeRoot: string;
+  readonly runtimeDir: string;
+  readonly manifestPath: string;
+  readonly ledgerPath: string;
+  readonly fleetStorePath: string;
+}
 
 type RuntimeManifest = {
   protocolVersion: number;
@@ -74,6 +89,7 @@ type RuntimeManifest = {
   socketPath: string;
   secret: string;
   startedAt: number;
+  runtimeBuildIdentity?: string;
 };
 
 type Mutable<T> = { -readonly [Key in keyof T]: T[Key] };
@@ -88,13 +104,19 @@ type StoredWorker = Mutable<AgentRuntimeWorkerSnapshot> & {
   dispatchMap: Record<string, StoredDispatch>;
 };
 
+type RememberedHostToolResult = {
+  readonly runtimeCallId: string;
+  readonly resultHash: string;
+  readonly state: "returned" | "rejected";
+};
+
 type WorkerRecord = {
   snapshot: StoredWorker;
   worker?: OmpWorker;
   calls: Map<string, PendingHostCall>;
   cancelledCalls: Map<string, PendingHostCall>;
   acceptedToolResults: Map<string, AcceptedHostToolResult>;
-  hostToolResultHashes: Map<string, Map<string, string[]>>;
+  hostToolResultHashes: Map<string, Map<string, RememberedHostToolResult[]>>;
 };
 
 type PendingHostCall = {
@@ -110,14 +132,18 @@ type PendingHostCall = {
 };
 type AcceptedHostToolResult = {
   ackId: string;
+  runtimeCallId: string;
   dispatchId: string;
   toolName: string;
-  toolCallId: string;
+  toolCallId?: string;
+  state: "returned" | "rejected";
   resultHash: string;
 };
 
+
 type RuntimeConnection = {
   socket: Socket;
+  clientId?: string;
   epoch: number;
   buffer: string;
   watchers: Map<string, number>;
@@ -138,6 +164,7 @@ type RuntimeClientConnection = {
   eventListeners: Set<(event: RuntimeEvent) => void>;
   closed: boolean;
   available: boolean;
+  superseded: boolean;
   error?: Error;
   reconnecting: Promise<void> | undefined;
 };
@@ -172,6 +199,7 @@ type ExecutingHostTool = {
   readonly taskId: string;
   readonly runId: string;
   readonly dispatchId: string;
+  readonly toolName: string;
   readonly toolCallId?: string;
   readonly controller: AbortController;
   result?: { readonly isError: boolean; readonly result: string };
@@ -182,6 +210,15 @@ class RuntimeConnectionLostError extends Error {
   constructor() {
     super("Agent runtime channel disconnected");
     this.name = "RuntimeConnectionLostError";
+  }
+}
+export const AGENT_RUNTIME_SUPERSEDED_CODE = "agent-runtime-superseded" as const;
+export class AgentRuntimeSupersededError extends Error {
+  readonly code = AGENT_RUNTIME_SUPERSEDED_CODE;
+
+  constructor() {
+    super("Agent runtime channel was superseded by a newer client");
+    this.name = "AgentRuntimeSupersededError";
   }
 }
 export class AgentRuntimeUpgradeRequiredError extends TaskStartupError {
@@ -221,10 +258,13 @@ export interface AgentRuntimeLaunchOptions {
   readonly startupTimeoutMs?: number;
   readonly cancelTimeoutMs?: number;
   readonly cliEnv?: Readonly<Record<string, string>>;
+  readonly runtimeBuildIdentity?: string;
+  readonly fleetStorePath?: string;
 }
 
 export interface AgentRuntimeHandle {
   readonly runtimeId: string;
+  readonly processIdentity: string;
   readonly pid: number;
   readonly socketPath: string;
   /** Explicit administrative shutdown. Channel shutdown must only disconnect its client. */
@@ -234,6 +274,16 @@ export interface AgentRuntimeHandle {
 export interface EnsureAgentRuntimeResult {
   readonly handle: AgentRuntimeHandle;
   readonly client: AgentRuntimeClient;
+}
+export interface AgentRuntimeManifestStatus {
+  readonly botUid: string;
+  readonly runtimeId: string;
+  readonly pid: number;
+  readonly processIdentity: string;
+  readonly protocolVersion: number;
+  readonly socketPath: string;
+  readonly runtimeBuildIdentity?: string;
+  readonly running: boolean;
 }
 
 export interface AgentRunState extends AgentRuntimeDispatchSnapshot {
@@ -267,13 +317,19 @@ function safeCliEnv(values: Readonly<Record<string, string>> | undefined, botUid
   }
   return Object.keys(safe).length === 0 ? undefined : safe;
 }
-function pathsFor(stateDir: string, botUid: string): RuntimePaths {
+function pathsFor(stateDir: string, botUid: string, runtimeBuildIdentity?: string): RuntimePaths {
   const canonicalStateDir = resolve(stateDir);
   const digest = createHash("sha256").update(canonicalStateDir).update("\0").update(botUid).digest("hex").slice(0, 24);
-  const runtimeDir = join(canonicalStateDir, "agent-runtime", digest);
-  const socketDir = join(tmpdir(), `oco-agent-runtime-${process.getuid?.() ?? 0}-${digest}`);
+  const runtimeRoot = join(canonicalStateDir, "agent-runtime", digest);
+  const domainHash = runtimeBuildIdentity && runtimeBuildIdentity !== "legacy"
+    ? createHash("sha256").update(runtimeBuildIdentity).digest("hex")
+    : undefined;
+  const socketDomainHash = domainHash?.slice(0, 24);
+  const runtimeDir = domainHash ? join(runtimeRoot, "domains", domainHash) : runtimeRoot;
+  const socketDir = join(tmpdir(), `oco-agent-runtime-${process.getuid?.() ?? 0}-${digest}${socketDomainHash ? `-${socketDomainHash}` : ""}`);
   const socketPath = join(socketDir, "runtime.sock");
   return {
+    runtimeRoot,
     runtimeDir,
     socketDir,
     socketPath,
@@ -282,7 +338,41 @@ function pathsFor(stateDir: string, botUid: string): RuntimePaths {
     taskFencesPath: join(runtimeDir, "task-fences.json"),
     lockPath: join(runtimeDir, "runtime-lock.sqlite"),
     configPath: join(runtimeDir, "daemon.json"),
+    fleetStorePath: join(runtimeRoot, "fleet.sqlite"),
   };
+}
+
+export function agentRuntimeDomainPaths(
+  stateDir: string,
+  botUid: string,
+  runtimeBuildIdentity?: string,
+): AgentRuntimeDomainPaths {
+  const paths = pathsFor(stateDir, botUid, runtimeBuildIdentity);
+  return {
+    runtimeRoot: paths.runtimeRoot,
+    runtimeDir: paths.runtimeDir,
+    manifestPath: paths.manifestPath,
+    ledgerPath: paths.ledgerPath,
+    fleetStorePath: paths.fleetStorePath,
+  };
+}
+export async function readAgentRuntimeWorkerSnapshots(
+  ledgerPath: string,
+  botUid: string,
+): Promise<readonly AgentRuntimeWorkerSnapshot[]> {
+  try {
+    const value: unknown = JSON.parse(await readFile(ledgerPath, "utf8"));
+    if (!Array.isArray(value)) throw new Error("Agent runtime ledger is invalid");
+    const snapshots: AgentRuntimeWorkerSnapshot[] = [];
+    for (const entry of value) {
+      assertStoredWorker(entry, botUid);
+      snapshots.push(workerSnapshot(entry));
+    }
+    return snapshots;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
 }
 
 function atomicWriteJson(path: string, value: unknown): void {
@@ -358,11 +448,13 @@ function workerSnapshot(record: StoredWorker): AgentRuntimeWorkerSnapshot {
 
 function errorText(error: unknown): string {
   if (error instanceof WorkerGoalError) return `${error.code}: ${error.message}`;
-  if (error instanceof WorkerSteerRejectedError) return error.message;
+  if (error instanceof AgentRuntimeSessionBusyError) return `${AGENT_RUNTIME_SESSION_BUSY_CODE}: ${error.message}`;
+  if (error instanceof WorkerSteerRejectedError) return `steer-rejected: ${error.message}`;
   return error instanceof Error ? error.message : String(error);
 }
 
 function errorFromText(text: string): Error {
+  if (text.startsWith(`${AGENT_RUNTIME_SESSION_BUSY_CODE}: `)) return new AgentRuntimeSessionBusyError();
   const goal = text.match(/^(unsupported|disabled|already-exists|already-active|identity-mismatch|invalid-request|invalid-response|continuation-disabled|native-error): (.*)$/u);
   if (goal) return new WorkerGoalError(goal[1] as ConstructorParameters<typeof WorkerGoalError>[0], goal[2] ?? "OMP goal RPC failed");
   if (text.startsWith("steer-rejected: ")) return new WorkerSteerRejectedError(text.slice("steer-rejected: ".length));
@@ -481,6 +573,7 @@ export class AgentRuntimeServer {
   readonly #connections = new Set<RuntimeConnection>();
   readonly #server: Server;
   #lockDb: Database | undefined;
+  #fleetStore: AgentRuntimeFleetStore | undefined;
   #current: RuntimeConnection | undefined;
   #manifest: RuntimeManifest | undefined;
   #closed = false;
@@ -491,7 +584,10 @@ export class AgentRuntimeServer {
   constructor(options: AgentRuntimeServerOptions) {
     this.#options = options;
     this.botUid = safeId(options.botUid, "botUid");
-    this.paths = pathsFor(options.stateDir, this.botUid);
+    this.paths = pathsFor(options.stateDir, this.botUid, options.runtimeBuildIdentity);
+    if (options.runtimeBuildIdentity !== undefined) {
+      this.#fleetStore = new AgentRuntimeFleetStore(options.fleetStorePath ?? this.paths.fleetStorePath);
+    }
     this.#cliEnv = safeCliEnv(options.cliEnv, this.botUid);
     this.#factory = createWorkerFactory({
       ompCommand: options.ompCommand,
@@ -536,6 +632,15 @@ export class AgentRuntimeServer {
     await rm(this.socketPath, { force: true });
     const processSnapshot = await queryProcess(process.pid);
     if (!processSnapshot) throw new Error("Could not verify agent runtime process identity");
+    if (this.#fleetStore && this.#options.runtimeBuildIdentity !== undefined) {
+      this.#fleetStore.recoverRuntimeStart(
+        this.#options.runtimeBuildIdentity,
+        this.runtimeId,
+        AGENT_RUNTIME_PROTOCOL_VERSION,
+        process.pid,
+        processSnapshot.identity,
+      );
+    }
     this.#manifest = {
       protocolVersion: AGENT_RUNTIME_PROTOCOL_VERSION,
       botUid: this.botUid,
@@ -545,6 +650,7 @@ export class AgentRuntimeServer {
       socketPath: this.socketPath,
       secret: this.secret,
       startedAt: Date.now(),
+      ...(this.#options.runtimeBuildIdentity === undefined ? {} : { runtimeBuildIdentity: this.#options.runtimeBuildIdentity }),
     };
     atomicWriteJson(this.#options.manifestPath ?? paths.manifestPath, this.#manifest);
     this.#persistLedger();
@@ -558,6 +664,7 @@ export class AgentRuntimeServer {
     await chmod(this.socketPath, 0o600);
   }
 
+
   async shutdown(): Promise<void> {
     if (this.#closePromise) return this.#closePromise;
     this.#closed = true;
@@ -566,12 +673,14 @@ export class AgentRuntimeServer {
         if (!record.worker || record.snapshot.stage === "exited-confirmed") continue;
         record.snapshot.stage = "stopping";
         this.#persistLedger();
+        this.#persistFleetRun(record.snapshot);
         const stopped = await record.worker.stop().catch(() => false);
         if (stopped) this.#markExited(record);
         else {
           record.snapshot.stage = "unknown";
           this.#markActiveRunsUnknown(record);
           this.#persistLedger();
+          this.#persistFleetRun(record.snapshot);
         }
       }
       for (const connection of this.#connections) connection.socket.destroy();
@@ -585,6 +694,8 @@ export class AgentRuntimeServer {
       this.#lockDb?.exec("COMMIT");
       this.#lockDb?.close();
       this.#lockDb = undefined;
+      this.#fleetStore?.close();
+      this.#fleetStore = undefined;
     })();
     return this.#closePromise;
   }
@@ -661,6 +772,7 @@ export class AgentRuntimeServer {
       if (Object.values(record.snapshot.dispatchMap).some(dispatch => dispatch.state === "unknown")) {
         record.snapshot.activeDispatchId = null;
       }
+      this.#fleetStore?.importWorkerSnapshot(this.#options.runtimeBuildIdentity!, workerSnapshot(record.snapshot));
       this.#workers.set(this.#workerKey(record.snapshot.taskId, record.snapshot.runId), record);
     }
     this.#persistLedger();
@@ -680,6 +792,17 @@ export class AgentRuntimeServer {
       ])),
     }));
     atomicWriteJson(path, stored);
+  }
+  #persistFleetRun(snapshot: AgentRuntimeWorkerSnapshot): void {
+    const buildIdentity = this.#options.runtimeBuildIdentity;
+    if (!this.#fleetStore || buildIdentity === undefined) return;
+    this.#fleetStore.updateRunStage({
+      buildIdentity,
+      runtimeId: this.runtimeId,
+      taskId: snapshot.taskId,
+      runId: snapshot.runId,
+      stage: snapshot.stage,
+    });
   }
 
   #workerKey(taskId: string, runId: string): string {
@@ -728,19 +851,33 @@ export class AgentRuntimeServer {
               socket.destroy(new Error("Agent runtime authentication failed"));
               return;
             }
-            welcomed = true;
+            const clientId = typeof message.clientId === "string"
+              ? safeId(message.clientId, "clientId")
+              : randomUUID();
+            const resume = message.resume === true;
             const previous = this.#current;
+            if (previous && resume && previous.clientId !== clientId) {
+              writeLine(socket, { kind: "superseded", epoch: previous.epoch });
+              socket.end();
+              return;
+            }
+            welcomed = true;
             const epoch = (previous?.epoch ?? this.#epoch) + 1;
             this.#epoch = epoch;
             connection.epoch = epoch;
+            connection.clientId = clientId;
             this.#current = connection;
-            if (previous && previous !== connection) previous.socket.destroy();
+            if (previous && previous !== connection) {
+              writeLine(previous.socket, { kind: "superseded", epoch: previous.epoch });
+              previous.socket.end();
+            }
             writeLine(socket, {
               kind: "welcome",
               version: AGENT_RUNTIME_PROTOCOL_VERSION,
               runtimeId: this.runtimeId,
               epoch,
               pid: process.pid,
+              resumeSupported: true,
               workers: [...this.#workers.values()].map(record => workerSnapshot(record.snapshot)),
             });
             continue;
@@ -838,7 +975,15 @@ export class AgentRuntimeServer {
       }
       const isError = args.isError === true;
       const result = String(args.result ?? (isError ? "Host tool failed" : ""));
-      this.#rememberHostToolResult(record, call.dispatchId, call.toolName, call.toolCallId, result);
+      this.#rememberHostToolResult(
+        record,
+        call.dispatchId,
+        call.toolName,
+        call.toolCallId,
+        call.callId,
+        isError ? "rejected" : "returned",
+        result,
+      );
       call.settled = true;
       if (isError) call.reject(new Error(result));
       else call.resolve(result);
@@ -860,9 +1005,17 @@ export class AgentRuntimeServer {
       const ackId = String(args.ackId ?? "");
       const accepted = record.acceptedToolResults.get(ackId);
       if (!accepted) return { accepted: false };
+      const runtimeCallId = typeof args.runtimeCallId === "string" ? args.runtimeCallId : undefined;
+      const toolCallId = typeof args.toolCallId === "string" ? args.toolCallId : undefined;
       if (
         accepted.dispatchId !== String(args.dispatchId ?? "")
-        || accepted.toolCallId !== String(args.toolCallId ?? "")
+        || (runtimeCallId
+          ? accepted.runtimeCallId !== runtimeCallId
+          : !accepted.toolCallId || accepted.toolCallId !== toolCallId)
+        || (args.toolCallId !== undefined && accepted.toolCallId !== toolCallId)
+        || (runtimeCallId
+          ? ((args.state !== "returned" && args.state !== "rejected") || accepted.state !== args.state)
+          : (typeof args.state === "string" && accepted.state !== args.state))
         || accepted.resultHash !== String(args.resultHash ?? "")
       ) throw new Error("Host tool result acceptance identity does not match");
       record.acceptedToolResults.delete(ackId);
@@ -917,11 +1070,13 @@ export class AgentRuntimeServer {
   async #sealTaskOnce(taskId: string): Promise<AgentRuntimeTaskSealSnapshot> {
     this.#closedTasks.add(taskId);
     this.#persistTaskFences();
+    this.#fleetStore?.sealTask(taskId);
     await Promise.allSettled([...(this.#taskCreateIntents.get(taskId) ?? [])]);
     let records = [...this.#workers.values()].filter(record => record.snapshot.taskId === taskId);
     for (const record of records) {
       if (record.snapshot.stage === "exited-confirmed" || record.snapshot.stage === "not-spawned") continue;
       if (record.worker) {
+        if (record.snapshot.activeDispatchId !== null) await record.worker.abortTurn().catch(() => {});
         await this.#stopWorker({
           taskId,
           runId: record.snapshot.runId,
@@ -941,7 +1096,7 @@ export class AgentRuntimeServer {
 
   async #createWorker(input: CreateWorkerInput, signal?: AbortSignal): Promise<AgentRuntimeWorkerSnapshot> {
     const taskId = safeId(input.taskId, "taskId");
-    if (this.#closedTasks.has(taskId)) throw new Error("Agent runtime task is sealed");
+    if (this.#closedTasks.has(taskId) || this.#fleetStore?.isTaskSealed(taskId)) throw new Error("Agent runtime task is sealed");
     const intent = Promise.withResolvers<void>();
     const pending = this.#taskCreateIntents.get(taskId) ?? new Set<Promise<void>>();
     pending.add(intent.promise);
@@ -949,9 +1104,16 @@ export class AgentRuntimeServer {
     try {
       return await this.#createWorkerRegistered(input, taskId, signal);
     } finally {
-      pending.delete(intent.promise);
-      intent.resolve();
-      if (pending.size === 0) this.#taskCreateIntents.delete(taskId);
+      try {
+        const buildIdentity = this.#options.runtimeBuildIdentity;
+        if (this.#fleetStore && buildIdentity !== undefined) {
+          this.#fleetStore.finishWorkerCreate(buildIdentity, taskId, input.runId);
+        }
+      } finally {
+        pending.delete(intent.promise);
+        intent.resolve();
+        if (pending.size === 0) this.#taskCreateIntents.delete(taskId);
+      }
     }
   }
 
@@ -966,7 +1128,16 @@ export class AgentRuntimeServer {
     if (!options || !options.cwd || !options.sessionDir) throw new Error("Agent runtime worker options are invalid");
     if (options.contextScope && options.contextScope.botUid !== this.botUid) throw new Error("Worker bot identity does not match runtime identity");
     const sessionKeys = options.sessionFile ? [`file:${resolve(options.sessionFile)}`] : [];
-    if (sessionKeys.some(sessionKey => this.#sessionOwners.has(sessionKey))) throw new Error(SESSION_BUSY_ERROR);
+    if (sessionKeys.some(sessionKey => this.#sessionOwners.has(sessionKey))) throw new AgentRuntimeSessionBusyError();
+    const buildIdentity = this.#options.runtimeBuildIdentity;
+    if (this.#fleetStore && buildIdentity !== undefined) {
+      this.#fleetStore.beginWorkerCreate({
+        runtimeId: this.runtimeId,
+        taskId,
+        runId,
+        ...(options.sessionFile === undefined ? {} : { sessionFile: options.sessionFile }),
+      }, buildIdentity);
+    }
     const snapshot: StoredWorker = {
       botUid: this.botUid,
       taskId,
@@ -1000,6 +1171,7 @@ export class AgentRuntimeServer {
           snapshot.process = processInfo;
           snapshot.stage = "identity-verified";
           this.#persistLedger();
+          this.#persistFleetRun(snapshot);
           this.#sendEvent({ event: "worker-spawn", taskId, runId, value: processInfo });
         },
       } as WorkerOptions);
@@ -1013,13 +1185,25 @@ export class AgentRuntimeServer {
       if (observedKeys.some(sessionKey => {
         const owner = this.#sessionOwners.get(sessionKey);
         return owner !== undefined && owner !== key;
-      })) throw new Error(SESSION_BUSY_ERROR);
+      })) throw new AgentRuntimeSessionBusyError();
       snapshot.sessionKeys = [...new Set([...sessionKeys, ...observedKeys])];
       for (const sessionKey of snapshot.sessionKeys) this.#sessionOwners.set(sessionKey, key);
+      if (this.#fleetStore && buildIdentity !== undefined) {
+        this.#fleetStore.addWorkerSessionKeys({
+          runtimeId: this.runtimeId,
+          taskId,
+          runId,
+          ...(snapshot.sessionId === "" ? {} : { sessionId: snapshot.sessionId }),
+          ...(snapshot.sessionFile === "" ? {} : { sessionFile: snapshot.sessionFile }),
+        }, buildIdentity);
+      }
       if (!snapshot.process) throw new Error("OMP worker started without a verified process identity");
       snapshot.stage = "omp-ready";
       this.#persistLedger();
-      if (this.#closedTasks.has(taskId)) throw new Error("Agent runtime task was sealed during worker creation");
+      this.#persistFleetRun(snapshot);
+      if (this.#closedTasks.has(taskId) || this.#fleetStore?.isTaskSealed(taskId)) {
+        throw new Error("Agent runtime task was sealed during worker creation");
+      }
       return workerSnapshot(snapshot);
     } catch (error) {
       if (error instanceof TaskStartupError) {
@@ -1049,6 +1233,7 @@ export class AgentRuntimeServer {
         snapshot.startupFenced = true;
       }
       this.#persistLedger();
+      this.#persistFleetRun(snapshot);
       throw error;
     }
   }
@@ -1074,6 +1259,7 @@ export class AgentRuntimeServer {
     this.#markActiveRunsUnknown(record);
     if (recovered) this.#releaseSession(record);
     this.#persistLedger();
+    this.#persistFleetRun(record.snapshot);
     throw new Error(recovered ? "Agent runtime worker has exited; cold recovery is required" : "Agent runtime worker process identity is unknown");
   }
 
@@ -1088,6 +1274,7 @@ export class AgentRuntimeServer {
       this.#markActiveRunsUnknown(record);
       if (stopped) this.#releaseSession(record);
       this.#persistLedger();
+      this.#persistFleetRun(record.snapshot);
     }
   }
 
@@ -1109,6 +1296,7 @@ export class AgentRuntimeServer {
     record.snapshot.activeDispatchId = null;
     record.snapshot.dispatches = Object.values(record.snapshot.dispatchMap).map(dispatchSnapshot);
     this.#persistLedger();
+    this.#persistFleetRun(record.snapshot);
   }
 
   #markActiveRunsUnknown(record: WorkerRecord): void {
@@ -1132,6 +1320,7 @@ export class AgentRuntimeServer {
     const record = this.#getRecord(input);
     if (!record.worker) return record.snapshot.stage === "exited-confirmed";
     record.snapshot.stage = "stopping";
+    this.#persistFleetRun(record.snapshot);
     this.#persistLedger();
     const stopped = await record.worker.stop();
     if (stopped) this.#markExited(record);
@@ -1139,6 +1328,7 @@ export class AgentRuntimeServer {
       record.snapshot.stage = "unknown";
       this.#markActiveRunsUnknown(record);
       this.#persistLedger();
+      this.#persistFleetRun(record.snapshot);
     }
     return stopped;
   }
@@ -1150,7 +1340,7 @@ export class AgentRuntimeServer {
     const dispatchId = safeId(dispatchInput.dispatchId, "dispatchId");
     const prior = record.snapshot.dispatchMap[dispatchId];
     const digest = fingerprint(dispatchInput);
-    if (!prior && this.#closedTasks.has(record.snapshot.taskId)) {
+    if (!prior && (this.#closedTasks.has(record.snapshot.taskId) || this.#fleetStore?.isTaskSealed(record.snapshot.taskId))) {
       throw new Error("Agent runtime task is sealed");
     }
     if (prior) {
@@ -1174,6 +1364,7 @@ export class AgentRuntimeServer {
     record.snapshot.stage = "active";
     record.snapshot.dispatches = Object.values(record.snapshot.dispatchMap).map(dispatchSnapshot);
     this.#persistLedger();
+    this.#persistFleetRun(record.snapshot);
     void this.#executeDispatch(record, dispatch, dispatchInput);
     return dispatchSnapshot(dispatch) as AgentRunState;
   }
@@ -1213,6 +1404,7 @@ export class AgentRuntimeServer {
       if (record.snapshot.stage === "active") record.snapshot.stage = "omp-ready";
       record.snapshot.dispatches = Object.values(record.snapshot.dispatchMap).map(dispatchSnapshot);
       this.#persistLedger();
+      this.#persistFleetRun(record.snapshot);
       this.#sendEvent({ event: "run-terminal", taskId: record.snapshot.taskId, runId: record.snapshot.runId, dispatchId: dispatch.dispatchId, value: dispatchSnapshot(dispatch) });
     }
   }
@@ -1223,25 +1415,45 @@ export class AgentRuntimeServer {
     const tools: HostTool[] | undefined = context.tools?.map(descriptor => ({
       ...descriptor,
       execute: (args, signal, toolCallId) => this.#callHostTool(record, dispatch, descriptor.name, args, signal, toolCallId),
-      onResultAccepted: (toolCallId, acceptedHash) => {
+      onRuntimeResultAccepted: (toolCallId, acceptedHash) => {
         const resultHashes = record.hostToolResultHashes.get(dispatch.dispatchId);
         if (!resultHashes) return;
-        const resultKey = JSON.stringify([descriptor.name, toolCallId]);
+        const resultKey = JSON.stringify([descriptor.name, toolCallId ?? null]);
+        for (const call of record.calls.values()) {
+          if (
+            call.dispatchId === dispatch.dispatchId
+            && call.toolName === descriptor.name
+            && (call.toolCallId ?? null) === (toolCallId ?? null)
+          ) return;
+        }
+        for (const call of record.cancelledCalls.values()) {
+          if (
+            call.dispatchId === dispatch.dispatchId
+            && call.toolName === descriptor.name
+            && (call.toolCallId ?? null) === (toolCallId ?? null)
+          ) return;
+        }
         const hashes = resultHashes.get(resultKey);
         if (!hashes) return;
-        // Within this dispatch/tool/call identity, identical result digests are interchangeable.
-        const matchIndex = hashes.indexOf(acceptedHash);
+        let matchIndex = -1;
+        for (let index = 0; index < hashes.length; index++) {
+          if (hashes[index]?.resultHash !== acceptedHash) continue;
+          if (matchIndex !== -1) return;
+          matchIndex = index;
+        }
         if (matchIndex === -1) return;
+        const matched = hashes[matchIndex]!;
         hashes.splice(matchIndex, 1);
         if (hashes.length === 0) resultHashes.delete(resultKey);
         if (resultHashes.size === 0) record.hostToolResultHashes.delete(dispatch.dispatchId);
-        const resultHash = acceptedHash;
         const accepted: AcceptedHostToolResult = {
           ackId: randomUUID(),
+          runtimeCallId: matched.runtimeCallId,
           dispatchId: dispatch.dispatchId,
           toolName: descriptor.name,
-          toolCallId,
-          resultHash,
+          ...(toolCallId ? { toolCallId } : {}),
+          state: matched.state,
+          resultHash: acceptedHash,
         };
         record.acceptedToolResults.set(accepted.ackId, accepted);
         this.#sendAcceptedToolResult(record, accepted);
@@ -1257,17 +1469,18 @@ export class AgentRuntimeServer {
     dispatchId: string,
     toolName: string,
     toolCallId: string | undefined,
+    runtimeCallId: string,
+    state: "returned" | "rejected",
     result: string,
   ): void {
-    if (toolCallId === undefined) return;
     let hashesByCall = record.hostToolResultHashes.get(dispatchId);
     if (!hashesByCall) {
       hashesByCall = new Map();
       record.hostToolResultHashes.set(dispatchId, hashesByCall);
     }
-    const key = JSON.stringify([toolName, toolCallId]);
+    const key = JSON.stringify([toolName, toolCallId ?? null]);
     const hashes = hashesByCall.get(key) ?? [];
-    hashes.push(hashHostToolResult(result));
+    hashes.push({ runtimeCallId, state, resultHash: hashHostToolResult(result) });
     hashesByCall.set(key, hashes);
   }
 
@@ -1281,7 +1494,6 @@ export class AgentRuntimeServer {
   ): Promise<string> {
     if (signal.aborted) {
       const error = signal.reason instanceof Error ? signal.reason : new Error("Host tool cancelled");
-      this.#rememberHostToolResult(record, dispatch.dispatchId, toolName, toolCallId, error.message);
       return Promise.reject(error);
     }
     const callId = randomUUID();
@@ -1304,7 +1516,15 @@ export class AgentRuntimeServer {
       record.cancelledCalls.set(callId, call);
       this.#sendCancelledHostCall(record, call);
       call.settled = true;
-      this.#rememberHostToolResult(record, call.dispatchId, call.toolName, call.toolCallId, error.message);
+      this.#rememberHostToolResult(
+        record,
+        call.dispatchId,
+        call.toolName,
+        call.toolCallId,
+        call.callId,
+        "rejected",
+        error.message,
+      );
       call.reject(error);
       record.calls.delete(callId);
     };
@@ -1364,7 +1584,9 @@ export class AgentRuntimeServer {
     input: { taskId: string; runId: string; method: string; args: unknown[] },
     signal?: AbortSignal,
   ): Promise<unknown> {
-    if (this.#closedTasks.has(safeId(input.taskId, "taskId"))) throw new Error("Agent runtime task is sealed");
+    if (this.#closedTasks.has(safeId(input.taskId, "taskId")) || this.#fleetStore?.isTaskSealed(input.taskId)) {
+      throw new Error("Agent runtime task is sealed");
+    }
     const record = this.#getRecord(input);
     if (!record.worker || record.snapshot.stage === "exited-confirmed" || record.snapshot.stage === "unknown") {
       throw new Error("Agent runtime worker is not available");
@@ -1390,7 +1612,7 @@ export class AgentRuntimeServer {
 
 export async function ensureAgentRuntime(options: AgentRuntimeLaunchOptions): Promise<EnsureAgentRuntimeResult> {
   safeId(options.botUid, "botUid");
-  const paths = pathsFor(options.stateDir, options.botUid);
+  const paths = pathsFor(options.stateDir, options.botUid, options.runtimeBuildIdentity);
   await mkdir(paths.runtimeDir, { recursive: true, mode: 0o700 });
   await chmod(paths.runtimeDir, 0o700);
   await mkdir(paths.socketDir, { recursive: true, mode: 0o700 });
@@ -1414,6 +1636,8 @@ export async function ensureAgentRuntime(options: AgentRuntimeLaunchOptions): Pr
     ...(options.startupTimeoutMs === undefined ? {} : { startupTimeoutMs: options.startupTimeoutMs }),
     ...(options.cancelTimeoutMs === undefined ? {} : { cancelTimeoutMs: options.cancelTimeoutMs }),
     ...(safeCliEnv(options.cliEnv, options.botUid) === undefined ? {} : { cliEnv: safeCliEnv(options.cliEnv, options.botUid) }),
+    ...(options.runtimeBuildIdentity === undefined ? {} : { runtimeBuildIdentity: options.runtimeBuildIdentity }),
+    ...(options.fleetStorePath === undefined ? {} : { fleetStorePath: options.fleetStorePath }),
   };
   atomicWriteJson(paths.configPath, config);
   await chmod(paths.configPath, 0o600);
@@ -1428,11 +1652,12 @@ export async function ensureAgentRuntime(options: AgentRuntimeLaunchOptions): Pr
     stderr: "ignore",
     detached: true,
   });
+  let childExitCode: number | undefined;
+  void child.exited.then(code => { childExitCode = code; }, () => { childExitCode = -1; });
   child.unref();
 
   const deadline = Date.now() + Math.max(1_000, options.startupTimeoutMs ?? DAEMON_START_TIMEOUT_MS);
-  let lastError: unknown;
-  while (Date.now() < deadline) {
+  while (Date.now() < deadline && childExitCode === undefined) {
     try {
       const manifest = await readManifestIfPresent(paths.manifestPath);
       if (manifest) {
@@ -1442,22 +1667,46 @@ export async function ensureAgentRuntime(options: AgentRuntimeLaunchOptions): Pr
           return await connect(manifest);
         }
       }
-    } catch (error) {
-      lastError = error;
+    } catch {
+      // Keep startup failures opaque; manifest and child diagnostics may contain sensitive values.
     }
     await Bun.sleep(50);
   }
-  throw new Error(`Agent runtime did not become available${lastError instanceof Error ? `: ${lastError.message}` : ""}`);
+  const exitDetail = childExitCode === undefined
+    ? "runtime startup timed out"
+    : Number.isInteger(childExitCode) && childExitCode >= 0 && childExitCode <= 255
+      ? `runtime child exited with code ${childExitCode}`
+      : "runtime child exited unexpectedly";
+  throw new Error(`Agent runtime did not become available: ${exitDetail}`);
 }
 
-export async function connectAgentRuntime(options: { readonly stateDir: string; readonly botUid: string }): Promise<{ handle: AgentRuntimeHandle; client: AgentRuntimeClient }> {
-  const paths = pathsFor(options.stateDir, safeId(options.botUid, "botUid"));
+export async function connectAgentRuntime(options: {
+  readonly stateDir: string;
+  readonly botUid: string;
+  readonly runtimeBuildIdentity?: string;
+}): Promise<{ handle: AgentRuntimeHandle; client: AgentRuntimeClient }> {
+  const paths = pathsFor(options.stateDir, safeId(options.botUid, "botUid"), options.runtimeBuildIdentity);
   const manifest = await readManifestIfPresent(paths.manifestPath);
   if (!manifest) throw new Error("Agent runtime is not running");
   if (manifest.botUid !== options.botUid) throw new Error("Agent runtime identity does not match");
   const processSnapshot = await queryProcess(manifest.pid);
   if (!processSnapshot || processSnapshot.identity !== manifest.processIdentity) throw new Error("Agent runtime process identity is unknown");
   return { handle: handleFor(manifest), client: await connectManifest(manifest, options.botUid, SOCKET_CONNECT_TIMEOUT_MS, paths.manifestPath) };
+}
+export async function inspectAgentRuntimeManifest(manifestPath: string): Promise<AgentRuntimeManifestStatus | undefined> {
+  const manifest = await readManifestIfPresent(manifestPath);
+  if (!manifest) return undefined;
+  const processSnapshot = await queryProcess(manifest.pid);
+  return {
+    botUid: manifest.botUid,
+    runtimeId: manifest.runtimeId,
+    pid: manifest.pid,
+    processIdentity: manifest.processIdentity,
+    protocolVersion: manifest.protocolVersion,
+    socketPath: manifest.socketPath,
+    ...(manifest.runtimeBuildIdentity === undefined ? {} : { runtimeBuildIdentity: manifest.runtimeBuildIdentity }),
+    running: processSnapshot?.identity === manifest.processIdentity,
+  };
 }
 
 async function readManifestIfPresent(path: string): Promise<RuntimeManifest | undefined> {
@@ -1478,11 +1727,31 @@ function handleFor(manifest: RuntimeManifest): AgentRuntimeHandle {
   return {
     runtimeId: manifest.runtimeId,
     pid: manifest.pid,
+    processIdentity: manifest.processIdentity,
     socketPath: manifest.socketPath,
     shutdown: async () => {
       const current = await queryProcess(manifest.pid);
-      if (!current || current.identity !== manifest.processIdentity) throw new Error("Agent runtime process identity is unknown; refusing shutdown");
-      process.kill(manifest.pid, "SIGTERM");
+      if (!current) {
+        if (processAlive(manifest.pid)) throw new Error("Agent runtime process is alive but its identity cannot be confirmed; refusing shutdown");
+        return;
+      }
+      if (current.identity !== manifest.processIdentity) return;
+      try {
+        process.kill(manifest.pid, "SIGTERM");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      }
+      const deadline = Date.now() + 30_000;
+      while (Date.now() < deadline) {
+        const actual = await queryProcess(manifest.pid);
+        if (!actual) {
+          if (!processAlive(manifest.pid)) return;
+          throw new Error("Agent runtime remains alive but its identity cannot be confirmed after shutdown");
+        }
+        if (actual.identity !== manifest.processIdentity) return;
+        await Bun.sleep(25);
+      }
+      throw new Error("Agent runtime did not exit after shutdown");
     },
   };
 }
@@ -1513,8 +1782,10 @@ export class AgentRuntimeClient {
     closed: false,
     available: false,
     reconnecting: undefined,
+    superseded: false,
   };
   readonly #identity: RuntimeClientIdentity;
+  readonly #clientId = randomUUID();
   readonly #botUid: string;
   readonly #tools = new Map<string, Map<string, HostTool>>();
   readonly #registrations = new Map<string, RuntimeWorkerRegistration>();
@@ -1522,6 +1793,8 @@ export class AgentRuntimeClient {
   readonly #watches = new Map<string, Set<RuntimeWatch>>();
   readonly #acceptedResultAcks = new Set<string>();
   readonly #clientEventListener: (event: RuntimeEvent) => void;
+  #hasConnected = false;
+  #resumeSupported = false;
   #requestCounter = 0;
   #ready = false;
 
@@ -1535,6 +1808,10 @@ export class AgentRuntimeClient {
   }
   get protocolVersion(): number {
     return this.#identity.protocolVersion;
+  }
+  get connected(): boolean {
+    return this.#connection.available && !this.#connection.closed
+      && this.#connection.socket !== undefined && !this.#connection.socket.destroyed;
   }
 
 
@@ -1616,6 +1893,8 @@ export class AgentRuntimeClient {
         version: this.#identity.protocolVersion,
         secret: this.#identity.secret,
         botUid: this.#identity.botUid,
+        clientId: this.#clientId,
+        resume: this.#hasConnected,
       });
     });
     socket.on("data", chunk => {
@@ -1633,6 +1912,13 @@ export class AgentRuntimeClient {
         if (!line) continue;
         try {
           const message = parseJsonLine(line);
+          if (message.kind === "superseded") {
+            const error = new AgentRuntimeSupersededError();
+            welcome.reject(error);
+            if (this.#resumeSupported) this.#handleSuperseded(socket, error);
+            else this.#terminate(error);
+            return;
+          }
           if (!receivedWelcome) {
             if (
               message.kind !== "welcome"
@@ -1644,6 +1930,7 @@ export class AgentRuntimeClient {
               throw new RuntimeIdentityError("Agent runtime welcome identity does not match");
             }
             receivedWelcome = true;
+            this.#resumeSupported = message.resumeSupported === true;
             this.#connection.epoch = message.epoch as number;
             welcome.resolve({ epoch: message.epoch as number });
             continue;
@@ -1685,9 +1972,12 @@ export class AgentRuntimeClient {
       await welcome.promise;
       await this.#verifyRuntimeIdentity();
       if (this.#connection.closed) throw this.#connection.error ?? new Error("Agent runtime channel disconnected");
+      if (this.#connection.superseded) throw new AgentRuntimeSupersededError();
       if (this.#connection.connectingSocket !== socket || socket.destroyed) throw new RuntimeConnectionLostError();
       this.#connection.connectingSocket = undefined;
       this.#connection.socket = socket;
+      this.#connection.superseded = false;
+      this.#hasConnected = true;
       return socket;
     } catch (error) {
       if (this.#connection.connectingSocket === socket) this.#connection.connectingSocket = undefined;
@@ -1697,6 +1987,30 @@ export class AgentRuntimeClient {
       clearTimeout(timer);
     }
   }
+  #handleSuperseded(socket: Socket, error: AgentRuntimeSupersededError): void {
+    const wasCurrent = this.#connection.socket === socket;
+    const wasConnecting = this.#connection.connectingSocket === socket;
+    if (!wasCurrent && !wasConnecting) return;
+    if (wasCurrent) {
+      this.#connection.socket = undefined;
+      this.#connection.available = false;
+      for (const watches of this.#watches.values()) {
+        for (const watch of watches) {
+          watch.armedEpoch = undefined;
+          watch.pendingEvents = [];
+        }
+      }
+      for (const pending of this.#connection.pending.values()) {
+        pending.abort?.();
+        pending.reject(error);
+      }
+      this.#connection.pending.clear();
+    }
+    if (wasConnecting) this.#connection.connectingSocket = undefined;
+    this.#connection.superseded = true;
+    socket.end();
+    socket.destroy();
+  }
 
   #handleSocketLoss(socket: Socket): void {
     const wasCurrent = this.#connection.socket === socket;
@@ -1704,6 +2018,7 @@ export class AgentRuntimeClient {
     if (!wasCurrent && !wasConnecting) return;
     if (wasCurrent) {
       this.#connection.socket = undefined;
+      this.#connection.superseded = false;
       this.#connection.available = false;
       for (const watches of this.#watches.values()) {
         for (const watch of watches) {
@@ -1729,7 +2044,12 @@ export class AgentRuntimeClient {
     if (this.#connection.reconnecting) return this.#connection.reconnecting;
     const reconnecting = this.#reconnectUntilConnected().catch(error => {
       const failure = error instanceof Error ? error : new Error(String(error));
-      this.#terminate(failure);
+      if (failure instanceof AgentRuntimeSupersededError) {
+        this.#connection.available = false;
+        this.#connection.superseded = true;
+      } else {
+        this.#terminate(failure);
+      }
       throw failure;
     });
     this.#connection.reconnecting = reconnecting;
@@ -1743,7 +2063,7 @@ export class AgentRuntimeClient {
   #finishReconnect(reconnecting: Promise<void>): void {
     if (this.#connection.reconnecting !== reconnecting) return;
     this.#connection.reconnecting = undefined;
-    if (!this.#connection.closed && (!this.#connection.socket || !this.#connection.available)) {
+    if (!this.#connection.closed && !this.#connection.superseded && (!this.#connection.socket || !this.#connection.available)) {
       void this.#startReconnect().catch(() => {});
     }
   }
@@ -1757,7 +2077,7 @@ export class AgentRuntimeClient {
       try {
         socket = await this.#openSocket(SOCKET_CONNECT_TIMEOUT_MS);
       } catch (error) {
-        if (error instanceof RuntimeIdentityError) throw error;
+        if (error instanceof RuntimeIdentityError || error instanceof AgentRuntimeSupersededError) throw error;
         if (this.#connection.closed) throw this.#connection.error ?? error;
         delayMs = Math.min(delayMs * 2, 1_000);
         continue;
@@ -1766,6 +2086,7 @@ export class AgentRuntimeClient {
         await this.#restoreAttachments(socket);
         await this.#restoreWatches(socket);
       } catch (error) {
+        if (error instanceof AgentRuntimeSupersededError) throw error;
         if (this.#connection.socket !== socket || error instanceof RuntimeConnectionLostError) {
           delayMs = Math.min(delayMs * 2, 1_000);
           continue;
@@ -1823,6 +2144,7 @@ export class AgentRuntimeClient {
     if (this.#connection.closed) throw this.#connection.error ?? new Error("Agent runtime channel disconnected");
     const current = this.#connection.socket;
     if (this.#connection.available && current && !current.destroyed && current.writable) return current;
+    this.#connection.superseded = false;
     await this.#startReconnect();
     if (this.#connection.closed) throw this.#connection.error ?? new Error("Agent runtime channel disconnected");
     const connected = this.#connection.socket;
@@ -2164,10 +2486,34 @@ export class AgentRuntimeClient {
   }
 
   async #resolveHostTool(event: RuntimeEvent): Promise<void> {
-    const value = event.value as { callId: string; toolName: string; args: Record<string, unknown>; toolCallId?: string; cancelled?: boolean };
+    const value = event.value as {
+      callId: string;
+      toolName: string;
+      args: Record<string, unknown>;
+      toolCallId?: string;
+      cancelled?: boolean;
+    };
+    if (
+      typeof value.callId !== "string"
+      || value.callId.length === 0
+      || typeof value.toolName !== "string"
+      || value.toolName.length === 0
+      || typeof event.dispatchId !== "string"
+      || event.dispatchId.length === 0
+    ) return;
+    const toolCallId = typeof value.toolCallId === "string" && value.toolCallId.length > 0
+      ? value.toolCallId
+      : undefined;
     const existing = this.#executingTools.get(value.callId);
     if (existing) {
-      if (existing.result) await this.#deliverHostToolResult(value.callId, existing).catch(() => {});
+      if (
+        existing.taskId === event.taskId
+        && existing.runId === event.runId
+        && existing.dispatchId === event.dispatchId
+        && existing.toolName === value.toolName
+        && existing.toolCallId === toolCallId
+        && existing.result
+      ) await this.#deliverHostToolResult(value.callId, existing).catch(() => {});
       return;
     }
     const tool = this.#tools.get(this.#runKey(event.taskId, event.runId))?.get(value.toolName);
@@ -2176,14 +2522,34 @@ export class AgentRuntimeClient {
     const execution: ExecutingHostTool = {
       taskId: event.taskId,
       runId: event.runId,
-      dispatchId: event.dispatchId ?? "",
-      ...(value.toolCallId === undefined ? {} : { toolCallId: value.toolCallId }),
+      dispatchId: event.dispatchId,
+      toolName: value.toolName,
+      ...(toolCallId === undefined ? {} : { toolCallId }),
       controller,
     };
     this.#executingTools.set(value.callId, execution);
     if (value.cancelled) controller.abort(new Error("OMP cancelled host tool"));
+    let disposition: void | HostToolRuntimeCallStartDisposition;
     try {
-      execution.result = { isError: false, result: String(await tool.execute(value.args, controller.signal, value.toolCallId)) };
+      disposition = await tool.onRuntimeCallStarted?.({
+        runtimeCallId: value.callId,
+        runtimeId: this.runtimeId,
+        taskId: event.taskId,
+        runId: event.runId,
+        dispatchId: event.dispatchId,
+        toolName: value.toolName,
+        ...(toolCallId === undefined ? {} : { toolCallId }),
+      });
+    } catch {
+      if (this.#executingTools.get(value.callId) === execution) this.#executingTools.delete(value.callId);
+      return;
+    }
+    if (disposition === "skip") return;
+    try {
+      execution.result = {
+        isError: false,
+        result: String(await tool.execute(value.args, controller.signal, toolCallId)),
+      };
     } catch (error) {
       execution.result = { isError: true, result: errorText(error) };
     }
@@ -2248,41 +2614,90 @@ export class AgentRuntimeClient {
         }).catch(() => {});
       }
     } else if (event.event === "host-tool-result-accepted") {
-      const value = event.value as { ackId: string; toolName: string; toolCallId?: string; resultHash?: string };
+      void this.#acceptHostToolResult(event).catch(() => {});
+    }
+  }
+  async #acceptHostToolResult(event: RuntimeEvent): Promise<void> {
+    const value = event.value as {
+      ackId?: unknown;
+      runtimeCallId?: unknown;
+      toolName?: unknown;
+      toolCallId?: unknown;
+      state?: unknown;
+      resultHash?: unknown;
+    };
+    const dispatchId = event.dispatchId;
+    const runtimeCallId = typeof value.runtimeCallId === "string" && value.runtimeCallId.length > 0
+      ? value.runtimeCallId
+      : undefined;
+    const state = value.state === "returned" || value.state === "rejected" ? value.state : undefined;
+    if (
+      typeof value.ackId !== "string"
+      || value.ackId.length === 0
+      || typeof value.toolName !== "string"
+      || value.toolName.length === 0
+      || typeof value.resultHash !== "string"
+      || !/^[0-9a-f]{64}$/u.test(value.resultHash)
+      || typeof event.taskId !== "string"
+      || event.taskId.length === 0
+      || typeof event.runId !== "string"
+      || event.runId.length === 0
+      || typeof dispatchId !== "string"
+      || dispatchId.length === 0
+      || (value.toolCallId !== undefined
+        && value.toolCallId !== null
+        && (typeof value.toolCallId !== "string" || value.toolCallId.length === 0))
+      || ((value.runtimeCallId !== undefined || value.state !== undefined) && (!runtimeCallId || !state))
+      || (!runtimeCallId && typeof value.toolCallId !== "string")
+      || this.#acceptedResultAcks.has(value.ackId)
+    ) return;
+    const toolCallId = typeof value.toolCallId === "string" ? value.toolCallId : undefined;
+    const tool = this.#tools.get(this.#runKey(event.taskId, event.runId))?.get(value.toolName);
+    if (!tool) return;
+    this.#acceptedResultAcks.add(value.ackId);
+    try {
+      if (toolCallId !== undefined) tool.onResultAccepted?.(toolCallId, value.resultHash);
+      if (runtimeCallId && state) {
+        await tool.onRuntimeCallSettled?.({
+          runtimeCallId,
+          runtimeId: this.runtimeId,
+          taskId: event.taskId,
+          runId: event.runId,
+          dispatchId,
+          toolName: value.toolName,
+          ...(toolCallId === undefined ? {} : { toolCallId }),
+          state,
+          resultHash: value.resultHash,
+        });
+      }
+    } catch {
+      this.#acceptedResultAcks.delete(value.ackId);
+      return;
+    }
+    if (runtimeCallId) {
+      const execution = this.#executingTools.get(runtimeCallId);
       if (
-        typeof value.ackId !== "string"
-        || typeof value.toolCallId !== "string"
-        || typeof value.resultHash !== "string"
-        || !/^[0-9a-f]{64}$/u.test(value.resultHash)
-        || this.#acceptedResultAcks.has(value.ackId)
-      ) return;
-      const tool = this.#tools.get(this.#runKey(event.taskId, event.runId))?.get(value.toolName);
-      if (!tool) return;
-      this.#acceptedResultAcks.add(value.ackId);
-      if (tool.onResultAccepted) {
-        try {
-          tool.onResultAccepted(value.toolCallId, value.resultHash);
-        } catch (error) {
-          this.#acceptedResultAcks.delete(value.ackId);
-          throw error;
-        }
-      }
-      for (const [callId, execution] of this.#executingTools) {
-        if (
-          execution.taskId === event.taskId
-          && execution.runId === event.runId
-          && execution.dispatchId === event.dispatchId
-          && execution.toolCallId === value.toolCallId
-        ) this.#executingTools.delete(callId);
-      }
-      void this.#requestRetryable("host-tool-result-accepted-ack", {
+        execution
+        && execution.taskId === event.taskId
+        && execution.runId === event.runId
+        && execution.dispatchId === dispatchId
+        && execution.toolName === value.toolName
+        && execution.toolCallId === toolCallId
+      ) this.#executingTools.delete(runtimeCallId);
+    }
+    try {
+      await this.#requestRetryable("host-tool-result-accepted-ack", {
         taskId: event.taskId,
         runId: event.runId,
-        dispatchId: event.dispatchId,
+        dispatchId,
         ackId: value.ackId,
-        toolCallId: value.toolCallId,
+        ...(runtimeCallId ? { runtimeCallId } : {}),
+        ...(toolCallId === undefined ? {} : { toolCallId }),
+        ...(state ? { state } : {}),
         resultHash: value.resultHash,
-      }).catch(() => {}).finally(() => this.#acceptedResultAcks.delete(value.ackId));
+      });
+    } finally {
+      this.#acceptedResultAcks.delete(value.ackId);
     }
   }
 }

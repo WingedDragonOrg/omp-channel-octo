@@ -13,7 +13,14 @@ import type { LoopBinding, LoopInput, LoopTask, LoopTaskKey, LoopTaskRoute, Loop
 import type { SessionContextSnapshotRecord, TanOperation, ReferenceHistoryEntry, ReferenceHistorySnapshot } from "./store-records.ts";
 export type { OutboxInsert, TanOperation, ReferenceHistoryEntry, ReferenceHistorySnapshot } from "./store-records.ts";
 export type { ThreadWorkspaceCleanupInput, ThreadWorkspaceCleanupPhase, ThreadWorkspaceCleanupRecord } from "./store-records.ts";
-import type { TaskSessionHoldRecord } from "./store-records.ts";
+export type { TaskSettlementEvidence, TaskSettlementHostCallReceiptRecord, TaskSettlementReceiptRecord, TaskSettlementReceiptSettledBy } from "./store-records.ts";
+import type {
+  TaskSessionHoldRecord,
+  TaskSettlementEvidence,
+  TaskSettlementHostCallReceiptRecord,
+  TaskSettlementReceiptRecord,
+  TaskSettlementReceiptSettledBy,
+} from "./store-records.ts";
 import { deleteTaskSessionHold, listTaskSessionHolds, markTaskOutcomeUnknown, saveTaskSessionHold } from "./store-task-session-holds.ts";
 import {
   ensureTaskFileLinkContext as persistTaskFileLinkContext,
@@ -36,6 +43,16 @@ import { allocateScheduleOrder, applySchema, transaction } from "./store-schema.
 import { claimOwnerEnrollment, clearChatModel, clearThreadModel, ensureBinding, ensureBindingIfMatches, getBinding, getBotUid, getChatMode, getChatModel, getOwnerId, getThreadModel, grantAllowedChat, hasOwnerEnrollment, initializeBindingSessionFromTask, listAllowedChats, resolveChatModel, setBotUid, setChatMode, setChatModel, setOwnerId, setThreadModel, updateBindingSession } from "./store-chats.ts";
 import { acceptCommitTask, acceptTask, acceptTaskIf, cancelQueued, claimCommand, clearRestartNotices, clearTaskStopIntent, completeCommand, countQueuedTasks, failCommand, getActiveTask, getCommandClaimState, getLatestTask, getTask, getTaskByMessageId, getTaskFinalResultText, getTaskScheduleOrder, hasTaskStopIntent, isCommitTask, isTaskResuming, listQueuedTasks, listTasksWithCancelIntent, listTransferredLoopTasks, listUndispatchedLoopTasks, markCancelled, markCompleted, markFailed, markInterrupted, markStarted, markTaskPromptAccepted, markTaskPromptStarted, markTaskScheduleIdentityMixed, markTaskStopIntent, prepareTasksForRestart, releaseClaim, setTaskFinalResultText, suppressTaskRelay, cancelUndispatchedTask, LOOP_TRANSFER_ERROR_TEXT } from "./store-tasks.ts";
 import { deferRuntimeRecovery, hasRatchetSession, hasUnconfirmedTaskPrompt, settleUndispatchedStartupFailure } from "./store-tasks.ts";
+import {
+  beginTaskHostToolCall as recordTaskHostToolCallStarted,
+  getTaskSettlementEvidence as readTaskSettlementEvidence,
+  getTaskSettlementReceipt as readTaskSettlementReceipt,
+  listTaskSettlementReceipts as readTaskSettlementReceipts,
+  markTaskHostCallTrackingStarted as startTaskHostCallTracking,
+  markTaskSettlementReceiptReleased as setTaskSettlementReceiptReleased,
+  saveTaskSettlementReceipt as writeTaskSettlementReceipt,
+  settleTaskHostToolCall as recordTaskHostToolCallSettled,
+} from "./store-tasks.ts";
 import { bindGoalTaskSession, clearGoalSession, finishGoalTaskProgress, getGoalSession, getGoalTask, isGoalTaskResuming, markGoalTaskAccepted, markGoalTaskAgentAccepted, markGoalTaskDispatched, saveGoalSessionProgress, stopGoalContinuation, updateGoalTaskProgress } from "./store-goals.ts";
 import { clearProgressCard, listProgressCards, recordProgressCardAttempt, saveProgressCard } from "./store-cards.ts";
 import { getWorkerLedger, getWorkerLedgerForTask, hasUnstoppedWorkerForTask, listWorkerLedger, markWorkerStopped, recordWorker } from "./store-workers.ts";
@@ -909,12 +926,53 @@ export class ChannelStore {
     return markStarted(this.db, taskId);
   }
 
-  markCompleted(taskId: string, resultText: string | null): void {
-    markCompleted(this.db, taskId, resultText);
+  markCompleted(taskId: string, resultText: string | null, settledBy?: TaskSettlementReceiptSettledBy): void {
+    markCompleted(this.db, taskId, resultText, settledBy);
   }
 
-  markFailed(taskId: string, errorText: string): void {
-    markFailed(this.db, taskId, errorText);
+  markFailed(taskId: string, errorText: string, settledBy?: TaskSettlementReceiptSettledBy): void {
+    markFailed(this.db, taskId, errorText, settledBy);
+  }
+
+  listTaskSettlementReceipts(botUid: string): TaskSettlementReceiptRecord[] {
+    return readTaskSettlementReceipts(this.db, botUid);
+  }
+  getTaskSettlementReceipt(botUid: string, taskId: string): TaskSettlementReceiptRecord | null {
+    return readTaskSettlementReceipt(this.db, botUid, taskId);
+  }
+
+  saveTaskSettlementReceipt(receipt: TaskSettlementReceiptRecord): boolean {
+    return writeTaskSettlementReceipt(this.db, receipt);
+  }
+
+  markTaskSettlementReceiptReleased(taskId: string, resultHash: string): boolean {
+    return setTaskSettlementReceiptReleased(this.db, taskId, resultHash);
+  }
+  markTaskHostCallTrackingStarted(taskId: string): number {
+    return startTaskHostCallTracking(this.db, taskId);
+  }
+
+  beginTaskHostToolCall(
+    taskId: string,
+    call: Omit<Pick<TaskSettlementHostCallReceiptRecord,
+      "runtimeCallId" | "runtimeId" | "runId" | "dispatchId" | "toolCallId" | "toolName">, "runtimeCallId">
+      & { readonly runtimeCallId: string },
+  ): "execute" | "pending" | "settled" {
+    return recordTaskHostToolCallStarted(this.db, taskId, call);
+  }
+
+  settleTaskHostToolCall(
+    taskId: string,
+    call: Omit<Pick<TaskSettlementHostCallReceiptRecord,
+      "runtimeCallId" | "runtimeId" | "runId" | "dispatchId" | "toolCallId" | "toolName" | "state" | "resultHash">,
+      "runtimeCallId" | "state" | "resultHash">
+      & { readonly runtimeCallId: string; readonly state: "returned" | "rejected"; readonly resultHash: string },
+  ): boolean {
+    return recordTaskHostToolCallSettled(this.db, taskId, call);
+  }
+
+  getTaskSettlementEvidence(taskId: string): TaskSettlementEvidence {
+    return readTaskSettlementEvidence(this.db, taskId);
   }
   settleUndispatchedStartupFailure(
     botUid: string,
@@ -931,12 +989,20 @@ export class ChannelStore {
   }
 
 
-  markCancelled(taskId: string, errorText = "cancelled"): void {
-    markCancelled(this.db, taskId, errorText);
+  markCancelled(
+    taskId: string,
+    errorText = "cancelled",
+    settledBy?: TaskSettlementReceiptSettledBy,
+  ): void {
+    markCancelled(this.db, taskId, errorText, settledBy);
   }
 
-  markInterrupted(taskId: string, errorText: string): void {
-    markInterrupted(this.db, taskId, errorText);
+  markInterrupted(
+    taskId: string,
+    errorText: string,
+    settledBy?: TaskSettlementReceiptSettledBy,
+  ): void {
+    markInterrupted(this.db, taskId, errorText, settledBy);
   }
 
   /**

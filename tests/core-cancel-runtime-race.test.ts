@@ -3,7 +3,8 @@ import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { connectAgentRuntime, type EnsureAgentRuntimeResult } from "../src/runtime/agent-runtime.ts";
+import type { EnsureAgentRuntimeResult } from "../src/runtime/agent-runtime.ts";
+import type { AgentRuntimeFleet } from "../src/runtime/agent-runtime-fleet.ts";
 import type { AgentRuntimeWorkerSnapshot } from "../src/runtime/agent-runtime-protocol.ts";
 import { openChannelStore, type ChannelStore } from "../src/store/index.ts";
 import {
@@ -30,16 +31,15 @@ test("/cancel atomically seals a runtime task before settling its stop intent", 
   let harness: CoreHarness | undefined;
   let store: ChannelStore | undefined;
   let handle: EnsureAgentRuntimeResult["handle"] | undefined;
-  let rival: EnsureAgentRuntimeResult | undefined;
   try {
     await mkdir(other, { recursive: true });
     harness = await createCoreHarness({ root, bot, allowedGroupIds: [target.channelId], agentRuntime });
     const service = harness.service as unknown as {
-      agentRuntime: EnsureAgentRuntimeResult;
+      agentRuntimeFleet: AgentRuntimeFleet;
       hotTaskSnapshots: Map<string, AgentRuntimeWorkerSnapshot>;
       blockedDirectories: Set<string>;
     };
-    const runtime = service.agentRuntime;
+    const runtime = service.agentRuntimeFleet.current;
     handle = runtime.handle;
     store = await openChannelStore(harness.stateDir);
     const normalTarget = { channelId: "normal-runtime-cancel", channelType: 1 as const };
@@ -86,6 +86,7 @@ test("/cancel atomically seals a runtime task before settling its stop intent", 
       kind: "task",
     }, normalTask);
     expect(store.markStarted(normalTask.id)).toBe(true);
+    store.markTaskHostCallTrackingStarted(normalTask.id);
     store.markTaskPromptStarted(normalTask.id, normalSnapshot.sessionId);
     store.markTaskPromptAccepted(normalTask.id);
     store.recordWorker({
@@ -107,6 +108,7 @@ test("/cancel atomically seals a runtime task before settling its stop intent", 
     await harness.transport.waitForTextRequest(({ target: sent, text }) =>
       sent.channelId === normalTarget.channelId && text.includes("已取消"));
     expect(store.getTask(normalTask.id)?.state).toBe("cancelled");
+    expect(service.agentRuntimeFleet.unsettledRunsForTask(normalTask.id)).toHaveLength(0);
     expect((await runtime.client.listWorkers()).find(worker => worker.runId === "normal-run")?.stage).toBe("exited-confirmed");
     const first = await runtime.client.createWorker({
       taskId: "race-task",
@@ -145,6 +147,7 @@ test("/cancel atomically seals a runtime task before settling its stop intent", 
       kind: "task",
     }, task);
     expect(store.markStarted(task.id)).toBe(true);
+    store.markTaskHostCallTrackingStarted(task.id);
     store.markTaskPromptStarted(task.id, snapshot.sessionId);
     store.markTaskPromptAccepted(task.id);
     store.recordWorker({
@@ -159,20 +162,19 @@ test("/cancel atomically seals a runtime task before settling its stop intent", 
     });
     service.hotTaskSnapshots.set(task.id, snapshot);
 
-    const sealTask = runtime.client.sealTask.bind(runtime.client);
+    const fleet = service.agentRuntimeFleet;
+    const sealTask = fleet.sealTask.bind(fleet);
     let raced = false;
-    runtime.client.sealTask = async taskId => {
+    fleet.sealTask = async taskId => {
       const seal = await sealTask(taskId);
       if (taskId === task.id) {
-        runtime.client.sealTask = sealTask;
-        rival = await connectAgentRuntime({ stateDir: harness!.stateDir, botUid: bot.uid });
-        await expect(rival.client.createWorker({
+        fleet.sealTask = sealTask;
+        // A second same-domain channel supersedes this client; verify the fence through Fleet's owner.
+        await expect(runtime.client.createWorker({
           taskId: task.id,
           runId: "second-run",
           workerOptions: { cwd: other, sessionDir: other },
         })).rejects.toThrow("sealed");
-        await rival.client.disconnect();
-        rival = undefined;
         raced = true;
       }
       return seal;
@@ -190,6 +192,7 @@ test("/cancel atomically seals a runtime task before settling its stop intent", 
     expect(afterCancel.find(worker => worker.runId === "first-run")?.stage).toBe("exited-confirmed");
     expect(afterCancel.some(worker => worker.runId === "second-run")).toBe(false);
     expect(store.getTask(task.id)?.state).toBe("cancelled");
+    expect(fleet.unsettledRunsForTask(task.id)).toHaveLength(0);
     expect(store.hasTaskStopIntent(task.id)).toBe(false);
     expect(store.getWorkerLedger(bot.uid, task.id)?.state).toBe("stopped");
     expect(service.blockedDirectories.has(cwd)).toBe(false);
@@ -207,12 +210,12 @@ test("/cancel atomically seals a runtime task before settling its stop intent", 
     handle = undefined;
     harness = await createCoreHarness({ root, bot, allowedGroupIds: [target.channelId], agentRuntime });
     const restarted = harness.service as unknown as {
-      agentRuntime: EnsureAgentRuntimeResult;
+      agentRuntimeFleet: AgentRuntimeFleet;
       hotTaskSnapshots: Map<string, AgentRuntimeWorkerSnapshot>;
       blockedDirectories: Set<string>;
     };
-    handle = restarted.agentRuntime.handle;
-    await expect(restarted.agentRuntime.client.createWorker({
+    handle = restarted.agentRuntimeFleet.current.handle;
+    await expect(restarted.agentRuntimeFleet.current.client.createWorker({
       taskId: task.id,
       runId: "after-restart",
       workerOptions: { cwd, sessionDir: cwd },
@@ -221,7 +224,7 @@ test("/cancel atomically seals a runtime task before settling its stop intent", 
     const legacyCwd = join(root, "legacy-workspace");
     const legacyOther = join(legacyCwd, "other");
     await mkdir(legacyOther, { recursive: true });
-    const legacyClient = restarted.agentRuntime.client;
+    const legacyClient = restarted.agentRuntimeFleet.current.client;
     Object.defineProperty(legacyClient, "protocolVersion", { configurable: true, value: 3 });
     const legacyWorker = await legacyClient.createWorker({
       taskId: "legacy-task",
@@ -263,6 +266,7 @@ test("/cancel atomically seals a runtime task before settling its stop intent", 
       kind: "task",
     }, legacyTask);
     expect(store.markStarted(legacyTask.id)).toBe(true);
+    store.markTaskHostCallTrackingStarted(legacyTask.id);
     store.markTaskPromptStarted(legacyTask.id, legacySnapshot.sessionId);
     store.markTaskPromptAccepted(legacyTask.id);
     store.recordWorker({
@@ -272,7 +276,7 @@ test("/cancel atomically seals a runtime task before settling its stop intent", 
       sessionFile: legacySnapshot.sessionFile,
       ...legacySnapshot.process!,
       moveTargetCwd: null,
-      runtimeId: restarted.agentRuntime.handle.runtimeId,
+      runtimeId: restarted.agentRuntimeFleet.current.handle.runtimeId,
       state: "running",
     });
     restarted.hotTaskSnapshots.set(legacyTask.id, legacySnapshot);
@@ -302,7 +306,6 @@ test("/cancel atomically seals a runtime task before settling its stop intent", 
     expect((await legacyClient.listWorkers()).find(worker => worker.runId === "legacy-late-run")?.stage)
       .toBe("active");
   } finally {
-    await rival?.client.disconnect().catch(() => {});
     store?.close();
     if (harness) await closeCoreHarness(harness, { remove: false });
     if (handle) await handle.shutdown().catch(() => {});
