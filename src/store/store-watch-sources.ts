@@ -51,11 +51,11 @@ export function createSourceWatch(db: Database, record: SourceWatchRecord): Sour
 
     run(db,
       `INSERT INTO source_watches(
-        id, bot_uid, channel_type, channel_id, source_task_id, creation_key, spec_json,
+        id, bot_uid, channel_type, channel_id, source_task_id, creation_key, spec_json, binding_json,
         created_at, deadline_at, state, generation, cursor_json, snapshot_json, snapshot_sequence,
         source_budget, source_used, decision_budget, decision_used, wake_budget, wake_used,
         failures, gap, latest_error, stop_reason, observed_at
-      ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         record.id,
         record.botUid,
@@ -64,6 +64,7 @@ export function createSourceWatch(db: Database, record: SourceWatchRecord): Sour
         record.sourceTaskId,
         record.creationKey,
         JSON.stringify(record.spec),
+        jsonOrNull(record.binding ?? null),
         record.createdAt,
         record.deadlineAt,
         record.state,
@@ -125,6 +126,7 @@ export function listSourceWatchesForChat(
   ).map(row => {
     const record = sourceWatchFromRow(db, row);
     const {
+      binding: _binding,
       cursor: _cursor,
       snapshot: _snapshot,
       spec: _spec,
@@ -141,6 +143,8 @@ export function listSourceWatchesForChat(
     )[0];
     return {
       ...summary,
+      purpose: record.spec.purpose ?? null,
+      mode: record.spec.mode ?? null,
       resource: record.spec.resource,
       eventTypes: [...record.spec.eventTypes],
       consumeCondition: record.spec.consumeCondition,
@@ -181,6 +185,7 @@ export function stopSourceWatches(
     const stopped: SourceWatchRecord[] = [];
     for (const row of rows) {
       const watchId = asString(row.id);
+      const watch = getSourceWatchById(db, watchId);
       const events = query(db,
         "SELECT id, wake_task_id FROM source_watch_events WHERE watch_id = ? AND wake_status IN ('queued', 'accepted')",
         [watchId],
@@ -190,10 +195,21 @@ export function stopSourceWatches(
          stop_reason = ?, latest_error = ? WHERE id = ? AND state NOT IN ('stopped', 'deleted', 'expired', 'failed')`,
         [reason, reason, watchId],
       );
-      run(db,
-        "UPDATE source_watch_events SET state = 'cancelled', wake_status = CASE WHEN wake_status IN ('queued', 'accepted') THEN 'cancelled' ELSE wake_status END, error = ? WHERE watch_id = ? AND state NOT IN ('failed', 'cancelled')",
-        [reason, watchId],
-      );
+      if (watch?.spec.purpose === "pr-review") {
+        run(db,
+          `UPDATE source_watch_events
+           SET state = CASE WHEN state = 'judging' THEN 'pending' ELSE state END,
+               wake_status = CASE WHEN wake_status IN ('queued', 'accepted') THEN 'cancelled' ELSE wake_status END,
+               next_attempt_at = CASE WHEN state = 'judging' THEN ? ELSE next_attempt_at END
+           WHERE watch_id = ? AND state <> 'cancelled'`,
+          [watch.deadlineAt, watchId],
+        );
+      } else {
+        run(db,
+          "UPDATE source_watch_events SET state = 'cancelled', wake_status = CASE WHEN wake_status IN ('queued', 'accepted') THEN 'cancelled' ELSE wake_status END, error = ? WHERE watch_id = ? AND state NOT IN ('failed', 'cancelled')",
+          [reason, watchId],
+        );
+      }
       for (const event of events) {
         const taskId = typeof event.wake_task_id === "string" ? event.wake_task_id : null;
         if (taskId) cancelUnstartedSourceWakeTask(db, botUid, target, taskId, now, reason);
@@ -298,7 +314,7 @@ export function initializeSourceWatch(
     const cursorJson = JSON.stringify(cursor);
     const snapshotJson = JSON.stringify(snapshot);
     const initialEvents: WatchSourceEvent[] = [...events];
-    if (watch.spec.endCondition !== null || watch.spec.endWhen !== null) {
+    if (watch.spec.endCondition !== null || watch.spec.endWhen !== null || watch.spec.purpose === "pr-review") {
       initialEvents.push({
         identity: BASELINE_SNAPSHOT_IDENTITY,
         type: "snapshot",
@@ -331,12 +347,18 @@ export function commitSourceObservation(
         isWatchChatDeleted(db, watch.botUid, watch)) return false;
     const cursorJson = JSON.stringify(cursor);
     const snapshotJson = JSON.stringify(snapshot);
-    const changed = watch.snapshot !== null && JSON.stringify(watch.snapshot) !== snapshotJson;
+    const changed = watch.snapshot !== null && (
+      watch.spec.purpose === "pr-review"
+        ? watch.snapshot.state !== snapshot.state || watch.snapshot.merged !== snapshot.merged
+        : JSON.stringify(watch.snapshot) !== snapshotJson
+    );
     const sequence = changed ? watch.snapshotSequence + 1 : watch.snapshotSequence;
-    const observedEvents: WatchSourceEvent[] = [...events];
+    const observedEvents: WatchSourceEvent[] = watch.spec.purpose === "pr-review"
+      ? events.filter(event => event.type !== "snapshot" || changed)
+      : [...events];
     if (changed && watch.snapshot !== null &&
-        (watch.spec.endCondition !== null || watch.spec.endWhen !== null) &&
-        !events.some(event => event.type === "snapshot")) {
+        (watch.spec.endCondition !== null || watch.spec.endWhen !== null || watch.spec.purpose === "pr-review") &&
+        !observedEvents.some(event => event.type === "snapshot")) {
       observedEvents.push({
         identity: BASELINE_SNAPSHOT_IDENTITY,
         type: "snapshot",
@@ -465,11 +487,13 @@ export function finishSourceDecision(
     if ((!endedSettlement && watch.state !== "watching" && watch.state !== "budget-exhausted") ||
         watch.generation !== intent.generation || watch.deadlineAt <= now || isWatchChatDeleted(db, watch.botUid, watch)) return null;
 
+    // PR relevance is symmetric at the existing 0.95 confidence threshold; legacy negatives retain their historical rule.
+    const isPrReview = watch.spec.purpose === "pr-review";
     const state: SourceWatchJudgmentState = decision === null
       ? "failure"
       : decision.choice === "satisfied" && decision.probability >= 0.95
         ? "satisfied"
-        : decision.choice === "not_satisfied"
+        : decision.choice === "not_satisfied" && (!isPrReview || decision.probability >= 0.95)
           ? "not_satisfied"
           : "insufficient_evidence";
     const column = intent.kind === "consume" ? "consume" : "end";
@@ -516,7 +540,9 @@ export function completeSourceEvent(
         ? "decision-failed"
         : "insufficient-evidence";
     let eventChanges = 0;
-    if ((consumeUnresolved || endUnresolved) && !consumeSatisfied) {
+    if (watch.spec.purpose === "pr-review" && !sourceWatchBindingMatches(db, watch)) {
+      eventChanges = holdSourceEventForBindingChange(db, watch, sourceWatchEventFromRow(eventRow), null, now) ? 1 : 0;
+    } else if ((consumeUnresolved || endUnresolved) && !consumeSatisfied) {
       eventChanges = run(db,
         `UPDATE source_watch_events SET state = 'pending', consume_state = ?, end_state = ?,
          next_attempt_at = ?, error = COALESCE(error, ?)
@@ -524,7 +550,8 @@ export function completeSourceEvent(
         [consumeState, endState, retryAt, retryError, eventId, id],
       ).changes;
     } else {
-      const shouldQueueWake = consumeSatisfied && asString(eventRow.wake_status) === "none";
+      const shouldQueueWake = consumeSatisfied && watch.spec.mode !== "observe" &&
+        asString(eventRow.wake_status) === "none";
       const wakeBudgetExhausted = shouldQueueWake && watch.wakeUsed >= watch.spec.wakeBudget;
       if (wakeBudgetExhausted) {
         eventChanges = run(db,
@@ -578,6 +605,7 @@ export function completeSourceEvent(
         [id, generation],
       );
     } else if (
+      watch.spec.mode !== "observe" &&
       watch.state !== "ended" &&
       (watch.wakeUsed >= watch.spec.wakeBudget ||
         (asString(eventRow.wake_status) === "none" && consumeSatisfied && watch.wakeUsed + 1 >= watch.spec.wakeBudget))
@@ -617,7 +645,7 @@ export function markSourceBudgetExhausted(db: Database, id: string, generation: 
       : (watch.spec.consumeCondition !== null || watch.spec.endCondition !== null) &&
           watch.decisionUsed >= watch.spec.decisionBudget
         ? "decision-budget-exhausted"
-        : watch.wakeUsed >= watch.spec.wakeBudget
+        : watch.spec.mode !== "observe" && watch.wakeUsed >= watch.spec.wakeBudget
           ? "wake-budget-exhausted"
           : null;
     if (!reason) return false;
@@ -635,6 +663,10 @@ export function markSourceWakeTask(db: Database, eventId: string, taskId: string
     if (!event) return false;
     const watch = getSourceWatchById(db, event.watchId);
     if (!watch) return false;
+    if (shouldHoldSourceWakeForBindingChange(db, watch, event, now)) {
+      holdSourceEventForBindingChange(db, watch, event, taskId, now);
+      return false;
+    }
     if (!sourceWatchPermitted(db, watch, event, now)) {
       cancelUnstartedSourceWakeTask(db, watch.botUid, watch, taskId, now, "source watch wake was revoked");
       return false;
@@ -650,9 +682,16 @@ export function markSourceWakeTask(db: Database, eventId: string, taskId: string
 }
  
 export function sourceWakeAllowed(db: Database, eventId: string, now: number): boolean {
-  const event = getSourceEventById(db, eventId);
-  const watch = event ? getSourceWatchById(db, event.watchId) : null;
-  return !!event && !!watch && sourceWatchPermitted(db, watch, event, now);
+  return transaction(db, () => {
+    const event = getSourceEventById(db, eventId);
+    const watch = event ? getSourceWatchById(db, event.watchId) : null;
+    if (!event || !watch) return false;
+    if (shouldHoldSourceWakeForBindingChange(db, watch, event, now)) {
+      holdSourceEventForBindingChange(db, watch, event, null, now);
+      return false;
+    }
+    return sourceWatchPermitted(db, watch, event, now);
+  });
 }
  
 export function markSourceWakeDispatched(
@@ -665,8 +704,13 @@ export function markSourceWakeDispatched(
   return transaction(db, () => {
     let event = getSourceEventById(db, eventId);
     const watch = event ? getSourceWatchById(db, event.watchId) : null;
-    if (!event || !watch || !sourceWatchPermitted(db, watch, event, now)) {
-      if (watch) cancelUnstartedSourceWakeTask(db, watch.botUid, watch, taskId, now, "source watch wake was revoked before prompt dispatch");
+    if (!event || !watch) return false;
+    if (shouldHoldSourceWakeForBindingChange(db, watch, event, now)) {
+      holdSourceEventForBindingChange(db, watch, event, taskId, now);
+      return false;
+    }
+    if (!sourceWatchPermitted(db, watch, event, now)) {
+      cancelUnstartedSourceWakeTask(db, watch.botUid, watch, taskId, now, "source watch wake was revoked before prompt dispatch");
       return false;
     }
     if (event.wakeStatus === "queued" && event.wakeTaskId === null) {
@@ -708,13 +752,19 @@ export function markSourceWakeDispatched(
 export function markSourceWakeFailed(db: Database, eventId: string, reason: string, now: number): boolean {
   return transaction(db, () => {
     const event = getSourceEventById(db, eventId);
-    if (!event || (event.wakeStatus !== "queued" && event.wakeStatus !== "accepted")) return false;
+    if (!event) return false;
     const watch = getSourceWatchById(db, event.watchId);
+    if (!watch) return false;
+    if (shouldHoldSourceWakeForBindingChange(db, watch, event, now)) {
+      holdSourceEventForBindingChange(db, watch, event, event.wakeTaskId, now);
+      return false;
+    }
+    if (event.wakeStatus !== "queued" && event.wakeStatus !== "accepted") return false;
     run(db,
       "UPDATE source_watch_events SET wake_status = 'failed', state = 'failed', error = ? WHERE id = ?",
       [reason, eventId],
     );
-    if (watch && event.wakeTaskId) cancelUnstartedSourceWakeTask(db, watch.botUid, watch, event.wakeTaskId, now, reason);
+    if (event.wakeTaskId) cancelUnstartedSourceWakeTask(db, watch.botUid, watch, event.wakeTaskId, now, reason);
     return true;
   });
 }
@@ -847,10 +897,101 @@ function activeWatchCount(db: Database, botUid: string, target?: ChatTarget): nu
 function sourceWatchPermitted(db: Database, watch: SourceWatchRecord, event: SourceWatchEventRecord, now: number): boolean {
   const consumable = event.consumeState === "satisfied" || event.consumeState === "deterministic";
   const stateAllowsWake = event.state === "ready" || (event.state === "pending" && consumable);
-  return (watch.state === "watching" || watch.state === "budget-exhausted" || watch.state === "ended") &&
+  return watch.spec.mode !== "observe" &&
+    (watch.state === "watching" || watch.state === "budget-exhausted" || watch.state === "ended") &&
     watch.deadlineAt > now && stateAllowsWake &&
     (event.wakeStatus === "queued" || event.wakeStatus === "accepted") &&
+    (watch.spec.purpose !== "pr-review" || sourceWatchBindingMatches(db, watch)) &&
     !isWatchChatDeleted(db, watch.botUid, watch);
+}
+function shouldHoldSourceWakeForBindingChange(
+  db: Database,
+  watch: SourceWatchRecord,
+  event: SourceWatchEventRecord,
+  now: number,
+): boolean {
+  return watch.spec.purpose === "pr-review" &&
+    watch.deadlineAt > now &&
+    (watch.state === "watching" || watch.state === "budget-exhausted" || watch.state === "ended") &&
+    (event.wakeStatus === "none" || event.wakeStatus === "queued" || event.wakeStatus === "accepted") &&
+    !isWatchChatDeleted(db, watch.botUid, watch) &&
+    !sourceWatchBindingMatches(db, watch);
+}
+
+function holdSourceEventForBindingChange(
+  db: Database,
+  watch: SourceWatchRecord,
+  event: SourceWatchEventRecord,
+  taskId: string | null,
+  now: number,
+): boolean {
+  const linkedTaskId = taskId ?? event.wakeTaskId;
+  if (linkedTaskId !== null && event.wakeStatus !== "dispatched") {
+    cancelUnstartedSourceWakeTask(db, watch.botUid, watch, linkedTaskId, now, "source watch target binding changed before prompt dispatch");
+  }
+  const wakeStatus = linkedTaskId === null ? "none" : "cancelled";
+  return run(db,
+    `UPDATE source_watch_events SET state = 'pending', wake_task_id = COALESCE(wake_task_id, ?),
+     wake_status = ?, next_attempt_at = ?, error = 'target-binding-changed-or-unavailable'
+     WHERE id = ? AND watch_id = ? AND state NOT IN ('failed', 'cancelled')`,
+    [taskId, wakeStatus, watch.deadlineAt, event.id, watch.id],
+  ).changes === 1;
+}
+
+export function holdSourceWakeForBindingChange(
+  db: Database,
+  eventId: string,
+  taskId: string | null,
+  now: number,
+  force = false,
+): boolean {
+  return transaction(db, () => {
+    const event = getSourceEventById(db, eventId);
+    const watch = event ? getSourceWatchById(db, event.watchId) : null;
+    if (!event || !watch || watch.spec.purpose !== "pr-review" ||
+        watch.deadlineAt <= now || event.wakeStatus === "dispatched" ||
+        isWatchChatDeleted(db, watch.botUid, watch) ||
+        (watch.state !== "watching" && watch.state !== "budget-exhausted" && watch.state !== "ended") ||
+        (!force && sourceWatchBindingMatches(db, watch))) return false;
+    return holdSourceEventForBindingChange(db, watch, event, taskId, now);
+  });
+}
+
+function sourceWatchBindingMatches(db: Database, watch: SourceWatchRecord): boolean {
+  const expected = watch.binding;
+  if (watch.spec.purpose !== "pr-review") return true;
+  if (!expected) return false;
+  const binding = query(db,
+    `SELECT session_id, session_file, cwd, session_switched_at FROM chats
+     WHERE bot_uid = ? AND channel_type = ? AND channel_id = ?`,
+    [watch.botUid, watch.channelType, watch.channelId],
+  )[0];
+  if (!binding ||
+      asString(binding.session_id) !== expected.sessionId ||
+      asString(binding.cwd) !== expected.cwd ||
+      (typeof binding.session_file === "string" ? binding.session_file : null) !== expected.sessionFile ||
+      (binding.session_switched_at === null || binding.session_switched_at === undefined
+        ? null
+        : asNumber(binding.session_switched_at)) !== expected.sessionSwitchedAt) return false;
+  const workspace = query(db,
+    `SELECT layout, status, entry_path, workspace_root, projects FROM thread_workspaces
+     WHERE bot_uid = ? AND channel_id = ?`,
+    [watch.botUid, watch.channelId],
+  )[0];
+  if (expected.workspace === null) return workspace === undefined;
+  if (!workspace || asString(workspace.status) !== "ready") return false;
+  const projects = parseJson<Array<Record<string, unknown>>>(workspace.projects)
+    .map(project => ({
+      name: asString(project.name),
+      repo: asString(project.repo),
+      path: typeof project.path === "string" ? project.path : null,
+      branch: typeof project.branch === "string" ? project.branch : null,
+    }))
+    .sort((left, right) => left.name.localeCompare(right.name) || left.repo.localeCompare(right.repo));
+  return asString(workspace.layout) === expected.workspace.layout &&
+    (typeof workspace.workspace_root === "string" ? workspace.workspace_root : null) === expected.workspace.workspaceRoot &&
+    (typeof workspace.entry_path === "string" ? workspace.entry_path : null) === expected.workspace.entryPath &&
+    JSON.stringify(projects) === JSON.stringify(expected.workspace.projects);
 }
 
 function cancelUnstartedSourceWakeTask(
@@ -889,6 +1030,7 @@ function sourceWatchFromRow(db: Database, row: Record<string, unknown>): SourceW
     sourceTaskId: asString(row.source_task_id),
     creationKey: asString(row.creation_key),
     spec: parseSourceWatchSpec(row.spec_json),
+    binding: parseNullableJson<NonNullable<SourceWatchRecord["binding"]>>(row.binding_json),
     createdAt: asNumber(row.created_at),
     deadlineAt: asNumber(row.deadline_at),
     state: isSourceWatchState(row.state) ? row.state : "failed",

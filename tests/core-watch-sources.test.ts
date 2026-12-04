@@ -1,5 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { mkdir, realpath, rm } from "node:fs/promises";
+import { join } from "node:path";
 import type {
   WatchSource,
   WatchSourceCursor,
@@ -11,7 +13,9 @@ import type {
 } from "../src/watch/source-types.ts";
 import type { ChatTarget, PromptContext } from "../src/contracts.ts";
 import { openChannelStore, type ChannelStore } from "../src/store/index.ts";
+import { applySchema } from "../src/store/store-schema.ts";
 import {
+  assistantText,
   closeCoreHarness,
   createCoreHarness,
   inbound,
@@ -139,6 +143,32 @@ type SourceHarnessOptions = Omit<CoreHarnessOptions, "watchSourceFactory"> & {
 function createSourceHarness(options: SourceHarnessOptions) {
   return createCoreHarness(options);
 }
+async function bindReadyWorkspace(
+  store: ChannelStore,
+  botUid: string,
+  thread: ChatTarget,
+  workspacePath: string,
+): Promise<void> {
+  if (thread.channelType !== 5) throw new Error("workspace fixture requires a child thread");
+  await mkdir(workspacePath, { recursive: true });
+  store.saveThreadWorkspace({
+    botUid,
+    channelType: 5,
+    channelId: thread.channelId,
+    layout: "separate",
+    workspaceRoot: workspacePath,
+    status: "ready",
+    entryPath: null,
+    projects: [{
+      name: "review-project",
+      repo: "fixture/review",
+      path: workspacePath,
+      branch: "review-fixture",
+      created: true,
+    }],
+    error: null,
+  });
+}
 
 type WatchTool = NonNullable<PromptContext["tools"]>[number];
 
@@ -193,6 +223,67 @@ function waitForTaskState(store: ChannelStore, taskId: string, state: string, la
 
 const githubResource = "github://can1357/oh-my-pi/pull/19544";
 const gitlabResource = "gitlab://codex.mlamp.cn/dmwork/octo-marketplace/-/merge_requests/70";
+
+test("source-watch deadline schema works for fresh databases and migrates legacy subscriptions", () => {
+  const fresh = new Database(":memory:");
+  try {
+    applySchema(fresh);
+    const columns = fresh.query("PRAGMA table_info(source_watches)").all() as Array<{ name: string }>;
+    expect(columns.some(column => column.name === "deadline_at")).toBe(true);
+    expect(fresh.query("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'source_watches_due'").get())
+      .toEqual({ name: "source_watches_due" });
+  } finally {
+    fresh.close();
+  }
+
+  const legacy = new Database(":memory:");
+  try {
+    legacy.exec(`
+      CREATE TABLE source_watches (
+        id TEXT PRIMARY KEY NOT NULL,
+        bot_uid TEXT NOT NULL,
+        channel_type INTEGER NOT NULL,
+        channel_id TEXT NOT NULL,
+        source_task_id TEXT NOT NULL,
+        creation_key TEXT NOT NULL,
+        spec_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        generation INTEGER NOT NULL DEFAULT 0,
+        cursor_json TEXT,
+        snapshot_json TEXT,
+        snapshot_sequence INTEGER NOT NULL DEFAULT 0,
+        source_budget INTEGER NOT NULL,
+        source_used INTEGER NOT NULL DEFAULT 0,
+        decision_budget INTEGER NOT NULL,
+        decision_used INTEGER NOT NULL DEFAULT 0,
+        wake_budget INTEGER NOT NULL,
+        wake_used INTEGER NOT NULL DEFAULT 0,
+        failures INTEGER NOT NULL DEFAULT 0,
+        gap TEXT,
+        latest_error TEXT,
+        stop_reason TEXT,
+        observed_at INTEGER,
+        UNIQUE(bot_uid, source_task_id, creation_key)
+      );
+      INSERT INTO source_watches(
+        id, bot_uid, channel_type, channel_id, source_task_id, creation_key, spec_json,
+        created_at, state, source_budget, decision_budget, wake_budget
+      ) VALUES(
+        'legacy-watch', 'legacy-bot', 5, 'legacy-thread', 'legacy-task', 'legacy-create',
+        '{"timeoutMs":60000}', 1000, 'watching', 10, 10, 10
+      );
+    `);
+    applySchema(legacy);
+    const migrated = legacy.query("SELECT deadline_at FROM source_watches WHERE id = ?")
+      .get("legacy-watch") as { deadline_at: number } | null;
+    expect(migrated).toEqual({ deadline_at: 61000 });
+    expect(legacy.query("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'source_watches_due'").get())
+      .toEqual({ name: "source_watches_due" });
+  } finally {
+    legacy.close();
+  }
+});
 
 test("source watch wakes independently for two events and host tools manage both GitHub and GitLab subscriptions", async () => {
   const githubSource = createFixtureWatchSource();
@@ -1463,6 +1554,808 @@ test("script watch creation rejects a source-only endWhen rule instead of ignori
     expect(store.listWatches(harness.bot.uid, target, 50, 0)).toEqual([]);
     expect(source.initializeCalls).toBe(0);
   } finally {
+    store?.close();
+    await closeCoreHarness(harness);
+  }
+});
+test("PR-review observe mode shares confidence judgments, ignores title/headSha snapshots, and never wakes", async () => {
+  const prThread: ChatTarget = { channelType: 5, channelId: "group-allowed____pr-review-observe" };
+  const source = createFixtureWatchSource();
+  const createText = `Observe ${githubResource} in PR-review observe mode.`;
+  const inspectText = "Inspect the PR-review watch results.";
+  const created = Promise.withResolvers<{ id: string; result: Record<string, unknown> }>();
+  let detail: Record<string, unknown> | undefined;
+  let watchId: string | undefined;
+  const harness = await createSourceHarness({
+    allowedGroupIds: ["group-allowed"],
+    decisions: WATCH_CONFIG,
+    watchSourceFactory: () => source.source,
+    watchJudge: async ({ stdout }) => {
+      if (stdout.includes("low-confidence-positive")) {
+        return { kind: "judgment", choice: "satisfied", probability: 0.55 };
+      }
+      if (stdout.includes("low-confidence-negative")) {
+        return { kind: "judgment", choice: "not_satisfied", probability: 0.55 };
+      }
+      return { kind: "judgment", choice: "not_satisfied", probability: 0.99 };
+    },
+    prompt: async ({ text, promptContext }) => {
+      const tool = watchTool(promptContext);
+      if (text === createText) {
+        const result = JSON.parse(await tool.execute({
+          action: "create",
+          purpose: "pr-review",
+          mode: "observe",
+          resource: githubResource,
+          eventTypes: ["comment", "review"],
+          taskScope,
+          decisionConsent: true,
+          timeout: 60,
+          sourceBudget: 20,
+          decisionBudget: 20,
+        }, new AbortController().signal, "pr-review-observe-create")) as Record<string, unknown> & { id: string };
+        watchId = result.id;
+        created.resolve({ id: result.id, result });
+      } else if (text === inspectText) {
+        if (watchId === undefined) throw new Error("PR-review watch was not created before inspection");
+        detail = JSON.parse(await tool.execute(
+          { action: "get", id: watchId },
+          new AbortController().signal,
+        )) as Record<string, unknown>;
+      }
+    },
+  });
+  let store: ChannelStore | undefined;
+
+  try {
+    await harness.service.submitInbound(inbound({
+      messageId: "pr-review-observe-create",
+      ...prThread,
+      text: createText,
+      mentionedUserIds: [harness.bot.uid],
+    }));
+    await harness.workers.waitForPromptCount(1);
+    await waitForStatus(harness.service, prThread, status => status.state === "completed");
+    const watch = await created.promise;
+    store = await openChannelStore(harness.stateDir);
+    await eventually(() => source.initializeCalls > 0 ? true : undefined, "PR-review baseline");
+    const initial = store.getSourceWatch(harness.bot.uid, watch.id);
+    if (!initial) throw new Error("PR-review observe watch was not persisted");
+    const sequence = initial.snapshotSequence;
+    source.publish([], {
+      state: "open",
+      merged: false,
+      title: "title-only update",
+      headSha: "title-only-head",
+    });
+    await eventually(() =>
+      store!.getSourceWatch(harness.bot.uid, watch.id)?.snapshot?.title === "title-only update" ? true : undefined,
+    "PR-review title-only snapshot");
+    expect(store.getSourceWatch(harness.bot.uid, watch.id)?.snapshotSequence).toBe(sequence);
+
+    source.publish([
+      {
+        identity: "pr-review-low-confidence-positive",
+        type: "comment",
+        version: "1",
+        body: { text: "low-confidence-positive" },
+      },
+      {
+        identity: "pr-review-low-confidence-negative",
+        type: "review",
+        version: "1",
+        body: { text: "low-confidence-negative" },
+      },
+    ]);
+    await eventually(() => {
+      const events = store!.listSourceWatchEvents(watch.id, Number.POSITIVE_INFINITY);
+      return ["pr-review-low-confidence-positive", "pr-review-low-confidence-negative"].every(identity =>
+        events.some(event => event.identity === identity && event.consumeState === "insufficient_evidence"),
+      ) ? true : undefined;
+    }, "low-confidence PR-review decisions");
+    const judged = store.listSourceWatchEvents(watch.id, Number.POSITIVE_INFINITY)
+      .filter(event => event.identity.startsWith("pr-review-low-confidence-"));
+    expect(judged).toHaveLength(2);
+    expect(judged.map(event => event.consumeState)).toEqual(["insufficient_evidence", "insufficient_evidence"]);
+    expect(judged.map(event => event.state)).toEqual(["pending", "pending"]);
+    expect(store.getSourceWatch(harness.bot.uid, watch.id)).toMatchObject({
+      state: "watching",
+      wakeUsed: 0,
+      spec: { purpose: "pr-review", mode: "observe", wakeBudget: 0 },
+    });
+    expect(relevantQueuedWake(store, harness.bot.uid, prThread)).toBeUndefined();
+    expect((watch.result.budget as { follow_ups: { applicable: boolean } }).follow_ups.applicable).toBe(false);
+
+    await harness.service.submitInbound(inbound({
+      messageId: "pr-review-observe-inspect",
+      ...prThread,
+      text: inspectText,
+      mentionedUserIds: [harness.bot.uid],
+    }));
+    await harness.workers.waitForPromptCount(2);
+    await waitForStatus(harness.service, prThread, status => status.state === "completed");
+    expect(detail).toMatchObject({
+      purpose: "pr-review",
+      mode: "observe",
+      budget: { followUps: { applicable: false, used: 0 } },
+      coverage: { events: ["comment", "review"], terminal: "state=closed or merged=true" },
+    });
+    expect(JSON.stringify(detail)).toContain("low-confidence-positive");
+    expect(JSON.stringify(detail)).toContain("0.55");
+    await harness.service.submitInbound(inbound({
+      messageId: "pr-review-watch-list",
+      ...prThread,
+      text: "/watch list",
+      mentionedUserIds: [harness.bot.uid],
+    }));
+    const listReply = await eventually(() => harness.transport.sent.find(message =>
+      message.target.channelId === prThread.channelId &&
+      message.text.includes(`${watch.id} · PR review/observe`) &&
+      message.text.includes("wakes=不适用"),
+    ));
+    expect(listReply.text).toContain("未处理事件=");
+    await harness.service.submitInbound(inbound({
+      messageId: "pr-review-watch-detail-command",
+      ...prThread,
+      text: `/watch ${watch.id}`,
+      mentionedUserIds: [harness.bot.uid],
+    }));
+    const commandDetail = await eventually(() => harness.transport.sent.find(message =>
+      message.target.channelId === prThread.channelId &&
+      message.text.includes(`watch ${watch.id} ·`) &&
+      message.text.includes("probability=0.55"),
+    ));
+    expect(commandDetail.text).toContain("证据=");
+    expect(commandDetail.text).toContain("insufficient_evidence");
+
+    const closedMerged = {
+      state: "closed",
+      merged: true,
+      title: "title-only update",
+      headSha: "title-only-head",
+    };
+    source.publish([
+      {
+        identity: "pr-review-close-snapshot",
+        type: "snapshot",
+        version: "transition:1",
+        body: {
+          previous: { state: "open", merged: false, title: "title-only update", headSha: "title-only-head" },
+          current: closedMerged,
+        },
+      },
+      {
+        identity: "pr-review-same-batch-comment",
+        type: "comment",
+        version: "1",
+        body: { text: "clearly unrelated comment after closure" },
+      },
+    ], closedMerged);
+    await eventually(() =>
+      store!.getSourceWatch(harness.bot.uid, watch.id)?.state === "ended" &&
+      store!.listSourceWatchEvents(watch.id, Number.POSITIVE_INFINITY)
+        .some(event => event.identity === "pr-review-same-batch-comment" && event.consumeState === "not_satisfied")
+        ? true
+        : undefined,
+    "closed PR terminal state and same-batch comment settlement");
+    const terminalEvents = store.listSourceWatchEvents(watch.id, Number.POSITIVE_INFINITY);
+    expect(terminalEvents.find(event => event.identity === "pr-review-close-snapshot")?.endState).toBe("satisfied");
+    expect(terminalEvents.find(event => event.identity === "pr-review-same-batch-comment")?.consumeState).toBe("not_satisfied");
+    expect(relevantQueuedWake(store, harness.bot.uid, prThread)).toBeUndefined();
+  } finally {
+    store?.close();
+    await closeCoreHarness(harness);
+  }
+});
+
+test("legacy source watches retain low-confidence negative Decisions behavior", async () => {
+  const source = createFixtureWatchSource();
+  const sourceText = "create the existing source watch contract";
+  const created = Promise.withResolvers<{ id: string }>();
+  const harness = await createSourceHarness({
+    decisions: WATCH_CONFIG,
+    watchSourceFactory: () => source.source,
+    watchJudge: async ({ condition }) => ({
+      kind: "judgment",
+      choice: "not_satisfied",
+      probability: condition === consumeCondition ? 0.55 : 0.99,
+    }),
+    prompt: async ({ text, promptContext }) => {
+      if (text !== sourceText) return;
+      const result = JSON.parse(await watchTool(promptContext).execute(
+        sourceCreateArgs(githubResource, ["comment"]),
+        new AbortController().signal,
+        "legacy-low-confidence-source-watch",
+      )) as { id: string };
+      created.resolve(result);
+    },
+  });
+  let store: ChannelStore | undefined;
+
+  try {
+    await harness.service.submitInbound(inbound({
+      messageId: "legacy-low-confidence-source-watch",
+      ...target,
+      text: sourceText,
+      mentionedUserIds: [harness.bot.uid],
+    }));
+    await harness.workers.waitForPromptCount(1);
+    await waitForStatus(harness.service, target, status => status.state === "completed");
+    const watch = await created.promise;
+    store = await openChannelStore(harness.stateDir);
+    await eventually(() => source.pollCalls > 0 ? true : undefined);
+    source.publish([{
+      identity: "legacy-low-confidence-negative",
+      type: "comment",
+      version: "1",
+      body: { text: "clearly not relevant under the legacy contract" },
+    }]);
+    const event = await eventually(() => store!.listSourceWatchEvents(
+      watch.id,
+      Number.POSITIVE_INFINITY,
+    ).find(candidate => candidate.identity === "legacy-low-confidence-negative" && candidate.state === "ready"));
+    expect(event.consumeState).toBe("not_satisfied");
+    expect(event.consumeDecision?.probability).toBe(0.55);
+  } finally {
+    store?.close();
+    await closeCoreHarness(harness);
+  }
+});
+
+test("a PR-review wake accepted before a binding change stays pending and never starts on the changed binding", async () => {
+  const prThread: ChatTarget = { channelType: 5, channelId: "group-allowed____pr-review-binding" };
+  const source = createFixtureWatchSource();
+  const createText = `Auto-follow ${githubResource} in PR-review auto mode.`;
+  const busyText = "hold the child thread before the PR-review wake starts";
+  const busyStarted = Promise.withResolvers<void>();
+  const releaseBusy = Promise.withResolvers<void>();
+  const created = Promise.withResolvers<{ id: string }>();
+  const wakeTexts: string[] = [];
+  const harness = await createSourceHarness({
+    allowedGroupIds: ["group-allowed"],
+    decisions: WATCH_CONFIG,
+    watchSourceFactory: () => source.source,
+    watchJudge: async () => ({ kind: "judgment", choice: "satisfied", probability: 0.99 }),
+    prompt: async ({ text, promptContext }) => {
+      if (text === createText) {
+        const result = JSON.parse(await watchTool(promptContext).execute({
+          action: "create",
+          purpose: "pr-review",
+          mode: "auto",
+          resource: githubResource,
+          eventTypes: ["comment", "review"],
+          taskScope,
+          decisionConsent: true,
+          timeout: 60,
+          sourceBudget: 20,
+          decisionBudget: 20,
+          wakeBudget: 5,
+        }, new AbortController().signal, "pr-review-auto-binding-create")) as { id: string };
+        created.resolve(result);
+      } else if (text === busyText) {
+        busyStarted.resolve();
+        await releaseBusy.promise;
+      } else {
+        wakeTexts.push(text);
+      }
+    },
+  });
+  let store: ChannelStore | undefined;
+  let bindingDatabase: Database | undefined;
+
+  try {
+    await harness.service.submitInbound(inbound({
+      messageId: "pr-review-auto-binding-create",
+      ...prThread,
+      text: createText,
+      mentionedUserIds: [harness.bot.uid],
+    }));
+    await harness.workers.waitForPromptCount(1);
+    await waitForStatus(harness.service, prThread, status => status.state === "completed");
+    const watch = await created.promise;
+    store = await openChannelStore(harness.stateDir);
+    await eventually(() => source.pollCalls > 0 ? true : undefined, "PR-review binding baseline");
+
+    await harness.service.submitInbound(inbound({
+      messageId: "pr-review-binding-busy",
+      ...prThread,
+      text: busyText,
+      mentionedUserIds: [harness.bot.uid],
+    }));
+    await busyStarted.promise;
+    source.publish([{
+      identity: "pr-review-binding-comment",
+      type: "comment",
+      version: "1",
+      body: { text: "relevant comment must remain pending when its original binding changes" },
+    }]);
+    const queued = await eventually(() => {
+      const task = relevantQueuedWake(store!, harness.bot.uid, prThread);
+      if (!task) return undefined;
+      const event = store!.listSourceWatchEvents(watch.id, Number.POSITIVE_INFINITY)
+        .find(candidate => candidate.wakeTaskId === task.id);
+      return event?.wakeStatus === "accepted" ? task : undefined;
+    }, "accepted PR-review wake");
+    bindingDatabase = new Database(`${harness.stateDir}/channel.sqlite`);
+    const changed = bindingDatabase.query(
+      `UPDATE chats SET session_id = ?
+       WHERE bot_uid = ? AND channel_type = ? AND channel_id = ?`,
+    ).run("changed-before-first-dispatch", harness.bot.uid, prThread.channelType, prThread.channelId);
+    expect(changed.changes).toBe(1);
+    bindingDatabase.close();
+    bindingDatabase = undefined;
+
+    releaseBusy.resolve();
+    await waitForTaskState(store, queued.id, "cancelled", "PR-review wake cancellation after binding change");
+    const event = store.listSourceWatchEvents(watch.id, Number.POSITIVE_INFINITY)
+      .find(candidate => candidate.identity === "pr-review-binding-comment");
+    expect(event).toMatchObject({
+      state: "pending",
+      wakeStatus: "cancelled",
+      wakeTaskId: queued.id,
+      error: "target-binding-changed-or-unavailable",
+    });
+    expect(wakeTexts).toEqual([]);
+    expect(harness.workers.prompts).toHaveLength(2);
+  } finally {
+    releaseBusy.resolve();
+    bindingDatabase?.close();
+    store?.close();
+    await closeCoreHarness(harness);
+  }
+});
+test("PR-review auto listen=task relays the finished task and exposes its actual result", async () => {
+  const source = createFixtureWatchSource();
+  const createText = `Auto-follow ${githubResource} and continue the original review task in PR-review auto mode.`;
+  const inspectText = "Inspect the PR-review auto event result.";
+  const created = Promise.withResolvers<{ id: string }>();
+  let watchId: string | undefined;
+  let detail: Record<string, unknown> | undefined;
+  let relayText: string | undefined;
+  const harness = await createSourceHarness({
+    allowedGroupIds: ["group-allowed"],
+    decisions: WATCH_CONFIG,
+    watchSourceFactory: () => source.source,
+    watchJudge: async () => ({ kind: "judgment", choice: "satisfied", probability: 0.99 }),
+    prompt: async ({ text, promptContext, emit }) => {
+      if (text === createText) {
+        const result = JSON.parse(await watchTool(promptContext).execute({
+          action: "create",
+          purpose: "pr-review",
+          mode: "auto",
+          resource: githubResource,
+          eventTypes: ["comment", "review"],
+          taskScope,
+          decisionConsent: true,
+          timeout: 60,
+          sourceBudget: 20,
+          decisionBudget: 20,
+          wakeBudget: 5,
+        }, new AbortController().signal, "pr-review-auto-listen-create")) as { id: string };
+        watchId = result.id;
+        created.resolve(result);
+      } else if (text === inspectText) {
+        if (watchId === undefined) throw new Error("PR-review watch was not created before result inspection");
+        detail = JSON.parse(await watchTool(promptContext).execute(
+          { action: "get", id: watchId },
+          new AbortController().signal,
+        )) as Record<string, unknown>;
+      } else if (text.startsWith("[子区任务回传]")) {
+        relayText = text;
+      } else if (text.includes("pr-review-auto-relay-event")) {
+        emit(assistantText("pr-review-auto-final", "PR review completed from the actual task.", true));
+      }
+    },
+  });
+  let store: ChannelStore | undefined;
+
+  try {
+    const thread = await harness.transport.createThread(target.channelId, "PR review result thread");
+    const prThread: ChatTarget = { channelType: 5, channelId: thread.channelId };
+    store = await openChannelStore(harness.stateDir);
+    store.ensureThreadListen({
+      botUid: harness.bot.uid,
+      channelId: prThread.channelId,
+      creatorChannelType: target.channelType,
+      creatorChannelId: target.channelId,
+      threadName: thread.name,
+      listen: "task",
+    });
+    store.setThreadListen(harness.bot.uid, prThread, "task");
+
+    await harness.service.submitInbound(inbound({
+      messageId: "pr-review-auto-listen-create",
+      ...prThread,
+      text: createText,
+      mentionedUserIds: [harness.bot.uid],
+    }));
+    await harness.workers.waitForPromptCount(1);
+    await waitForStatus(harness.service, prThread, status => status.state === "completed");
+    const watch = await created.promise;
+    await eventually(() => source.pollCalls > 0 ? true : undefined, "PR-review auto baseline");
+    source.publish([{
+      identity: "pr-review-auto-relay-event",
+      type: "comment",
+      version: "1",
+      body: { text: "pr-review-auto-relay-event is relevant to the original task" },
+    }]);
+
+    await harness.workers.waitForPromptCount(2);
+    const event = await eventually(() => store!.listSourceWatchEvents(
+      watch.id,
+      Number.POSITIVE_INFINITY,
+    ).find(candidate => candidate.identity === "pr-review-auto-relay-event" && candidate.wakeTaskId !== null));
+    if (event.wakeTaskId === null) throw new Error("PR-review event did not acquire a task");
+    await waitForTaskState(store, event.wakeTaskId, "completed", "PR-review auto task completion");
+    await harness.workers.waitForPromptCount(3);
+    await eventually(() => relayText ? true : undefined, "PR-review listen=task result relay");
+    expect(relayText).toContain("PR review 自动续办任务");
+    expect(relayText).toContain("PR review completed from the actual task.");
+
+    await harness.service.submitInbound(inbound({
+      messageId: "pr-review-auto-inspect",
+      ...prThread,
+      text: inspectText,
+      mentionedUserIds: [harness.bot.uid],
+    }));
+    await harness.workers.waitForPromptCount(4);
+    await waitForStatus(harness.service, prThread, status => status.state === "completed");
+    const details = detail as {
+      mode?: string;
+      events?: Array<{
+        identity: string;
+        taskResult: { taskId: string; state: string; resultText: string | null } | null;
+      }>;
+    } | undefined;
+    const resultEvent = details?.events?.find(candidate => candidate.identity === "pr-review-auto-relay-event");
+    expect(details?.mode).toBe("auto");
+    expect(resultEvent?.taskResult).toMatchObject({
+      taskId: event.wakeTaskId,
+      state: "completed",
+      resultText: "PR review completed from the actual task.",
+    });
+  } finally {
+    store?.close();
+    await closeCoreHarness(harness);
+  }
+});
+test("a GitHub PR link in a group message alone never auto-creates a watch", async () => {
+  const source = createFixtureWatchSource();
+  let sourceFactoryCalls = 0;
+  const harness = await createSourceHarness({
+    decisions: WATCH_CONFIG,
+    watchSourceFactory: () => {
+      sourceFactoryCalls += 1;
+      return source.source;
+    },
+    prompt: async () => {},
+  });
+  let store: ChannelStore | undefined;
+
+  try {
+    await harness.service.submitInbound(inbound({
+      messageId: "pr-review-link-only",
+      ...target,
+      text: `Review this link: ${githubResource}.`,
+      mentionedUserIds: [harness.bot.uid],
+    }));
+    await harness.workers.waitForPromptCount(1);
+    await waitForStatus(harness.service, target, status => status.state === "completed");
+    store = await openChannelStore(harness.stateDir);
+    expect(store.listSourceWatches(harness.bot.uid)).toEqual([]);
+    expect(sourceFactoryCalls).toBe(0);
+  } finally {
+    store?.close();
+    await closeCoreHarness(harness);
+  }
+});
+test("PR auto holds unchanged bindings when workspace paths disappear before acceptance or first dispatch", async () => {
+  const preAcceptSource = createFixtureWatchSource();
+  const preDispatchSource = createFixtureWatchSource();
+  const preAcceptThread = Promise.withResolvers<{ target: ChatTarget; watchId: string }>();
+  const preDispatchThread = Promise.withResolvers<{ target: ChatTarget; watchId: string }>();
+  const busyText = "hold the second PR thread before first dispatch";
+  const busyStarted = Promise.withResolvers<void>();
+  const releaseBusy = Promise.withResolvers<void>();
+  const wakeTexts: string[] = [];
+  const harness = await createSourceHarness({
+    allowedGroupIds: ["group-allowed"],
+    decisions: WATCH_CONFIG,
+    watchSourceFactory: resource => resource.provider === "github" && resource.number === 19544
+      ? preAcceptSource.source
+      : preDispatchSource.source,
+    watchJudge: async () => ({ kind: "judgment", choice: "satisfied", probability: 0.99 }),
+    prompt: async ({ text, promptContext }) => {
+      if (text.startsWith("Create pre-accept PR watch:")) {
+        const result = JSON.parse(await watchTool(promptContext).execute({
+          action: "create",
+          purpose: "pr-review",
+          mode: "auto",
+          resource: githubResource,
+          eventTypes: ["comment", "review"],
+          taskScope,
+          decisionConsent: true,
+          timeout: 60,
+          sourceBudget: 20,
+          decisionBudget: 20,
+          wakeBudget: 5,
+        }, new AbortController().signal, "pr-review-path-pre-accept")) as { id: string };
+        preAcceptThread.resolve({ target: { channelType: 5, channelId: text.split("|")[1]! }, watchId: result.id });
+      } else if (text.startsWith("Create pre-dispatch PR watch:")) {
+        const result = JSON.parse(await watchTool(promptContext).execute({
+          action: "create",
+          purpose: "pr-review",
+          mode: "auto",
+          resource: "github://can1357/oh-my-pi/pull/19545",
+          eventTypes: ["comment", "review"],
+          taskScope,
+          decisionConsent: true,
+          timeout: 60,
+          sourceBudget: 20,
+          decisionBudget: 20,
+          wakeBudget: 5,
+        }, new AbortController().signal, "pr-review-path-pre-dispatch")) as { id: string };
+        preDispatchThread.resolve({ target: { channelType: 5, channelId: text.split("|")[1]! }, watchId: result.id });
+      } else if (text === busyText) {
+        busyStarted.resolve();
+        await releaseBusy.promise;
+      } else {
+        wakeTexts.push(text);
+      }
+    },
+  });
+  let store: ChannelStore | undefined;
+  const canonicalHarnessRoot = await realpath(harness.root);
+  const preAcceptPath = join(canonicalHarnessRoot, "pr-review-workspace-pre-accept");
+  const preDispatchPath = join(canonicalHarnessRoot, "pr-review-workspace-pre-dispatch");
+
+  try {
+    const first = await harness.transport.createThread(target.channelId, "PR review pre-accept workspace");
+    const second = await harness.transport.createThread(target.channelId, "PR review pre-dispatch workspace");
+    const firstTarget: ChatTarget = { channelType: 5, channelId: first.channelId };
+    const secondTarget: ChatTarget = { channelType: 5, channelId: second.channelId };
+    store = await openChannelStore(harness.stateDir);
+    await bindReadyWorkspace(store, harness.bot.uid, firstTarget, preAcceptPath);
+    await bindReadyWorkspace(store, harness.bot.uid, secondTarget, preDispatchPath);
+
+    await harness.service.submitInbound(inbound({
+      messageId: "pr-review-path-pre-accept-create",
+      ...firstTarget,
+      text: `Create pre-accept PR watch:|${firstTarget.channelId}| ${githubResource} auto`,
+      mentionedUserIds: [harness.bot.uid],
+    }));
+    await harness.workers.waitForPromptCount(1);
+    await waitForStatus(harness.service, firstTarget, status => status.state === "completed");
+    const firstWatch = await preAcceptThread.promise;
+    await eventually(() => preAcceptSource.pollCalls > 0 ? true : undefined, "pre-accept PR baseline");
+    await rm(preAcceptPath, { recursive: true, force: true });
+    preAcceptSource.publish([{
+      identity: "pr-review-path-before-acceptance",
+      type: "comment",
+      version: "1",
+      body: { text: "relevant event with unchanged but unavailable workspace path" },
+    }]);
+    const heldBeforeAccept = await eventually(() => store!.listSourceWatchEvents(
+      firstWatch.watchId,
+      Number.POSITIVE_INFINITY,
+    ).find(event =>
+      event.identity === "pr-review-path-before-acceptance" &&
+      event.state === "pending" &&
+      event.wakeStatus === "none" &&
+      event.wakeTaskId === null,
+    ), "pending event before task acceptance");
+    expect(heldBeforeAccept.consumeState).toBe("satisfied");
+    expect(store.getThreadWorkspace(harness.bot.uid, firstTarget)?.projects[0]?.path).toBe(preAcceptPath);
+    expect(store.getThreadWorkspace(harness.bot.uid, firstTarget)?.status).toBe("ready");
+    expect(relevantQueuedWake(store, harness.bot.uid, firstTarget)).toBeUndefined();
+
+    await harness.service.submitInbound(inbound({
+      messageId: "pr-review-path-pre-dispatch-create",
+      ...secondTarget,
+      text: `Create pre-dispatch PR watch:|${secondTarget.channelId}| github://can1357/oh-my-pi/pull/19545 auto`,
+      mentionedUserIds: [harness.bot.uid],
+    }));
+    await harness.workers.waitForPromptCount(2);
+    await waitForStatus(harness.service, secondTarget, status => status.state === "completed");
+    const secondWatch = await preDispatchThread.promise;
+    await eventually(() => preDispatchSource.pollCalls > 0 ? true : undefined, "pre-dispatch PR baseline");
+    await harness.service.submitInbound(inbound({
+      messageId: "pr-review-path-pre-dispatch-busy",
+      ...secondTarget,
+      text: busyText,
+      mentionedUserIds: [harness.bot.uid],
+    }));
+    await busyStarted.promise;
+    preDispatchSource.publish([{
+      identity: "pr-review-path-before-first-dispatch",
+      type: "comment",
+      version: "1",
+      body: { text: "relevant event with unchanged but unavailable workspace path" },
+    }]);
+    const queuedWake = await eventually(() => {
+      const task = relevantQueuedWake(store!, harness.bot.uid, secondTarget);
+      if (!task) return undefined;
+      return store!.listSourceWatchEvents(secondWatch.watchId, Number.POSITIVE_INFINITY)
+        .some(event => event.wakeTaskId === task.id && event.wakeStatus === "accepted") ? task : undefined;
+    }, "accepted PR wake before workspace disappears");
+    await rm(preDispatchPath, { recursive: true, force: true });
+    expect(store.getThreadWorkspace(harness.bot.uid, secondTarget)?.projects[0]?.path).toBe(preDispatchPath);
+    expect(store.getThreadWorkspace(harness.bot.uid, secondTarget)?.status).toBe("ready");
+    releaseBusy.resolve();
+    await waitForTaskState(store, queuedWake.id, "cancelled", "workspace unavailable before first dispatch");
+    const heldBeforeDispatch = store.listSourceWatchEvents(secondWatch.watchId, Number.POSITIVE_INFINITY)
+      .find(event => event.identity === "pr-review-path-before-first-dispatch");
+    expect(heldBeforeDispatch).toMatchObject({
+      state: "pending",
+      wakeStatus: "cancelled",
+      wakeTaskId: queuedWake.id,
+      error: "target-binding-changed-or-unavailable",
+    });
+    expect(wakeTexts).toEqual([]);
+    expect(harness.workers.prompts).toHaveLength(3);
+  } finally {
+    releaseBusy.resolve();
+    await rm(preAcceptPath, { recursive: true, force: true });
+    await rm(preDispatchPath, { recursive: true, force: true });
+    store?.close();
+    await closeCoreHarness(harness);
+  }
+});
+test("stopped PR-review modes retain decisions and budgets while mode switches start fresh baselines", async () => {
+  const prThread: ChatTarget = { channelType: 5, channelId: "group-allowed____pr-review-switch" };
+  const source = createFixtureWatchSource();
+  const observeText = `Observe ${githubResource} in PR-review observe mode before mode switch.`;
+  const autoText = `Auto-follow ${githubResource} in PR-review auto mode after mode switch.`;
+  const nextObserveText = `Observe ${githubResource} in PR-review observe mode after auto mode stops.`;
+  const busyText = "hold auto wake before its first prompt during stop";
+  const observeId = Promise.withResolvers<string>();
+  const autoId = Promise.withResolvers<string>();
+  const finalObserveId = Promise.withResolvers<string>();
+  const busyStarted = Promise.withResolvers<void>();
+  const releaseBusy = Promise.withResolvers<void>();
+  let manager: WatchTool | undefined;
+  const harness = await createSourceHarness({
+    allowedGroupIds: ["group-allowed"],
+    decisions: WATCH_CONFIG,
+    watchSourceFactory: () => source.source,
+    watchJudge: async () => ({ kind: "judgment", choice: "satisfied", probability: 0.99 }),
+    prompt: async ({ text, promptContext }) => {
+      if (text === busyText) {
+        busyStarted.resolve();
+        await releaseBusy.promise;
+        return;
+      }
+      if (text === observeText || text === autoText || text === nextObserveText) {
+        manager = watchTool(promptContext);
+        const mode = text === autoText ? "auto" : "observe";
+        const result = JSON.parse(await manager.execute({
+          action: "create",
+          purpose: "pr-review",
+          mode,
+          resource: githubResource,
+          eventTypes: ["comment", "review"],
+          taskScope,
+          decisionConsent: true,
+          timeout: 60,
+          sourceBudget: 20,
+          decisionBudget: 20,
+          ...(mode === "auto" ? { wakeBudget: 5 } : {}),
+        }, new AbortController().signal, `pr-review-switch-${mode}-${text.length}`)) as { id: string };
+        if (text === observeText) observeId.resolve(result.id);
+        else if (text === autoText) autoId.resolve(result.id);
+        else finalObserveId.resolve(result.id);
+      }
+    },
+  });
+  let store: ChannelStore | undefined;
+
+  try {
+    await harness.service.submitInbound(inbound({
+      messageId: "pr-review-switch-observe",
+      ...prThread,
+      text: observeText,
+      mentionedUserIds: [harness.bot.uid],
+    }));
+    await harness.workers.waitForPromptCount(1);
+    await waitForStatus(harness.service, prThread, status => status.state === "completed");
+    const firstId = await observeId.promise;
+    store = await openChannelStore(harness.stateDir);
+    await eventually(() => source.pollCalls > 0 ? true : undefined);
+    source.publish([{
+      identity: "pr-review-switch-observed-event",
+      type: "comment",
+      version: "1",
+      body: { text: "relevant observed event retained after stop" },
+    }]);
+    await eventually(() => store!.listSourceWatchEvents(firstId, Number.POSITIVE_INFINITY)
+      .some(event => event.identity === "pr-review-switch-observed-event" && event.consumeState === "satisfied"));
+    const beforeStop = store.getSourceWatch(harness.bot.uid, firstId);
+    if (!beforeStop) throw new Error("observe-mode watch disappeared before stop");
+    const firstDecisionUsed = beforeStop.decisionUsed;
+    if (!manager) throw new Error("watch tool missing for observe-mode stop");
+    await manager.execute({ action: "stop", id: firstId }, new AbortController().signal);
+    const firstStopped = JSON.parse(await manager.execute(
+      { action: "get", id: firstId },
+      new AbortController().signal,
+    )) as {
+      state: string;
+      budget: { decisions: { used: number }; followUps: { used: number } };
+      events: Array<{ identity: string }>;
+    };
+    expect(firstStopped).toMatchObject({
+      state: "stopped",
+      budget: { decisions: { used: firstDecisionUsed }, followUps: { used: 0 } },
+    });
+    expect(firstStopped.events.some(event => event.identity === "pr-review-switch-observed-event")).toBe(true);
+
+    await harness.service.submitInbound(inbound({
+      messageId: "pr-review-switch-auto",
+      ...prThread,
+      text: autoText,
+      mentionedUserIds: [harness.bot.uid],
+    }));
+    await harness.workers.waitForPromptCount(2);
+    await waitForStatus(harness.service, prThread, status => status.state === "completed");
+    const secondId = await autoId.promise;
+    await eventually(() => source.pollCalls > 1 ? true : undefined);
+    expect(store.listSourceWatchEvents(secondId, Number.POSITIVE_INFINITY)
+      .some(event => event.identity === "pr-review-switch-observed-event")).toBe(false);
+
+    await harness.service.submitInbound(inbound({
+      messageId: "pr-review-switch-busy",
+      ...prThread,
+      text: busyText,
+      mentionedUserIds: [harness.bot.uid],
+    }));
+    await busyStarted.promise;
+    const busyTask = store!.getTaskByMessageId(harness.bot.uid, prThread, "pr-review-switch-busy");
+    if (!busyTask) throw new Error("busy PR thread task was not persisted");
+    source.publish([{
+      identity: "pr-review-switch-auto-pending",
+      type: "review",
+      version: "1",
+      body: { text: "relevant auto event revoked when mode stops" },
+    }]);
+    const queued = await eventually(() => {
+      const task = relevantQueuedWake(store!, harness.bot.uid, prThread);
+      if (!task) return undefined;
+      return store!.listSourceWatchEvents(secondId, Number.POSITIVE_INFINITY)
+        .some(event => event.wakeTaskId === task.id && event.wakeStatus === "accepted") ? task : undefined;
+    }, "queued auto wake before mode switch");
+    if (!manager) throw new Error("watch tool missing for auto-mode stop");
+    await manager.execute({ action: "stop", id: secondId }, new AbortController().signal);
+    releaseBusy.resolve();
+    await waitForTaskState(store, queued.id, "cancelled", "stopped PR auto wake cancellation");
+    await waitForTaskState(store!, busyTask.id, "completed", "busy task completes after stopping its queued PR wake");
+    const stoppedAutoEvent = store.listSourceWatchEvents(secondId, Number.POSITIVE_INFINITY)
+      .find(event => event.identity === "pr-review-switch-auto-pending");
+    expect(stoppedAutoEvent).toMatchObject({
+      state: "ready",
+      wakeStatus: "cancelled",
+      wakeTaskId: queued.id,
+    });
+    const secondStopped = store.getSourceWatch(harness.bot.uid, secondId);
+    expect(secondStopped).toMatchObject({
+      state: "stopped",
+      decisionUsed: 1,
+      wakeUsed: 1,
+      spec: { mode: "auto", wakeBudget: 5 },
+    });
+
+    await harness.service.submitInbound(inbound({
+      messageId: "pr-review-switch-observe-again",
+      ...prThread,
+      text: nextObserveText,
+      mentionedUserIds: [harness.bot.uid],
+    }));
+    await harness.workers.waitForPromptCount(4);
+    await waitForStatus(harness.service, prThread, status => status.state === "completed");
+    const thirdId = await finalObserveId.promise;
+    expect(store.listSourceWatchEvents(thirdId, Number.POSITIVE_INFINITY)
+      .some(event => event.identity === "pr-review-switch-auto-pending")).toBe(false);
+    expect(relevantQueuedWake(store, harness.bot.uid, prThread)).toBeUndefined();
+  } finally {
+    releaseBusy.resolve();
     store?.close();
     await closeCoreHarness(harness);
   }

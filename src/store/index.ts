@@ -1908,6 +1908,9 @@ export class ChannelStore {
   sourceWakeAllowed(eventId: string, now: number): boolean {
     return storeWatchSources.sourceWakeAllowed(this.db, eventId, now);
   }
+  holdSourceWakeForBindingChange(eventId: string, taskId: string | null, now: number, force = false): boolean {
+    return storeWatchSources.holdSourceWakeForBindingChange(this.db, eventId, taskId, now, force);
+  }
 
   markSourceWakeDispatched(eventId: string, taskId: string, sessionId: string, now: number): boolean {
     return storeWatchSources.markSourceWakeDispatched(this.db, eventId, taskId, sessionId, now);

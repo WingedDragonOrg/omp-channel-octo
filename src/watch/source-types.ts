@@ -12,6 +12,24 @@ export type WatchSourceSnapshot = Extract<WatchSourceObservation, { kind: "succe
 
 export type WatchSourceFactory = (resource: WatchSourceResource) => WatchSource;
 
+export type SourceWatchPurpose = "pr-review";
+export type SourceWatchMode = "observe" | "auto";
+
+export interface SourceWatchWorkspaceBinding {
+  layout: "single" | "shared" | "separate";
+  workspaceRoot: string | null;
+  entryPath: string | null;
+  projects: Array<{ name: string; repo: string; path: string | null; branch: string | null }>;
+}
+
+export interface SourceWatchBindingSnapshot {
+  sessionId: string;
+  sessionFile: string | null;
+  cwd: string;
+  sessionSwitchedAt: number | null;
+  workspace: SourceWatchWorkspaceBinding | null;
+}
+
 export interface SourceWatchDecisionProfile {
   protocol: string;
   endpoint: string;
@@ -25,6 +43,10 @@ export type SourceWatchEndWhen =
   | { field: "headSha"; equals: string };
 
 export interface SourceWatchSpec {
+  /** Absent on subscriptions created through the unchanged multi-source watch contract. */
+  purpose?: SourceWatchPurpose;
+  /** Absent on subscriptions created through the unchanged multi-source watch contract. */
+  mode?: SourceWatchMode;
   resource: string;
   eventTypes: string[];
   consumeCondition: string | null;
@@ -85,6 +107,14 @@ export interface SourceWatchEventRecord {
   nextAttemptAt: number;
   error: string | null;
 }
+export interface SourceWatchEventResult extends SourceWatchEventRecord {
+  taskResult: {
+    taskId: string;
+    state: string;
+    resultText: string | null;
+    errorText: string | null;
+  } | null;
+}
 
 export interface SourceWatchRecord extends ChatTarget {
   id: string;
@@ -92,6 +122,7 @@ export interface SourceWatchRecord extends ChatTarget {
   sourceTaskId: string;
   creationKey: string;
   spec: SourceWatchSpec;
+  binding?: SourceWatchBindingSnapshot | null;
   createdAt: number;
   deadlineAt: number;
   state: SourceWatchState;
@@ -111,8 +142,10 @@ export interface SourceWatchRecord extends ChatTarget {
 
 export type SourceWatchListItem = Omit<
   SourceWatchRecord,
-  "cursor" | "snapshot" | "spec" | "sourceTaskId" | "creationKey"
+  "cursor" | "snapshot" | "spec" | "binding" | "sourceTaskId" | "creationKey"
 > & {
+  purpose: SourceWatchPurpose | null;
+  mode: SourceWatchMode | null;
   resource: string;
   eventTypes: string[];
   consumeCondition: string | null;
@@ -130,6 +163,9 @@ export type SourceWatchListItem = Omit<
 };
 
 export interface SourceWatchCreateArgs {
+  /** Explicit new workflow; omitted calls retain the existing source-watch semantics. */
+  purpose?: SourceWatchPurpose;
+  mode?: SourceWatchMode;
   resource: string;
   eventTypes: string[];
   consumeCondition?: string;
@@ -176,9 +212,11 @@ export interface SourceWatchStore {
   markSourceBudgetExhausted(id: string, generation: number, now: number): boolean;
   markSourceWakeTask(eventId: string, taskId: string, now: number): boolean;
   sourceWakeAllowed(eventId: string, now: number): boolean;
+  holdSourceWakeForBindingChange?(eventId: string, taskId: string | null, now: number, force?: boolean): boolean;
   markSourceWakeDispatched(eventId: string, taskId: string, sessionId: string, now: number): boolean;
   markSourceWakeFailed(eventId: string, reason: string, now: number): boolean;
   getSourceWakeByMessageId(botUid: string, target: ChatTarget, messageId: string): SourceWatchEventRecord | null;
   recoverSourceWatch(id: string, now: number): SourceWatchRecord | null;
   getTask(taskId: string): TaskRecord | null;
+  getTaskFinalResultText?(taskId: string): string | null;
 }

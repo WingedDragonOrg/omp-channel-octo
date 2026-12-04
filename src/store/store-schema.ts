@@ -758,6 +758,7 @@ export function applySchema(db: Database): void {
       source_task_id TEXT NOT NULL,
       creation_key TEXT NOT NULL,
       spec_json TEXT NOT NULL,
+      binding_json TEXT,
       created_at INTEGER NOT NULL,
       deadline_at INTEGER NOT NULL,
       state TEXT NOT NULL CHECK(state IN ('initializing', 'watching', 'budget-exhausted', 'ended', 'failed', 'expired', 'stopped', 'deleted')),
@@ -863,7 +864,6 @@ export function applySchema(db: Database): void {
     CREATE INDEX IF NOT EXISTS schedules_active ON schedules(bot_uid, status, created_at, id);
     CREATE INDEX IF NOT EXISTS schedule_runs_schedule ON schedule_runs(bot_uid, schedule_id, scheduled_at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS schedule_runs_inflight ON schedule_runs(bot_uid, status, process_exited, created_at);
-    CREATE INDEX IF NOT EXISTS source_watches_due ON source_watches(state, deadline_at, created_at);
     CREATE INDEX IF NOT EXISTS source_watches_bot_chat ON source_watches(bot_uid, channel_type, channel_id, created_at, id);
     CREATE INDEX IF NOT EXISTS source_watch_events_pending ON source_watch_events(watch_id, state, next_attempt_at, observed_at, id);
     CREATE INDEX IF NOT EXISTS source_watch_events_wake ON source_watch_events(wake_status, observed_at, id);
@@ -873,6 +873,17 @@ export function applySchema(db: Database): void {
     CREATE INDEX IF NOT EXISTS chat_grant_operations_recovery
       ON chat_grant_operations(bot_uid, config_mirror_state, result_state, accepted_at, event_id);
   `);
+  const sourceWatchColumns = query(db, "PRAGMA table_info(source_watches)");
+  if (!sourceWatchColumns.some(row => asString(row.name) === "deadline_at")) {
+    transaction(db, () => {
+      db.exec("ALTER TABLE source_watches ADD COLUMN deadline_at INTEGER NOT NULL DEFAULT 0");
+      db.exec(`
+        UPDATE source_watches
+        SET deadline_at = created_at + COALESCE(CAST(json_extract(spec_json, '$.timeoutMs') AS INTEGER), 0)
+      `);
+    });
+  }
+  db.exec("CREATE INDEX IF NOT EXISTS source_watches_due ON source_watches(state, deadline_at, created_at)");
   // 两个 prompt 标记列同一次引入。补列与旧行收尾必须在同一事务里：中途崩溃要么都回滚（下次
   // 打开重来），要么都生效——否则会留下「列已补上、旧 started 行没被标记」的中间态，把旧行的
   // prompt 歧义退化成自动重放。
@@ -954,6 +965,7 @@ export function applySchema(db: Database): void {
     "ALTER TABLE host_merge_leases ADD COLUMN auto_commit_result_json TEXT",
     "ALTER TABLE host_merge_leases ADD COLUMN stop_requested INTEGER NOT NULL DEFAULT 0 CHECK(stop_requested IN (0, 1))",
     "ALTER TABLE host_merge_progress_cards ADD COLUMN delivery_state TEXT NOT NULL DEFAULT 'unknown' CHECK(delivery_state IN ('ready', 'attempted', 'unknown', 'unavailable', 'bound'))",
+    "ALTER TABLE source_watches ADD COLUMN binding_json TEXT",
     "ALTER TABLE watches ADD COLUMN process_unknown INTEGER NOT NULL DEFAULT 0 CHECK(process_unknown IN (0, 1))",
   ]) {
     try {

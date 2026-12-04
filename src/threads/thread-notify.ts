@@ -85,7 +85,11 @@ export function threadOutcomeNotice(
   threadName: string,
   finalResult?: string | null,
 ): string {
-  const taskKind = task.messageId.startsWith("loop:") ? "Loop 任务" : "派发任务";
+  const taskKind = task.messageId.startsWith("loop:")
+    ? "Loop 任务"
+    : task.messageId.startsWith("watch:event:")
+      ? "PR review 自动续办任务"
+      : "派发任务";
   const result = finalResult === undefined ? task.resultText : finalResult;
   return [
     `[子区任务回传] ${bounded(threadName, MAX_FIELD_CHARS) || "子区"}的一条${taskKind}已结束。`,
