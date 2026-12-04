@@ -940,8 +940,32 @@ test("opening a legacy database preserves pending rows without treating them as 
     const reopened = new Database(path);
     try {
       expect(reopened.query("SELECT value FROM meta WHERE key = 'legacy-marker'").get()).toEqual({ value: "keep-me" });
-      expect(reopened.query("SELECT sender_id, text, command_state, accepted_at FROM inbound WHERE message_id = 'legacy-command'").get())
-        .toEqual({ sender_id: "legacy-owner", text: "/thread merge", command_state: "pending", accepted_at: 123 });
+      expect(reopened.query(`
+        SELECT bot_uid, owner_id, created_at, updated_at
+        FROM owners WHERE bot_uid = 'legacy-bot'
+      `).get()).toEqual({
+        bot_uid: "legacy-bot",
+        owner_id: "legacy-owner",
+        created_at: 11,
+        updated_at: 12,
+      });
+      expect(reopened.query(`
+        SELECT bot_uid, channel_type, channel_id, message_id, sender_id, text,
+          supported, kind, command_state, task_id, accepted_at
+        FROM inbound WHERE message_id = 'legacy-command'
+      `).get()).toEqual({
+        bot_uid: "legacy-bot",
+        channel_type: 2,
+        channel_id: "legacy-group",
+        message_id: "legacy-command",
+        sender_id: "legacy-owner",
+        text: "/thread merge",
+        supported: 1,
+        kind: "command",
+        command_state: "pending",
+        task_id: null,
+        accepted_at: 123,
+      });
     } finally {
       reopened.close();
     }

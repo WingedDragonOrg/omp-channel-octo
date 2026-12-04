@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { openChannelStore } from "../src/store/index.ts";
+import { TurnContext } from "../src/session/turn-context.ts";
+import { contextSidecarPath, readContextSidecar, writePreparedReceipt } from "../src/session/context-sidecar.ts";
 import { attachmentDirectory } from "../src/inbound/attachments.ts";
 import { recvIngressSourceId } from "../src/inbound/ingress-types.ts";
 import {
@@ -321,6 +323,116 @@ test("a partial attachment left by a process crash is removed and never reused a
   } finally {
     if (!firstStopped) await first.service.stop().catch(() => {});
     await closeOrRemove(restarted, first.root);
+  }
+});
+
+test("hot runtime context recovery reuses the exact prepared turn receipt", async () => {
+  const harness = await createCoreHarness();
+  const store = await openChannelStore(harness.stateDir);
+  const target = { channelType: 2 as const, channelId: "group-hot-runtime-context-recovery" };
+  const sessionId = "hot-runtime-context-recovery-session";
+  harness.transport.setGroupContext(target, {
+    content: "recovery context",
+    version: 7,
+    updatedAt: "2026-12-03T00:00:00.000Z",
+    updatedBy: "owner",
+  });
+  const createTurnContext = (): TurnContext => new TurnContext({
+    store,
+    transport: harness.transport,
+    stateDir: harness.stateDir,
+    botUid: harness.bot.uid,
+    target,
+    cliReady: true,
+  });
+
+  try {
+    const original = createTurnContext();
+    await original.load(sessionId, new AbortController().signal);
+    const injection = await original.prepare(sessionId, { cliReady: true });
+    expect(injection?.injectionDecision).toBe("initial");
+    const sidecarPath = contextSidecarPath(original.workerScope.sidecarRoot, sessionId);
+    await writePreparedReceipt(sidecarPath);
+    const originalSidecar = await readContextSidecar(sidecarPath);
+    expect(originalSidecar.prepared?.attemptId).toBe(originalSidecar.attemptId);
+
+    const recovered = createTurnContext();
+    await recovered.load(sessionId, new AbortController().signal);
+    await recovered.resumeExistingTurn(sessionId);
+    expect(await readContextSidecar(sidecarPath)).toEqual(originalSidecar);
+
+    await recovered.complete(sessionId, false);
+    expect(store.getContextLedger(harness.bot.uid, target, sessionId)).toMatchObject({
+      version: 7,
+      phase: "committed",
+      attemptId: originalSidecar.attemptId,
+    });
+  } finally {
+    store.close();
+    await closeCoreHarness(harness);
+  }
+});
+
+test("hot runtime context recovery refuses a mismatched pending ledger", async () => {
+  const harness = await createCoreHarness();
+  const store = await openChannelStore(harness.stateDir);
+  const target = { channelType: 2 as const, channelId: "group-hot-runtime-context-mismatch" };
+  const sessionId = "hot-runtime-context-mismatch-session";
+  harness.transport.setGroupContext(target, {
+    content: "recovery context",
+    version: 7,
+    updatedAt: "2026-12-03T00:00:00.000Z",
+    updatedBy: "owner",
+  });
+  const createTurnContext = (): TurnContext => new TurnContext({
+    store,
+    transport: harness.transport,
+    stateDir: harness.stateDir,
+    botUid: harness.bot.uid,
+    target,
+    cliReady: true,
+  });
+
+  try {
+    const original = createTurnContext();
+    await original.load(sessionId, new AbortController().signal);
+    await original.prepare(sessionId, { cliReady: true });
+    const sidecarPath = contextSidecarPath(original.workerScope.sidecarRoot, sessionId);
+    await writePreparedReceipt(sidecarPath);
+    const originalSidecar = await readContextSidecar(sidecarPath);
+    store.prepareContextInjection(harness.bot.uid, target, sessionId, 8, "different-context-attempt");
+
+    const recovered = createTurnContext();
+    await recovered.load(sessionId, new AbortController().signal);
+    await expect(recovered.resumeExistingTurn(sessionId)).rejects.toThrow(/ledger|attempt|version/i);
+    expect(await readContextSidecar(sidecarPath)).toEqual(originalSidecar);
+  } finally {
+    store.close();
+    await closeCoreHarness(harness);
+  }
+});
+
+test("hot runtime context loading refuses to clear a ledger when its sidecar is missing", async () => {
+  const harness = await createCoreHarness();
+  const store = await openChannelStore(harness.stateDir);
+  const target = { channelType: 2 as const, channelId: "group-hot-runtime-missing-sidecar" };
+  const sessionId = "hot-runtime-missing-sidecar-session";
+  const ledger = store.prepareContextInjection(harness.bot.uid, target, sessionId, 7, "existing-context-attempt");
+  const context = new TurnContext({
+    store,
+    transport: harness.transport,
+    stateDir: harness.stateDir,
+    botUid: harness.bot.uid,
+    target,
+    cliReady: true,
+  });
+
+  try {
+    await expect(context.load(sessionId, new AbortController().signal, true)).rejects.toThrow(/sidecar/i);
+    expect(store.getContextLedger(harness.bot.uid, target, sessionId)).toEqual(ledger);
+  } finally {
+    store.close();
+    await closeCoreHarness(harness);
   }
 });
 

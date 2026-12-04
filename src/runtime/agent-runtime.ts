@@ -625,6 +625,9 @@ export class AgentRuntimeServer {
       if (actual && actual.identity === previous.processIdentity) {
         throw new Error("Agent runtime is already active");
       }
+      if (actual || processAlive(previous.pid)) {
+        throw new Error("Agent runtime PID is alive but its identity cannot be confirmed; refusing startup");
+      }
     }
     this.#acquireRuntimeLock();
     await this.#recoverTaskFences();
@@ -1426,13 +1429,6 @@ export class AgentRuntimeServer {
             && (call.toolCallId ?? null) === (toolCallId ?? null)
           ) return;
         }
-        for (const call of record.cancelledCalls.values()) {
-          if (
-            call.dispatchId === dispatch.dispatchId
-            && call.toolName === descriptor.name
-            && (call.toolCallId ?? null) === (toolCallId ?? null)
-          ) return;
-        }
         const hashes = resultHashes.get(resultKey);
         if (!hashes) return;
         let matchIndex = -1;
@@ -1626,6 +1622,9 @@ export async function ensureAgentRuntime(options: AgentRuntimeLaunchOptions): Pr
   if (existing) {
     const processSnapshot = await queryProcess(existing.pid);
     if (processSnapshot && processSnapshot.identity === existing.processIdentity) return connect(existing);
+    if (processSnapshot || processAlive(existing.pid)) {
+      throw new Error("Agent runtime PID is alive but its identity cannot be confirmed; refusing to start a replacement");
+    }
   }
 
   const config = {
@@ -1735,7 +1734,9 @@ function handleFor(manifest: RuntimeManifest): AgentRuntimeHandle {
         if (processAlive(manifest.pid)) throw new Error("Agent runtime process is alive but its identity cannot be confirmed; refusing shutdown");
         return;
       }
-      if (current.identity !== manifest.processIdentity) return;
+      if (current.identity !== manifest.processIdentity) {
+        throw new Error("Agent runtime PID is alive but its identity cannot be confirmed; refusing shutdown");
+      }
       try {
         process.kill(manifest.pid, "SIGTERM");
       } catch (error) {
@@ -1748,7 +1749,9 @@ function handleFor(manifest: RuntimeManifest): AgentRuntimeHandle {
           if (!processAlive(manifest.pid)) return;
           throw new Error("Agent runtime remains alive but its identity cannot be confirmed after shutdown");
         }
-        if (actual.identity !== manifest.processIdentity) return;
+        if (actual.identity !== manifest.processIdentity) {
+          throw new Error("Agent runtime PID is alive but its identity cannot be confirmed after shutdown");
+        }
         await Bun.sleep(25);
       }
       throw new Error("Agent runtime did not exit after shutdown");

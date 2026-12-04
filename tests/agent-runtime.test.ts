@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { mkdtemp, open, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -17,8 +18,27 @@ import { AGENT_RUNTIME_PROTOCOL_VERSION, type AgentRuntimeWorkerOptions } from "
 import type { HostToolRuntimeCallSettled, HostToolRuntimeCallStarted } from "../src/contracts.ts";
 
 const fixturePath = resolve(import.meta.dir, "fixtures/omp-rpc-worker.ts");
+const timezoneFixturePath = resolve(import.meta.dir, "fixtures/agent-runtime-timezone.ts");
 const botUid = "agent-runtime-test-bot";
 const fixtureAcceptedResultHash = createHash("sha256").update("fixture accepted result").digest("hex");
+async function runTimezoneFixture(
+  mode: "runtime-replacement" | "stop-runtime",
+  stateDir: string,
+  botUid: string,
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  const child = Bun.spawn([process.execPath, timezoneFixturePath, mode, stateDir, botUid], {
+    env: { ...process.env, TZ: "UTC" },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  return { stdout, stderr, exitCode };
+}
 
 type LogEntry = Record<string, unknown>;
 type RuntimeHarness = {
@@ -78,6 +98,7 @@ async function withRuntime<T>(
     | "crash"
     | "host-tool"
     | "host-cancel"
+    | "host-cancel-gated"
     | "host-tool-retry-both"
     | "host-tool-retry-first-only"
     | "host-tool-retry-second-only"
@@ -615,6 +636,21 @@ describe("agent runtime channel recovery", () => {
       }
     });
   });
+  test("refuses to replace a live runtime when its start identity is rendered in another timezone", async () => {
+    const tempDir = await realpath(await mkdtemp(join(tmpdir(), "agent-runtime-timezone-test-")));
+    const stateDir = join(tempDir, "state");
+    try {
+      const result = await runTimezoneFixture("runtime-replacement", stateDir, botUid);
+      if (result.exitCode !== 0) {
+        throw new Error(`Timezone runtime fixture failed: ${result.stderr}\\n${result.stdout}`);
+      }
+      expect(result.stdout).toContain("CROSS_TZ_RUNTIME_REFUSED");
+    } finally {
+      const cleanup = await runTimezoneFixture("stop-runtime", stateDir, botUid);
+      if (cleanup.exitCode !== 0) throw new Error(`Timezone runtime cleanup failed: ${cleanup.stderr}`);
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }, 30_000);
   test("recovery stops only the worker with its exact persisted process identity", async () => {
     await withRuntime("normal", async harness => {
       const taskIds = ["task-recovery-confirmed-identity", "task-recovery-unknown-identity"];
@@ -1030,14 +1066,16 @@ describe("agent runtime channel recovery", () => {
     await assertHostToolRetryResultHashes("host-tool-retry-unmatched", []);
   });
 
-  test("replays a cancelled host tool to the same client after reconnect", async () => {
-    await withRuntime("host-cancel", async harness => {
+  test("replays a cancelled host tool and its accepted rejection after reconnect", async () => {
+    await withRuntime("host-cancel-gated", async harness => {
       const toolStarted = Promise.withResolvers<void>();
       const observedAbort = Promise.withResolvers<void>();
       const releaseTool = Promise.withResolvers<void>();
       let aborted = false;
       let executions = 0;
       const acceptedResult = Promise.withResolvers<{ toolCallId: string; resultHash: string }>();
+      const startedCalls: HostToolRuntimeCallStarted[] = [];
+      const settledCalls: HostToolRuntimeCallSettled[] = [];
       const tool = {
         name: "fixture_echo",
         description: "Echo fixture input",
@@ -1049,12 +1087,12 @@ describe("agent runtime channel recovery", () => {
             observedAbort.resolve();
           }, { once: true });
           toolStarted.resolve();
-          const replacement = await harness.reconnect();
-          await replacement.disconnect();
           await Promise.race([observedAbort.promise, releaseTool.promise]);
           return "cancelled";
         },
         onResultAccepted: (toolCallId: string, resultHash: string) => acceptedResult.resolve({ toolCallId, resultHash }),
+        onRuntimeCallStarted: (call: HostToolRuntimeCallStarted) => { startedCalls.push(call); },
+        onRuntimeCallSettled: (call: HostToolRuntimeCallSettled) => { settledCalls.push(call); },
       };
       const worker = await harness.client.createWorker({
         taskId: "task-host-cancel-reconnect",
@@ -1069,8 +1107,19 @@ describe("agent runtime channel recovery", () => {
         context: { tools: [tool] },
       });
       const watching = worker.watchRun(dispatchId, 0, () => {});
+      const cancelGate = `${harness.logPath}.host-cancel`;
       try {
         await toolStarted.promise;
+        await waitUntil(() => existsSync(cancelGate));
+        const replacement = await harness.reconnect();
+        await waitUntil(() => !harness.client.connected);
+        await rm(cancelGate);
+        await waitUntil(async () => (await replacement.listWorkers())
+          .find(snapshot => snapshot.taskId === "task-host-cancel-reconnect")
+          ?.dispatches.some(dispatch => dispatch.dispatchId === dispatchId && dispatch.state === "completed") === true);
+        expect(aborted).toBe(false);
+        await replacement.disconnect();
+        await harness.client.listWorkers();
         await waitUntil(() => aborted, 5_000);
         expect(executions).toBe(1);
         expect((await watching).state).toBe("completed");
@@ -1078,7 +1127,15 @@ describe("agent runtime channel recovery", () => {
         expect(accepted.toolCallId).toBeTruthy();
         expect(accepted.resultHash).toMatch(/^[0-9a-f]{64}$/u);
         expect(accepted.resultHash).not.toBe(createHash("sha256").update("cancelled").digest("hex"));
+        await waitUntil(() => settledCalls.length === 1);
+        expect(startedCalls).toHaveLength(1);
+        expect(settledCalls[0]).toMatchObject({
+          ...startedCalls[0],
+          state: "rejected",
+          resultHash: accepted.resultHash,
+        });
       } finally {
+        await rm(cancelGate, { force: true });
         releaseTool.resolve();
         await watching.catch(() => {});
       }

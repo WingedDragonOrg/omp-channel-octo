@@ -317,6 +317,7 @@ type RuntimeTask = {
   workerOpening?: Promise<void>;
   sessionClaim?: { runtimeId: string; runId: string };
   runtimeDispatchId?: string;
+  terminalRuntimeSettlement?: Promise<boolean>;
   runtimeWorkerExitConfirmed?: boolean;
   cancelConfirmation?: Promise<boolean>;
 
@@ -1023,6 +1024,7 @@ class CoreService implements ChannelService {
       decisionProfile: watchConfig?.enabled === true
         ? { protocol: watchConfig.protocol, endpoint: watchConfig.baseUrl, model: watchConfig.model }
         : null,
+      captureBinding: target => this.captureSourceWatchBinding(target),
       deliver: (record, event, messageId, text) => this.deliverSourceWatchWake(record, event, messageId, text),
     });
     this.scheduleCoordinator = new ScheduleCoordinator({
@@ -1213,6 +1215,7 @@ class CoreService implements ChannelService {
           this.agentRuntimeFleet = undefined;
           throw error;
         }
+        await this.recoverTerminalRuntimeWorkers(identity.uid);
       for (const persistedReceipt of settledTaskReceipts) {
         const task = this.store.getTask(persistedReceipt.taskId);
         const fleet = this.agentRuntimeFleet;
@@ -2257,8 +2260,8 @@ class CoreService implements ChannelService {
     if (wasReady) await this.sendLifecycleNotice("stop");
     const runtimes = [...this.runtimes.values()];
     for (const runtime of runtimes) {
-      // 停机不是用户的 /cancel：只挂起。任务行保留 prompt 标记，由新进程按续接语义恢复；
-      // 遗留提问保持 pending（beginRecovery 重挂），因此这里不再 durably 取消它们。
+      // 停机不是用户的 /cancel：未终态任务挂起并保留 prompt 标记，供新进程按续接语义恢复；
+      // dispatch 已终态的 runtime worker 才执行受管 close，未确认回合保持可恢复的占用。
       runtime.suspended = true;
       runtime.closing = true;
       runtime.stopText?.();
@@ -2267,7 +2270,14 @@ class CoreService implements ChannelService {
         this.questions.rejectForTask(runtime.taskId, new Error("channel stopping"));
       }
       if (runtime.lease) {
-        if (
+        const task = this.store.getTask(runtime.taskId);
+        const terminal = task !== null
+          && (task.state === "completed" || task.state === "failed"
+            || task.state === "cancelled" || task.state === "interrupted");
+        if (terminal && "snapshot" in runtime.lease) {
+          const closed = await this.closeTerminalRuntimeTask(runtime);
+          if (!closed && "detach" in runtime.lease) await runtime.lease.detach().catch(() => {});
+        } else if (
           "detach" in runtime.lease
           && !runtime.cancelRequested
           && (runtime.stopCause === null || runtime.workAfterStop)
@@ -2277,6 +2287,7 @@ class CoreService implements ChannelService {
           await runtime.lease.close().catch(() => false);
         }
       }
+
     }
     for (const runtime of this.reviewRuntimes.values()) {
       await runtime.lease?.close().catch(() => false);
@@ -7199,6 +7210,20 @@ class CoreService implements ChannelService {
     this.threadTaskNotices.set(taskId, delivery);
     return delivery;
   }
+  private isPrReviewAutoWakeTask(task: TaskRecord): boolean {
+    if (task.channelType !== 5 || !task.messageId.startsWith("watch:event:")) return false;
+    const identity = task.messageId.slice("watch:event:".length);
+    const separator = identity.indexOf(":");
+    if (separator < 1 || separator === identity.length - 1) return false;
+    const watchId = identity.slice(0, separator);
+    const eventId = identity.slice(separator + 1);
+    const target: ChatTarget = { channelId: task.channelId, channelType: 5 };
+    const watch = this.sourceWatchCoordinator.get(target, watchId);
+    if (watch?.spec.purpose !== "pr-review" || watch.spec.mode !== "auto") return false;
+    const event = this.sourceWatchCoordinator.events(target, watchId).find(candidate => candidate.id === eventId);
+    return event?.wakeTaskId === task.id && event.wakeStatus === "dispatched";
+  }
+
 
   /**
    * Gate denials are persisted as consumed: a later policy change, restart or late permission
@@ -7215,7 +7240,7 @@ class CoreService implements ChannelService {
     if (
       task === null
       || task.channelType !== 5
-      || (!task.messageId.startsWith("dispatch:") && !task.messageId.startsWith("loop:"))
+      || (!task.messageId.startsWith("dispatch:") && !task.messageId.startsWith("loop:") && !this.isPrReviewAutoWakeTask(task))
       || task.relaySuppressed
       || (
         task.state !== "completed"
@@ -7278,7 +7303,7 @@ class CoreService implements ChannelService {
         && this.bot?.uid === botUid
         && this.store.getOwnerId(botUid)?.trim() === ownerId
         && currentTask !== null
-        && (currentTask.messageId.startsWith("dispatch:") || currentTask.messageId.startsWith("loop:"))
+        && (currentTask.messageId.startsWith("dispatch:") || currentTask.messageId.startsWith("loop:") || this.isPrReviewAutoWakeTask(currentTask))
         && !currentTask.relaySuppressed
         && currentTask.state === task.state
         && this.store.isThreadTaskEventPending(task.id)
@@ -9785,7 +9810,7 @@ class CoreService implements ChannelService {
         ? "当前聊天没有已登记的 watch。"
         : records.map(record => "target" in record
           ? `${record.id} · ${record.state} · ${record.checks}/${record.maxChecks} checks · 截止 ${new Date(record.deadlineAt).toISOString()} · wake=${record.wakeStatus}`
-          : `${record.id} · ${record.state} · ${record.resource} · ${record.wakeUsed}/${record.wakeBudget} follow-ups · 截止 ${new Date(record.deadlineAt).toISOString()} · 未处理事件=${record.unresolvedEvents}`,
+          : `${record.id} · ${record.purpose === "pr-review" ? `PR review/${record.mode}` : "source"} · ${record.state} · ${record.resource} · events=${record.eventTypes.join(",")} · source=${record.sourceUsed}/${record.sourceBudget} decisions=${record.decisionUsed}/${record.decisionBudget} · wakes=${record.mode === "observe" ? "不适用" : `${record.wakeUsed}/${record.wakeBudget}`} · gap=${record.gap ?? "none"} · 未处理事件=${record.unresolvedEvents} · 截止 ${new Date(record.deadlineAt).toISOString()}`,
         ).join("\n");
       await this.outbox.enqueueText(target, `当前聊天 watch（最多显示 20 条）：\n${summary}`, null);
       return;
@@ -9800,7 +9825,7 @@ class CoreService implements ChannelService {
         ? "当前聊天没有可停止的 watch。"
         : records.map(record => "target" in record
           ? `${record.id} · ${record.state} · wake=${record.wakeStatus}${record.wakeTaskId === null ? "" : ` · task=${record.wakeTaskId}（已派发任务请用 /cancel 停止）`}`
-          : `${record.id} · ${record.state} · wake=${record.wakeUsed}/${record.spec.wakeBudget} · stop=${record.stopReason ?? "none"}`,
+          : `${record.id} · ${record.spec.purpose === "pr-review" ? `PR review/${record.spec.mode}` : "source"} · ${record.state} · wakes=${record.spec.mode === "observe" ? "不适用" : `${record.wakeUsed}/${record.spec.wakeBudget}`} · stop=${record.stopReason ?? "none"}`,
         ).join("\n");
       await this.outbox.enqueueText(target, summary, null);
       return;
@@ -9812,17 +9837,54 @@ class CoreService implements ChannelService {
     const id = parts[0]!;
     const source = this.sourceWatchCoordinator.get(target, id);
     if (source !== null) {
-      const events = this.store.listSourceWatchEvents(source.id, Number.POSITIVE_INFINITY).slice(-50);
+      const isPrReview = source.spec.purpose === "pr-review";
+      const events = this.sourceWatchCoordinator.events(target, id).slice(-50);
+      const clip = (value: string, maximum: number): string =>
+        value.length > maximum ? `${value.slice(0, maximum)}…[截断]` : value;
+      const snapshotFields = (value: unknown): Record<string, unknown> | null => {
+        if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+        const snapshot = value as Record<string, unknown>;
+        return { state: snapshot.state ?? null, merged: snapshot.merged ?? null };
+      };
+      const eventDetails = events.flatMap(event => {
+        const evidenceValue = isPrReview && event.type === "snapshot"
+          ? event.version === "baseline"
+            ? snapshotFields(event.body)
+            : {
+                previous: snapshotFields(event.body.previous),
+                current: snapshotFields(event.body.current),
+              }
+          : event.body;
+        const encodedEvidence = JSON.stringify(evidenceValue);
+        const probability = event.consumeDecision?.probability;
+        const decision = event.consumeState;
+        const task = event.taskResult;
+        const taskResult = task === null
+          ? "无（未派发或尚未关联任务）"
+          : `task=${task.taskId} state=${task.state} result=${JSON.stringify(clip(task.resultText ?? task.errorText ?? "尚无终态结果", 1_500))}`;
+        return [
+          `事件 ${event.identity}@${event.version} type=${event.type} observed=${new Date(event.observedAt).toISOString()} state=${event.state} consume=${decision} probability=${probability ?? "n/a"} end=${event.endState} wake=${event.wakeStatus} task=${event.wakeTaskId ?? "无"}${event.error === null ? "" : ` error=${event.error}`}`,
+          `证据=${clip(encodedEvidence, 1_600)}`,
+          `实际任务结果=${taskResult}`,
+        ];
+      });
       const detail = [
-        `watch ${source.id} · ${source.state}`,
+        `watch ${source.id} · ${source.state} · ${isPrReview ? `PR review/${source.spec.mode}` : "source"}`,
         `resource=${source.spec.resource}`,
-        `events=${source.spec.eventTypes.join(",")} consume=${source.spec.consumeCondition ?? "deterministic"} end=${source.spec.endCondition ?? "none"}`,
+        `taskScope=${source.spec.taskScope}`,
+        `coverage=${isPrReview ? "comment/review；仅 state/merged 净变化快照终止" : source.spec.eventTypes.join(",")}`,
         `created=${new Date(source.createdAt).toISOString()} deadline=${new Date(source.deadlineAt).toISOString()}`,
-        `source=${source.sourceUsed}/${source.spec.sourceBudget} decisions=${source.decisionUsed}/${source.spec.decisionBudget} wakes=${source.wakeUsed}/${source.spec.wakeBudget}`,
+        `budget source=${source.sourceUsed}/${source.spec.sourceBudget} decisions=${source.decisionUsed}/${source.spec.decisionBudget} wakes=${source.spec.mode === "observe" ? "不适用（observe 无 wake 预算）" : `${source.wakeUsed}/${source.spec.wakeBudget}`}`,
+        ...(isPrReview ? [
+          `Decisions=${JSON.stringify(source.spec.decisionProfile)}；发送字段=taskScope 相关性条件、event type/version/observedAt/body（最多 16 KiB UTF-8）；decisionConsent=${source.spec.decisionConsent}`,
+          "覆盖限制：不含 inline review comments 或 CI；分页尽力而为，延迟/删除/覆盖事件可能漏失。",
+          "共享 GitHub adapter 读取 title/headSha；PR-review 只按 state/merged 产生快照事件，忽略 title/headSha，且不向 Decisions 发送这两项。",
+          "切换风险：停止并创建新 watch 会建立新基线、不回放历史；间隔内事件可能漏失，绑定变化不会转投其他子区。",
+        ] : [
+          `events=${source.spec.eventTypes.join(",")} consume=${source.spec.consumeCondition ?? "deterministic"} end=${source.spec.endCondition ?? "none"}`,
+        ]),
         `failures=${source.failures} gap=${source.gap ?? "none"} latest=${source.latestError ?? "none"} stop=${source.stopReason ?? "none"}`,
-        ...events.map(event =>
-          `event ${event.identity}@${event.version} ${event.type} · consume=${event.consumeState} end=${event.endState} wake=${event.wakeStatus}${event.error === null ? "" : ` error=${event.error}`}`,
-        ),
+        ...eventDetails,
       ].join("\n");
       await this.outbox.enqueueText(target, detail, null);
       return;
@@ -11643,6 +11705,30 @@ class CoreService implements ChannelService {
     const ownerId = this.store.getOwnerId(botUid)?.trim();
     return ownerId !== undefined && ownerId.length > 0 && target.channelId === ownerId;
   }
+  private async captureSourceWatchBinding(target: ChatTarget) {
+    const botUid = this.bot?.uid;
+    if (!botUid || target.channelType !== 5) return null;
+    const binding = this.store.getBinding(botUid, target);
+    if (!binding) return null;
+    const workspace = this.store.getThreadWorkspace(botUid, target);
+    if (workspace && (workspace.status !== "ready" || !(await threadWorkspaceIsAvailable(workspace)))) return null;
+    return {
+      sessionId: binding.sessionId,
+      sessionFile: binding.sessionFile,
+      cwd: binding.cwd,
+      sessionSwitchedAt: binding.sessionSwitchedAt ?? null,
+      workspace: workspace
+        ? {
+            layout: workspace.layout,
+            workspaceRoot: workspace.workspaceRoot ?? null,
+            entryPath: workspace.entryPath,
+            projects: workspace.projects
+              .map(({ name, repo, path, branch }) => ({ name, repo, path, branch }))
+              .sort((left, right) => left.name.localeCompare(right.name) || left.repo.localeCompare(right.repo)),
+          }
+        : null,
+    };
+  }
 
 
   private cancelQueuedWatchWakes(records: readonly WatchRecord[], reason: string): void {
@@ -11700,7 +11786,7 @@ class CoreService implements ChannelService {
         if (legacy) return legacy;
         const source = this.sourceWatchCoordinator.get(target, id);
         return source
-          ? { ...source, events: this.store.listSourceWatchEvents(source.id, Number.POSITIVE_INFINITY).slice(-50) }
+          ? { ...source, events: this.sourceWatchCoordinator.events(target, id).slice(-50) }
           : null;
       },
       stopWatch: (target: ChatTarget, id: string | "all") => this.stopChatWatches(target, id),
@@ -11775,6 +11861,10 @@ class CoreService implements ChannelService {
   ): Promise<string | null> {
     const botUid = this.bot?.uid;
     const target: ChatTarget = { channelType: record.channelType, channelId: record.channelId };
+    if (record.spec.purpose === "pr-review" && !(await this.sourceWatchCoordinator.bindingMatches(record))) {
+      this.store.holdSourceWakeForBindingChange(_event.id, null, Date.now(), true);
+      return null;
+    }
     if (
       botUid === undefined
       || this.stopping
@@ -11814,6 +11904,16 @@ class CoreService implements ChannelService {
     );
     if (this.stopping) return null;
     const task = this.store.getTaskByMessageId(botUid, target, messageId);
+    if (
+      task !== null &&
+      record.spec.purpose === "pr-review" &&
+      !(await this.sourceWatchCoordinator.bindingMatches(record)) &&
+      await this.sourceWatchCoordinator.holdWakeForBindingChange(target, messageId, task.id)
+    ) {
+      if (task.state === "queued") this.scheduler.takeWaitingReceipt(task.id);
+      this.outbox.releaseIfIdle(task.id);
+      return null;
+    }
     if (task === null || (task.state !== "queued" && task.state !== "running")) return null;
     if (!this.store.markSourceWakeTask(_event.id, task.id, Date.now())) {
       if (task.state === "queued") {
@@ -13253,6 +13353,105 @@ class CoreService implements ChannelService {
     }
   }
 
+  private async recoverTerminalRuntimeWorkers(botUid: string): Promise<void> {
+    const fleet = this.agentRuntimeFleet;
+    if (fleet === undefined) return;
+    for (const [taskId, snapshots] of this.runtimeWorkersByTask) {
+      const task = this.store.getTask(taskId);
+      if (task === null
+        || task.botUid !== botUid
+        || (task.state !== "completed" && task.state !== "failed"
+          && task.state !== "cancelled" && task.state !== "interrupted")
+        || this.store.hasUnconfirmedTaskPrompt(taskId)
+        || this.store.listTaskQuestions(taskId).some(question => question.settledAt === null)) continue;
+      const ledger = this.store.getWorkerLedgerForTask(taskId);
+      if (ledger === null || ledger.state !== "running") continue;
+      const binding = this.store.getBinding(botUid, taskTarget(task));
+      if (binding === null || binding.sessionId !== task.sessionId
+        || binding.sessionFile === null || binding.cwd !== task.cwd) continue;
+
+      const runIds = new Set(snapshots.map(snapshot => snapshot.runId));
+      if (snapshots.length === 0 || runIds.size !== snapshots.length
+        || snapshots.some(snapshot => snapshot.botUid !== botUid
+          || snapshot.taskId !== taskId
+          || (snapshot.stage !== "omp-ready"
+            && snapshot.stage !== "exited-confirmed"
+            && snapshot.stage !== "not-spawned"))) continue;
+      const live = snapshots.filter(snapshot => snapshot.stage === "omp-ready");
+      if (live.length !== 1) continue;
+      const snapshot = live[0]!;
+      const process = snapshot.process;
+      const dispatch = snapshot.dispatches.find(candidate =>
+        candidate.dispatchId === task.id
+        && (candidate.state === "completed" || candidate.state === "failed")
+      );
+      const runtimeMatches = ledger.runtimeId === null
+        || ledger.runtimeId === snapshot.runtimeId
+        || fleet.sameRuntimeDomain(ledger.runtimeId, snapshot.runtimeId);
+      if (process === null
+        || snapshot.activeDispatchId !== null
+        || snapshot.sessionId !== task.sessionId
+        || snapshot.sessionFile !== binding.sessionFile
+        || process.cwd !== task.cwd
+        || ledger.botUid !== botUid
+        || ledger.sessionId !== snapshot.sessionId
+        || ledger.sessionFile !== snapshot.sessionFile
+        || ledger.pid !== process.pid
+        || ledger.pgid !== process.pgid
+        || ledger.identity !== process.identity
+        || ledger.cwd !== process.cwd
+        || ledger.moveTargetCwd !== null
+        || !runtimeMatches
+        || snapshot.dispatches.some(candidate =>
+          candidate.state !== "completed" && candidate.state !== "failed")
+        || (snapshot.dispatches.length > 0 && dispatch === undefined)) continue;
+
+      const priorReceipt = this.store.getTaskSettlementReceipt(botUid, taskId);
+      if (priorReceipt !== null) {
+        const settledBy = priorReceipt.settledBy;
+        if (priorReceipt.runs.length > 0
+          || (settledBy === null
+            ? snapshot.dispatches.length > 0
+            : settledBy.runId !== snapshot.runId
+              || settledBy.dispatchId !== dispatch?.dispatchId
+              || (settledBy.runtimeId !== snapshot.runtimeId
+                && !fleet.sameRuntimeDomain(settledBy.runtimeId, snapshot.runtimeId)))) continue;
+      }
+
+      if (!await this.stopRuntimeSnapshot(task, snapshot)) {
+        this.blockedDirectories.add(task.cwd);
+        continue;
+      }
+      const refreshed: AgentRuntimeWorkerSnapshot[] = [];
+      try {
+        for (const runtime of fleet.all()) {
+          for (const candidate of await runtime.client.listWorkers()) {
+            if (candidate.botUid === botUid && candidate.taskId === taskId) refreshed.push(candidate);
+          }
+        }
+      } catch {
+        this.blockedDirectories.add(task.cwd);
+        continue;
+      }
+      this.runtimeWorkersByTask.set(taskId, refreshed);
+      const released = await this.releaseSettledRuntimeTaskClaims(
+        task.botUid,
+        task.id,
+        [{
+          runtimeId: snapshot.runtimeId,
+          runId: snapshot.runId,
+          process,
+        }],
+        refreshed,
+      );
+      if (!released) {
+        this.blockedDirectories.add(task.cwd);
+        continue;
+      }
+      this.unknownDispatchScopes.delete(taskId);
+    }
+  }
+
   private async releaseSettledRuntimeTaskClaims(
     botUid: string,
     taskId: string,
@@ -13605,6 +13804,122 @@ class CoreService implements ChannelService {
     if (!fleet.isTaskReceiptSettled(receipt)) return false;
     return this.store.markTaskSettlementReceiptReleased(taskId, resultHash);
   }
+  private async readCurrentRuntimeWorkerSnapshot(
+    expected: AgentRuntimeWorkerSnapshot,
+  ): Promise<AgentRuntimeWorkerSnapshot | undefined> {
+    const fleet = this.agentRuntimeFleet;
+    const domain = fleet?.byRuntimeId(expected.runtimeId);
+    if (fleet === undefined || domain === undefined) return undefined;
+    try {
+      const matches = (await domain.client.listWorkers()).filter(snapshot =>
+        this.sameRuntimeWorkerSnapshot(expected, snapshot));
+      return matches.length === 1 ? matches[0] : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private sameRuntimeWorkerSnapshot(
+    expected: AgentRuntimeWorkerSnapshot,
+    observed: AgentRuntimeWorkerSnapshot,
+  ): boolean {
+    const fleet = this.agentRuntimeFleet;
+    const processMatches = expected.process === null
+      ? observed.process === null
+      : observed.process !== null
+        && expected.process.pid === observed.process.pid
+        && expected.process.pgid === observed.process.pgid
+        && expected.process.identity === observed.process.identity
+        && expected.process.cwd === observed.process.cwd;
+    return (expected.runtimeId === observed.runtimeId
+      || (fleet !== undefined && fleet.sameRuntimeDomain(expected.runtimeId, observed.runtimeId)))
+      && expected.botUid === observed.botUid
+      && expected.taskId === observed.taskId
+      && expected.runId === observed.runId
+      && expected.sessionId === observed.sessionId
+      && expected.sessionFile === observed.sessionFile
+      && processMatches;
+  }
+
+  private runtimeDispatchesSettled(snapshot: AgentRuntimeWorkerSnapshot): boolean {
+    return (snapshot.stage === "omp-ready" || snapshot.stage === "exited-confirmed")
+      && snapshot.activeDispatchId === null
+      && snapshot.dispatches.every(dispatch =>
+        dispatch.state === "completed" || dispatch.state === "failed");
+  }
+
+  private closeTerminalRuntimeTask(runtime: RuntimeTask): Promise<boolean> {
+    if (runtime.terminalRuntimeSettlement !== undefined) return runtime.terminalRuntimeSettlement;
+    const pending = this.closeTerminalRuntimeTaskOnce(runtime).catch(() => {
+      this.blockedDirectories.add(runtime.cwd);
+      return false;
+    });
+    runtime.terminalRuntimeSettlement = pending;
+    return pending;
+  }
+
+  private async closeTerminalRuntimeTaskOnce(runtime: RuntimeTask): Promise<boolean> {
+    const task = this.store.getTask(runtime.taskId);
+    const lease = runtime.lease;
+    if (task === null
+      || (task.state !== "completed" && task.state !== "failed"
+        && task.state !== "cancelled" && task.state !== "interrupted")
+      || lease === undefined || !("snapshot" in lease)) {
+      this.blockedDirectories.add(runtime.cwd);
+      return false;
+    }
+    if (runtime.btwOperations.size > 0) await Promise.allSettled([...runtime.btwOperations]);
+    const leaseSnapshot = lease.snapshot;
+    const claim = runtime.sessionClaim;
+    const fleet = this.agentRuntimeFleet;
+    if (claim === undefined
+      || fleet === undefined
+      || !fleet.sameRuntimeDomain(claim.runtimeId, leaseSnapshot.runtimeId)
+      || claim.runId !== leaseSnapshot.runId
+      || leaseSnapshot.botUid !== task.botUid
+      || leaseSnapshot.taskId !== task.id
+      || leaseSnapshot.sessionId !== task.sessionId) {
+      this.blockedDirectories.add(task.cwd);
+      return false;
+    }
+    const snapshot = await this.readCurrentRuntimeWorkerSnapshot(leaseSnapshot);
+    if (snapshot === undefined || !this.sameRuntimeWorkerSnapshot(leaseSnapshot, snapshot)) {
+      this.blockedDirectories.add(task.cwd);
+      return false;
+    }
+    const process = snapshot.process;
+    if (!this.runtimeDispatchesSettled(snapshot) || process === null || process.cwd !== task.cwd) {
+      this.blockedDirectories.add(task.cwd);
+      return false;
+    }
+    const stopped = await lease.close().catch(() => false);
+    runtime.runtimeWorkerExitConfirmed = stopped;
+    if (!stopped) {
+      this.blockedDirectories.add(task.cwd);
+      return false;
+    }
+    const settlementDispatch = runtime.runtimeDispatchId === undefined
+      ? undefined
+      : {
+        runtimeId: claim.runtimeId,
+        runId: claim.runId,
+        dispatchId: runtime.runtimeDispatchId,
+      };
+    const released = await this.releaseSettledRuntimeTaskClaims(
+      task.botUid,
+      task.id,
+      [{ runtimeId: claim.runtimeId, runId: claim.runId, process }],
+      undefined,
+      settlementDispatch,
+    );
+    if (!released) {
+      this.blockedDirectories.add(task.cwd);
+      return false;
+    }
+    delete runtime.sessionClaim;
+    return true;
+  }
+
 
   private async stopUniqueRuntimeWorker(
     task: TaskRecord,
@@ -13955,6 +14270,15 @@ class CoreService implements ChannelService {
     }
     const isWatchWakeTask = persistedTask.messageId.startsWith(WATCH_WAKE_PREFIX);
     const isSourceWatchWakeTask = persistedTask.messageId.startsWith("watch:event:");
+    if (
+      isSourceWatchWakeTask &&
+      await this.sourceWatchCoordinator.holdWakeForBindingChange(target, persistedTask.messageId, taskId)
+    ) {
+      this.scheduler.takeWaitingReceipt(taskId);
+      this.typingLeases.release(target, `task:${taskId}`);
+      this.outbox.releaseIfIdle(taskId);
+      return;
+    }
     const tanOperationId = persistedTask.messageId.startsWith("dispatch:tan:")
       ? persistedTask.messageId.slice("dispatch:tan:".length)
       : null;
@@ -14143,6 +14467,12 @@ class CoreService implements ChannelService {
       discardStopIntent: () => this.store.clearTaskStopIntent(taskId),
     });
     let contextInjection: ContextInjection | undefined;
+    const persistedHotDispatchCount = isHotRuntimeTask
+      ? this.hotTaskSnapshots.get(taskId)?.dispatches.length ?? 0
+      : 0;
+    const resumeExistingHotTurn = isHotRuntimeTask
+      && (persistedHotDispatchCount > 0
+        || (goalTask === null && this.store.isTaskResuming(taskId)));
     let startupPhase: TaskStartupPhase = "context";
     let runtimeOutcomeUnknown = false;
     let runtimeSettlementConfirmed = false;
@@ -14164,7 +14494,7 @@ class CoreService implements ChannelService {
       });
       const contextLoad = turnContext.load(task.sessionId, AbortSignal.any([
         this.shutdownController.signal, runtime.cancelController.signal,
-      ]));
+      ]), resumeExistingHotTurn);
       runtime.turnContextLoad = contextLoad;
       const waiter = this.referenceContextWaiters.get(taskId);
       if (waiter) void contextLoad.then(waiter.resolve, waiter.reject);
@@ -14500,10 +14830,13 @@ class CoreService implements ChannelService {
           throw new TaskStartupError("session-invalid", "初始绑定已变化，拒绝发布新的会话身份。");
         }
       }
-      // 续接不重放原文、也不重灌历史快照：原回合的上下文与会话消息都在会话里；群/子区说明
-      // 的注入事务照常发布——会话侧车正是为「原生续跑回合」准备的（`context` 钩子补灌），
-      // 上一进程未结算的 pending 事务在这里被接手，成功的续跑回合照常提交。
-      contextInjection = await turnContext.prepare(verified.sessionId, agentContext);
+      // A hot recovery must not replace its published turn before dispatch identity is resolved.
+      if (resumeExistingHotTurn) {
+        await turnContext.resumeExistingTurn(verified.sessionId);
+        contextInjection = undefined;
+      } else {
+        contextInjection = await turnContext.prepare(verified.sessionId, agentContext);
+      }
       const historyTurn = goalTask || resuming || isTanDispatch
         ? null
         : await this.history.prepareTurn(task, target, verified.sessionId);
@@ -14766,17 +15099,17 @@ class CoreService implements ChannelService {
           if (dispatchTask === null || dispatchTask.state !== "running") return;
           if (await this.cancelEndedLoopTaskBeforeDispatch(taskId, target)) return;
           if (isSourceWatchWakeTask) {
-            if (!this.sourceWatchCoordinator.markWakeDispatched(
+            if (!(await this.sourceWatchCoordinator.markWakeDispatched(
               target,
               persistedTask.messageId,
               taskId,
               verified.sessionId,
-            )) {
+            ))) {
               this.store.markCancelled(taskId, "source watch wake was revoked before prompt dispatch");
               progress.finish("cancelled");
               return;
             }
-          } else {
+          }
           if (!isSourceWatchWakeTask && !isHotRuntimeTask) {
             this.store.markTaskPromptStarted(taskId, verified.sessionId);
           }
@@ -14799,7 +15132,6 @@ class CoreService implements ChannelService {
           } else {
             await worker.prompt(normalizedPrompt, consumeEvent, promptContext);
           }
-        }
         }
       } finally {
         runtime.promptInFlight = false;
@@ -15115,8 +15447,18 @@ class CoreService implements ChannelService {
           }
         }
       }
+      const terminalState = this.store.getTask(taskId)?.state;
+      const taskSettled = terminalState === "completed" || terminalState === "failed"
+        || terminalState === "cancelled" || terminalState === "interrupted";
+      const terminalTrackedRuntime = taskSettled && runtime.lease !== undefined
+        && "snapshot" in runtime.lease;
       if (runtime.lease) {
-        if (
+        if (terminalTrackedRuntime) {
+          runtimeSettlementConfirmed = await this.closeTerminalRuntimeTask(runtime);
+          if (!runtimeSettlementConfirmed && "detach" in runtime.lease) {
+            await runtime.lease.detach().catch(() => {});
+          }
+        } else if (
           "detach" in runtime.lease
           && (runtime.cancelRequested
             || ((runtime.stopCause === null || runtime.workAfterStop)
@@ -15127,9 +15469,6 @@ class CoreService implements ChannelService {
           runtime.runtimeWorkerExitConfirmed = await runtime.lease.close().catch(() => false);
         }
       }
-      const terminalState = this.store.getTask(taskId)?.state;
-      const taskSettled = terminalState === "completed" || terminalState === "failed"
-        || terminalState === "cancelled" || terminalState === "interrupted";
       const settlementDispatch = runtime.sessionClaim !== undefined && runtimeDispatchId !== undefined
         ? {
           runtimeId: runtime.sessionClaim.runtimeId,
@@ -15138,7 +15477,8 @@ class CoreService implements ChannelService {
         }
         : undefined;
       if (runtime.sessionClaim !== undefined && runtime.runtimeWorkerExitConfirmed === true && taskSettled
-        && !runtimeOutcomeUnknown && !runtime.suspended && !this.stopping
+        && runtime.terminalRuntimeSettlement === undefined && !runtimeOutcomeUnknown
+        && !runtime.suspended && !this.stopping
         && !this.shutdownController.signal.aborted) {
         const released = await this.releaseSettledRuntimeTaskClaims(
           this.bot!.uid,
@@ -15157,6 +15497,7 @@ class CoreService implements ChannelService {
           runtimeSettlementConfirmed = true;
         } else this.blockedDirectories.add(runtime.cwd);
       }
+
       this.outbox.releaseIfIdle(taskId);
       // Deregister before a creator-chat notice so a shared directory does not queue behind this run.
       this.discovery.releaseTask(taskId);

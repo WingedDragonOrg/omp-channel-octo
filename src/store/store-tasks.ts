@@ -404,7 +404,21 @@ export function setTaskFinalResultText(db: Database, taskId: string, text: strin
     `UPDATE tasks SET final_result_text = ?
      WHERE id = ? AND state IN ('queued', 'started')
        AND channel_type = 5 AND relay_suppressed = 0
-       AND (message_id LIKE 'dispatch:%' OR message_id LIKE 'loop:%')`,
+       AND (
+         message_id LIKE 'dispatch:%'
+         OR message_id LIKE 'loop:%'
+         OR EXISTS (
+           SELECT 1
+           FROM source_watch_events AS e
+           JOIN source_watches AS w ON w.id = e.watch_id AND w.bot_uid = tasks.bot_uid
+           WHERE e.wake_task_id = tasks.id
+             AND tasks.message_id = 'watch:event:' || w.id || ':' || e.id
+             AND e.wake_status = 'dispatched'
+             AND json_extract(w.spec_json, '$.purpose') = 'pr-review'
+             AND json_extract(w.spec_json, '$.mode') = 'auto'
+             AND tasks.prompt_started = 1
+         )
+       )`,
     [text, taskId],
   );
 }

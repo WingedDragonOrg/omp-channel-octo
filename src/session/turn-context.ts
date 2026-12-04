@@ -134,10 +134,25 @@ export class TurnContext {
   /**
    * 读取本回合的群说明快照；私聊只使用该门面发布会话作用域，不触碰群说明 API。
    */
-  async load(sessionId: string, signal: AbortSignal): Promise<GroupContext | null> {
+  async load(
+    sessionId: string,
+    signal: AbortSignal,
+    requireExistingSidecar = false,
+  ): Promise<GroupContext | null> {
     if (this.deps.target.channelType === 1) {
       this.snapshot = emptyGroupContext();
       this.hasSharedContext = false;
+      if (requireExistingSidecar) {
+        const sidecar = await readContextSidecar(contextSidecarPath(this.sidecarRoot(), sessionId));
+        if (
+          sidecar.botUid !== this.deps.botUid
+          || sidecar.sessionId !== sessionId
+          || !sameTarget(sidecar.target, this.deps.target)
+          || sidecar.turnId === undefined
+        ) {
+          throw new Error("私聊运行时恢复上下文 sidecar 身份不匹配");
+        }
+      }
       return null;
     }
     const path = contextSidecarPath(this.sidecarRoot(), sessionId);
@@ -156,6 +171,7 @@ export class TurnContext {
       if (!isContextSidecarObject(error) || error.code !== "ENOENT") throw error;
     }
     if (!cached) {
+      if (requireExistingSidecar) throw new Error("热运行时恢复缺少原上下文 sidecar");
       this.compactedContextReceipt = undefined;
       this.pendingCompaction = undefined;
       this.deps.store.clearContextLedger(this.deps.botUid, this.deps.target, sessionId);
@@ -295,6 +311,89 @@ export class TurnContext {
     this.sidecarPath = await writeContextSidecar(this.sidecarRoot(), sidecar);
     this.turnId = turnId;
     return injection;
+  }
+
+  /**
+   * Bind this context to a hot runtime recovery without publishing a new turn sidecar. The
+   * durable sidecar and ledger must still identify the same bot, chat, session, version, and
+   * attempt; otherwise recovery cannot safely finish the turn.
+   */
+  async resumeExistingTurn(sessionId: string): Promise<void> {
+    if (this.snapshot === null) throw new Error("已有运行时回合共享上下文尚未加载");
+    const sidecarPath = contextSidecarPath(this.sidecarRoot(), sessionId);
+    const sidecar = await readContextSidecar(sidecarPath);
+    if (
+      sidecar.botUid !== this.deps.botUid
+      || sidecar.sessionId !== sessionId
+      || !sameTarget(sidecar.target, this.deps.target)
+      || sidecar.turnId === undefined
+    ) {
+      throw new Error("已有运行时回合上下文身份不匹配");
+    }
+
+    if (this.hasSharedContext) {
+      const ledger = this.deps.store.getContextLedger(this.deps.botUid, this.deps.target, sessionId);
+      if (
+        !ledger
+        || ledger.botUid !== this.deps.botUid
+        || ledger.sessionId !== sessionId
+        || !sameTarget(ledger, this.deps.target)
+      ) {
+        throw new Error("已有运行时回合共享上下文台账缺失或身份不匹配");
+      }
+
+      const matchesSidecarAttempt = ledger.version === sidecar.snapshot.version
+        && ledger.attemptId === sidecar.attemptId;
+      const compacted = sidecar.compactedContext;
+      const matchesCommittedCompaction = ledger.phase === "committed"
+        && compacted !== undefined
+        && compacted.turnId === sidecar.turnId
+        && compacted.attemptId === sidecar.attemptId
+        && compacted.snapshot.version === ledger.version
+        && ledger.version >= sidecar.snapshot.version;
+      if (!matchesSidecarAttempt && !matchesCommittedCompaction) {
+        throw new Error("已有运行时回合共享上下文台账版本或 attempt 不匹配");
+      }
+
+      if (matchesSidecarAttempt && !matchesCommittedCompaction) {
+        if (ledger.phase === "pending") {
+          if (sidecar.marker.phase !== "pending" || sidecar.injectionDecision === "unchanged") {
+            throw new Error("已有运行时回合共享上下文 pending 状态不匹配");
+          }
+        } else if (sidecar.marker.phase === "committed") {
+          if (sidecar.injectionDecision !== "unchanged") {
+            throw new Error("已有运行时回合共享上下文 committed 状态不匹配");
+          }
+        } else if (
+          sidecar.injectionDecision === "unchanged"
+          || !sidecar.prepared
+          || !preparedReceiptMatches(sidecar, sidecar.prepared)
+        ) {
+          throw new Error("已有运行时回合已提交上下文缺少原 prepared receipt");
+        }
+      }
+      this.needsCommit = ledger.phase === "pending";
+      this.injection = sidecar.injectionDecision === "unchanged"
+        ? undefined
+        : {
+          snapshot: { ...sidecar.snapshot },
+          injectionDecision: sidecar.injectionDecision,
+          attemptId: sidecar.attemptId,
+          explanation: "复用原有上下文事务，不重写 sidecar。",
+        };
+    } else {
+      if (sidecar.injectionDecision !== "unchanged" || sidecar.marker.phase !== "committed") {
+        throw new Error("私聊运行时回合上下文状态不匹配");
+      }
+      this.needsCommit = false;
+      this.injection = undefined;
+    }
+
+    this.snapshot = normalizeGroupContext(sidecar.compactedContext?.snapshot ?? sidecar.snapshot);
+    this.compactedContextReceipt = sidecar.compactedContext;
+    this.pendingCompaction = sidecar.pendingCompaction;
+    this.sidecarPath = sidecarPath;
+    this.turnId = sidecar.turnId;
   }
 
   /** Replace only the current transient agent context; receipt writes live in a separate file. */

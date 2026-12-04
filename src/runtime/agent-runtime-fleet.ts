@@ -396,10 +396,10 @@ class AgentRuntimeFleetController implements AgentRuntimeFleet {
       if (manifest?.running) {
         throw new Error(`Agent runtime domain ${domain.buildIdentity} is running but cannot be connected`);
       }
-      if (domain.runtimePid !== undefined && domain.processIdentity !== undefined) {
+      if (domain.runtimePid !== undefined) {
         const process = await queryProcess(domain.runtimePid);
-        if (process?.identity === domain.processIdentity || (!process && processAlive(domain.runtimePid))) {
-          throw new Error(`Agent runtime domain ${domain.buildIdentity} still has a runtime process`);
+        if (process || processAlive(domain.runtimePid)) {
+          throw new Error(`Agent runtime domain ${domain.buildIdentity} still has a runtime process or its PID identity cannot be confirmed`);
         }
       }
       for (const worker of await readAgentRuntimeWorkerSnapshots(domain.ledgerPath, this.#options.botUid)) {
@@ -480,11 +480,10 @@ async function confirmsWorkerExit(snapshot: AgentRuntimeWorkerSnapshot): Promise
   if (snapshot.stage !== "exited-confirmed" || !snapshot.process) return false;
   const processInfo = snapshot.process;
   const current = await queryProcess(processInfo.pid).catch(() => undefined);
-  if (current?.identity === processInfo.identity || (!current && processAlive(processInfo.pid))) return false;
+  if (current || processAlive(processInfo.pid)) return false;
   const members = await queryProcessGroup(processInfo.pgid).catch(() => undefined);
   if (!members) return false;
-  if (members.length === 0) return true;
-  return members.some(member => member.pid === processInfo.pgid && member.identity !== processInfo.identity);
+  return members.length === 0;
 }
 
 function matchesSettledEvidence(

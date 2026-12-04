@@ -11,10 +11,12 @@ import {
   type AgentRuntimeSettledTaskReceipt,
 } from "../src/runtime/agent-runtime-fleet.ts";
 import { AgentRuntimeFleetStore, AgentRuntimeSessionBusyError } from "../src/runtime/agent-runtime-fleet-store.ts";
+import { queryProcess } from "../src/omp/process.ts";
 import type { AgentRuntimeWorkerSnapshot } from "../src/runtime/agent-runtime-protocol.ts";
 import { getAgentRuntimeBuildIdentity } from "../src/runtime/aot-runtime.ts";
 
 const fixturePath = resolve(import.meta.dir, "fixtures/omp-rpc-worker.ts");
+const timezoneFixturePath = resolve(import.meta.dir, "fixtures/agent-runtime-timezone.ts");
 const botUid = "agent-runtime-fleet-test-bot";
 
 function workerOptions(cwd: string, sessionFile?: string) {
@@ -102,6 +104,30 @@ async function processIsAlive(pid: number): Promise<boolean> {
     if ((error as NodeJS.ErrnoException).code === "EPERM") return true;
     throw error;
   }
+}
+
+async function queryProcessInTimeZone(
+  pid: number,
+  timeZone: string,
+): Promise<{ identity: string; pgid: number }> {
+  const child = Bun.spawn([
+    process.execPath,
+    timezoneFixturePath,
+    "query-process",
+    String(pid),
+  ], {
+    env: { ...process.env, TZ: timeZone },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [output, diagnostic, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  if (exitCode !== 0) throw new Error(`Process identity probe failed: ${diagnostic}`);
+  return JSON.parse(output) as { identity: string; pgid: number };
 }
 
 // Real detached runtime processes must be observed through the OS; fake timers cannot verify shutdown ordering.
@@ -597,6 +623,103 @@ describe("agent runtime fleet", () => {
         await waitForExit(runtimeHandle.pid).catch(() => {});
       }
       await rm(tempDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+  test("keeps a session claim when a live worker PID is observed with another timezone's identity", async () => {
+    const tempDir = await realpath(await mkdtemp(join(tmpdir(), "agent-runtime-tz-claim-test-")));
+    const stateDir = join(tempDir, "state");
+    const buildIdentity = getAgentRuntimeBuildIdentity();
+    const runtimePaths = agentRuntimeDomainPaths(stateDir, botUid, buildIdentity);
+    const taskId = "task-tz-identity";
+    const runId = "run-tz-identity";
+    const sessionId = "tz-session";
+    const sessionFile = join(tempDir, "tz-session.jsonl");
+    let fleet: AgentRuntimeFleet | undefined;
+    let store: AgentRuntimeFleetStore | undefined;
+    let sentinel: ReturnType<typeof Bun.spawn> | undefined;
+
+    try {
+      fleet = await ensureAgentRuntimeFleet({
+        ...launchOptions(stateDir, join(tempDir, "fixture.jsonl")),
+        startupTimeoutMs: 15_000,
+      });
+      const runtimeId = fleet.current.handle.runtimeId;
+      sentinel = Bun.spawn(["/bin/sleep", "30"], {
+        cwd: tempDir,
+        detached: true,
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      const currentProcess = await queryProcess(sentinel.pid);
+      if (!currentProcess) throw new Error("Could not verify the worker sentinel process");
+      const foreignProcess = (await Promise.all(["UTC", "Asia/Shanghai"].map(timeZone =>
+        queryProcessInTimeZone(sentinel!.pid, timeZone)
+      ))).find(snapshot => snapshot.identity !== currentProcess.identity);
+      if (!foreignProcess) throw new Error("Could not reproduce a timezone-formatted process identity mismatch");
+
+      const snapshot: AgentRuntimeWorkerSnapshot = {
+        botUid,
+        taskId,
+        runId,
+        runtimeId,
+        sessionId,
+        sessionFile,
+        process: {
+          pid: sentinel.pid,
+          pgid: currentProcess.pgid,
+          identity: foreignProcess.identity,
+          cwd: tempDir,
+        },
+        stage: "exited-confirmed",
+        activeDispatchId: null,
+        dispatches: [{ dispatchId: "dispatch-tz-identity", kind: "prompt", state: "completed", nextSeq: 1 }],
+      };
+      store = new AgentRuntimeFleetStore(runtimePaths.fleetStorePath);
+      store.importWorkerSnapshot(buildIdentity, snapshot);
+      Object.defineProperty(fleet.current.client, "listWorkers", {
+        configurable: true,
+        value: async () => [snapshot],
+      });
+      const receipt: AgentRuntimeSettledTaskReceipt = {
+        taskId,
+        terminalState: "completed",
+        resultHash: "a".repeat(64),
+        settledBy: { runtimeId, runId, dispatchId: "dispatch-tz-identity" },
+        ...emptySettlementEvidence(),
+        runs: [{
+          runtimeId,
+          runId,
+          stage: "exited-confirmed",
+          process: { pid: sentinel.pid, pgid: currentProcess.pgid, identity: foreignProcess.identity },
+          dispatches: [{ dispatchId: "dispatch-tz-identity", state: "completed" }],
+        }],
+      };
+
+      expect(await fleet.releaseSession({ runtimeId, taskId, runId, receipt })).toBe(false);
+      expect(await processIsAlive(sentinel.pid)).toBe(true);
+      expect(() => store!.claimSession({
+        runtimeId,
+        taskId: "task-tz-competitor",
+        runId: "run-tz-competitor",
+        sessionId,
+      }, buildIdentity)).toThrow(AgentRuntimeSessionBusyError);
+    } finally {
+      store?.close();
+      try {
+        if (fleet) {
+          const handle = fleet.current.handle;
+          await fleet.disconnect().catch(() => {});
+          await handle.shutdown().catch(() => {});
+          await waitForExit(handle.pid);
+        }
+      } finally {
+        if (sentinel) {
+          if (await processIsAlive(sentinel.pid)) sentinel.kill("SIGTERM");
+          await sentinel.exited.catch(() => -1);
+        }
+        await rm(tempDir, { recursive: true, force: true });
+      }
     }
   }, 30_000);
   test("adopts a live legacy domain, excludes the same session, fences cancellation across domains, and drains only after settlement", async () => {

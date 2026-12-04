@@ -95,6 +95,7 @@ type Scenario =
 	| "host-tool-retry-identical-null-id"
 	| "host-unknown"
 	| "host-cancel"
+	| "host-cancel-gated"
 	| "host-stop"
 	| "subagent-events"
 	| "agent-hub"
@@ -1145,15 +1146,22 @@ function emitHostToolCall(): void {
 		toolName,
 		arguments: toolArguments,
 	});
-	if (scenario === "host-cancel") {
-		setTimeout(() => {
+	if (scenario === "host-cancel" || scenario === "host-cancel-gated") {
+		const cancel = (): void => {
 			if (!pendingHostToolRequestId) return;
 			emit({
 				type: "host_tool_cancel",
 				id: "fixture-host-cancel-1",
 				targetId: pendingHostToolRequestId,
 			});
-		}, 20);
+		};
+		if (scenario === "host-cancel-gated") {
+			const logPath = flag("--fixture-log");
+			if (!logPath) throw new Error("host cancel fixture needs a log path");
+			void holdFixtureGate(`${logPath}.host-cancel`).then(cancel);
+		} else {
+			setTimeout(cancel, 20);
+		}
 	}
 }
 
@@ -2885,7 +2893,7 @@ async function handlePrompt(id: string | undefined, message: string): Promise<vo
 		emitHostToolRetryCalls();
 		return;
 	}
-	if (scenario === "host-tool" || scenario === "host-unknown" || scenario === "host-cancel" || scenario === "host-stop") {
+	if (scenario === "host-tool" || scenario === "host-unknown" || scenario === "host-cancel" || scenario === "host-cancel-gated" || scenario === "host-stop") {
 		emitHostToolCall();
 		return;
 	}

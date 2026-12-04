@@ -219,13 +219,25 @@ export function saveThreadTaskEvent(db: Database, event: ThreadTaskEventRecord):
 
 /**
  * Registers the durable notice for one terminal task. Called from the same transaction that
- * settles the task, so a crash after settlement cannot lose the notice. Only independent
- * dispatched and Loop tasks qualify; merge suppression and in-flight merge intent skip it.
+ * settles the task, so a crash after settlement cannot lose the notice. Independent dispatch,
+ * Loop, and explicitly dispatched PR-auto tasks qualify; merge suppression and merge intent skip it.
  */
 export function queueThreadTaskEvent(db: Database, taskId: string): void {
   const row = query(db,
     `SELECT t.bot_uid, t.channel_type, t.channel_id, t.message_id, t.relay_suppressed,
-            COALESCE(l.merge_pending, 0) AS merge_pending
+            t.prompt_started, COALESCE(l.merge_pending, 0) AS merge_pending,
+            COALESCE((
+              SELECT 1
+              FROM source_watch_events AS e
+              JOIN source_watches AS w ON w.id = e.watch_id AND w.bot_uid = t.bot_uid
+              WHERE e.wake_task_id = t.id
+                AND t.message_id = 'watch:event:' || w.id || ':' || e.id
+                AND e.wake_status = 'dispatched'
+                AND json_extract(w.spec_json, '$.purpose') = 'pr-review'
+                AND json_extract(w.spec_json, '$.mode') = 'auto'
+                AND t.prompt_started = 1
+              LIMIT 1
+            ), 0) AS pr_review_auto
      FROM tasks AS t
      LEFT JOIN thread_listens AS l
        ON l.bot_uid = t.bot_uid AND l.channel_id = t.channel_id
@@ -234,7 +246,8 @@ export function queueThreadTaskEvent(db: Database, taskId: string): void {
   )[0];
   if (row === undefined || asNumber(row.channel_type) !== 5) return;
   const messageId = asString(row.message_id);
-  if (!messageId.startsWith("dispatch:") && !messageId.startsWith("loop:")) return;
+  const prReviewAuto = asNumber(row.pr_review_auto) === 1;
+  if (!messageId.startsWith("dispatch:") && !messageId.startsWith("loop:") && !prReviewAuto) return;
   if (asNumber(row.relay_suppressed) !== 0 || asNumber(row.merge_pending) !== 0) return;
   saveThreadTaskEvent(db, {
     taskId,
