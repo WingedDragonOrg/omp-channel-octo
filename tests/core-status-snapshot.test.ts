@@ -57,6 +57,7 @@ interface ChatDetailsSnapshot extends ChatTarget {
     contextWindow: number | null;
     percent: number | null;
     model: string | null;
+    fastMode?: { enabled: boolean; active: boolean };
     observedAt: string | null;
     note: string;
   };
@@ -496,6 +497,7 @@ test("details snapshots retain thread-routed Loop tasks across workspace switche
     }));
     await promptStarted.promise;
     await waitForStatus(harness.service, DETAILS_THREAD, status => status.state === "running");
+    harness.workers.contextUsage.fastMode = { enabled: true, active: true };
 
     const snapshotApi = chatDetailsSnapshotApi(harness.service);
     const bindingBefore = store.getBinding(harness.bot.uid, DETAILS_THREAD);
@@ -518,6 +520,7 @@ test("details snapshots retain thread-routed Loop tasks across workspace switche
         usedTokens: 4_096,
         contextWindow: 8_192,
         percent: 50,
+        fastMode: { enabled: true, active: true },
       },
       references: { pr: [mainPr], mr: [mainMr] },
     });
@@ -682,6 +685,7 @@ test("details snapshots use an identity-matched persisted usage sample and retur
       references: { pr: [], mr: [] },
       tasks: [],
     });
+    expect(persisted.context.fastMode).toBeUndefined();
     expect(persisted.context.note).toMatch(/非实时|历史/u);
     expect(harness.workers.workers).toHaveLength(0);
 

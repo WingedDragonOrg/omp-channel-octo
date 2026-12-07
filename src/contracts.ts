@@ -635,6 +635,7 @@ export interface WorkerContextUsage {
   contextWindow: number | null;
   percent: number | null;
   model: string | null;
+  fastMode?: { enabled: boolean; active: boolean };
 }
 
 export interface HostToolRuntimeCallStarted {
@@ -1067,6 +1068,7 @@ export interface ChatDetailsSnapshot {
     contextWindow: number | null;
     percent: number | null;
     model: string | null;
+    fastMode?: { enabled: boolean; active: boolean };
     observedAt: string | null;
     note: string;
   };

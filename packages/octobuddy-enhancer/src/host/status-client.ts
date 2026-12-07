@@ -52,6 +52,7 @@ export interface ChatDetailsContext {
   contextWindow: number | null;
   percent: number | null;
   model: string | null;
+  fastMode?: { enabled: boolean; active: boolean };
   observedAt: string | null;
   note: string;
 }
@@ -394,6 +395,7 @@ function parseChatDetailsSnapshot(value: unknown, target: ChatTarget): ChatDetai
     contextWindow,
     percent,
     model,
+    fastMode,
     observedAt,
     note,
   } = context;
@@ -413,6 +415,7 @@ function parseChatDetailsSnapshot(value: unknown, target: ChatTarget): ChatDetai
       (typeof contextWindow !== "number" || !Number.isFinite(contextWindow) || contextWindow < 0)) ||
     (percent !== null && (typeof percent !== "number" || !Number.isFinite(percent) || percent < 0)) ||
     !nullableString(model) ||
+    (fastMode !== undefined && (!isRecord(fastMode) || typeof fastMode.enabled !== "boolean" || typeof fastMode.active !== "boolean")) ||
     (observedAt !== null && !isUtcIsoDateTime(observedAt)) ||
     typeof note !== "string" ||
     !Array.isArray(pr) || !pr.every((entry) => typeof entry === "string") ||
@@ -440,6 +443,7 @@ function parseChatDetailsSnapshot(value: unknown, target: ChatTarget): ChatDetai
       contextWindow: contextWindow as number | null,
       percent: percent as number | null,
       model: model as string | null,
+      ...(isRecord(fastMode) ? { fastMode: { enabled: fastMode.enabled as boolean, active: fastMode.active as boolean } } : {}),
       observedAt,
       note,
     },

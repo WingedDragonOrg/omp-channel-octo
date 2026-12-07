@@ -519,7 +519,8 @@ test("preserves the workspace URL supplied by the channel independently of the H
 test("queries authenticated chat details from environment configuration and preserves exact target data", async () => {
   const clientModule = await loadStatusClient();
   const target: ChatDetailsTarget = { channelType: 5, channelId: "group + 7____thread/42" };
-  const details = chatDetailsSnapshotFor(target);
+  const detailsWithFast = { ...chatDetailsSnapshotFor(target), context: { ...chatDetailsSnapshotFor(target).context, fastMode: { enabled: true, active: true } } };
+  const details = detailsWithFast;
   const requests: { method: string; pathname: string; channelType: string | null; channelId: string | null; authorization: string | null }[] = [];
 
   await withTempDirectory(async (directory) => {

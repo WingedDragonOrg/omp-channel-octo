@@ -48,6 +48,7 @@ type ChatDetails = {
     contextWindow: number | null;
     percent: number | null;
     model: string | null;
+    fastMode?: { enabled: boolean; active: boolean };
     observedAt: string | null;
     note: string;
   };
@@ -478,6 +479,27 @@ test("the real content script displays the active chat snapshot from the page id
     expect(await panelText(page)).toMatch(/运行中|running/i);
   });
 }, 15_000);
+
+test("status panel shows live fast state and never treats historical or missing data as current", async () => {
+  for (const [fastMode, source, expected] of [
+    [{ enabled: true, active: true }, "live", "OMP 判断生效"],
+    [{ enabled: false, active: false }, "live", "已关闭"],
+    [{ enabled: true, active: false }, "live", "已开启，未生效"],
+    [undefined, "live", "未知"],
+    [{ enabled: true, active: true }, "persisted", "未知"],
+  ] as const) {
+    await withChatPanelPage(async ({ page, resolveChatStatus, waitForDetailsCount, resolveChatDetails }) => {
+      await openPanel(page);
+      await announceChat(page, threadTarget);
+      expect(await resolveChatStatus(0, onlineChatStatus(initialChat))).toBe(true);
+      expect(await waitForDetailsCount(1)).toBeGreaterThanOrEqual(1);
+      const context = { ...fullChatDetails.context, source, ...(fastMode === undefined ? {} : { fastMode }) };
+      expect(await resolveChatDetails(0, { state: "online", snapshot: { ...fullChatDetails, context } })).toBe(true);
+      await page.locator(chatPanelRegion).getByText(expected, { exact: true }).waitFor({ state: "visible" });
+      expect(await panelText(page)).toContain("下次启动模型策略");
+    });
+  }
+}, 30_000);
 
 test("opens the current shared working directory in Zed from a trusted click", async () => {
   await withChatPanelPage(async ({ page, resolveChatStatus, zedRequests }) => {

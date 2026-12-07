@@ -601,7 +601,7 @@
   }
 
   async function refreshChatDetails() {
-    if (disposed || !expanded || activeTab === "status" || activeTab === "agent-hub") return;
+    if (disposed || !expanded || activeTab === "agent-hub") return;
     if (currentStatus?.state !== "online") {
       clearChatDetails();
       return;
@@ -754,7 +754,7 @@
     if (currentStatus?.state === "online") {
       void refreshChatStatus();
       if (expanded && activeTab === "agent-hub") void refreshAgentHub();
-      else if (expanded && activeTab !== "status") void refreshChatDetails();
+      else if (expanded) void refreshChatDetails();
     }
   }
 
@@ -821,7 +821,11 @@
     const channelLabel = snapshot.channelType === 1 ? "私聊" : snapshot.channelType === 2 ? "群聊" : "话题";
     appendRow("状态目标", `${channelLabel} ${snapshot.channelId}`);
     appendRow("执行状态", CHAT_STATUS_LABELS[snapshot.state]);
-    appendRow("模型", snapshot.model ?? "由 OMP 自动选择");
+    appendRow("下次启动模型策略", snapshot.model ?? "由 OMP 自动选择");
+    const context = detailsSnapshot()?.context;
+    const fast = context?.source === "live" && !context.stale ? context.fastMode : undefined;
+    appendRow("Fast 模式", !fast ? "未知" : fast.active ? "OMP 判断生效" : fast.enabled ? "已开启，未生效" : "已关闭");
+    if (fast && context.observedAt) appendRow("Fast 采样时间", formatTimestamp(context.observedAt));
     if (snapshot.cwd && snapshot.zedWorkspaceUrl) {
       const row = document.createElement("div");
       row.setAttribute("data-octobuddy-channel-status-row", "");
@@ -1291,8 +1295,7 @@
       positionPanel();
     }
     if (key === "agent-hub") void refreshAgentHub();
-    else if (key !== "status"
-      && (previousTab === "status" || !chatDetailsResult || chatDetailsResult.state !== "online")) {
+    else if (key === "status" || previousTab === "status" || !chatDetailsResult || chatDetailsResult.state !== "online") {
       void refreshChatDetails();
     }
   }
@@ -1426,7 +1429,7 @@
         lastSuccess = currentStatus.snapshot;
         void refreshChatStatus();
         if (expanded && activeTab === "agent-hub") void refreshAgentHub();
-        else if (expanded && activeTab !== "status") void refreshChatDetails();
+        else if (expanded) void refreshChatDetails();
       } else {
         if (currentStatus.state === "invalid" || currentStatus.state === "unconfigured") {
           lastSuccess = undefined;

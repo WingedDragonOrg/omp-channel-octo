@@ -551,6 +551,7 @@ describe("OMP RPC worker", () => {
 				contextWindow: 8_192,
 				percent: 50,
 				model: "fixture/default:xhigh",
+				fastMode: { enabled: false, active: false },
 			});
 			expect(promptSettled).toBe(false);
 			const entries = await readLog(harness.logPath);
@@ -573,6 +574,7 @@ describe("OMP RPC worker", () => {
 				contextWindow: 8_192,
 				percent: null,
 				model: "fixture/default:xhigh",
+				fastMode: { enabled: false, active: false },
 			});
 		});
 	});
@@ -586,9 +588,19 @@ describe("OMP RPC worker", () => {
 				contextWindow: 8_192,
 				percent: null,
 				model: "fixture/default:xhigh",
+				fastMode: { enabled: false, active: false },
 			});
 		});
 	});
+	test("reports fast state only when the live OMP state supplies both fields", async () => {
+		await withHarness("fast-on", async harness => {
+			expect((await harness.worker.contextUsage()).fastMode).toEqual({ enabled: true, active: true });
+		});
+		await withHarness("fast-unavailable", async harness => {
+			expect((await harness.worker.contextUsage()).fastMode).toBeUndefined();
+		});
+	});
+
 
 	test("keeps --model together with --resume so a resumed turn keeps the chat's model", async () => {
 		await withHarness(

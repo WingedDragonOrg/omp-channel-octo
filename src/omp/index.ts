@@ -628,6 +628,9 @@ class RpcWorker implements OmpWorker {
 			contextWindow,
 			percent,
 			model,
+			...(typeof state.fastModeEnabled === "boolean" && typeof state.fastModeActive === "boolean"
+				? { fastMode: { enabled: state.fastModeEnabled, active: state.fastModeActive } }
+				: {}),
 		};
 	}
 	/** Reads the live session's in-memory subagent roster without prompting or starting another worker. */

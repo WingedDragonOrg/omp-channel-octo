@@ -106,6 +106,8 @@ type Scenario =
 	| "research-higher"
 	| "no-models"
 	| "context-partial"
+	| "fast-on"
+	| "fast-unavailable"
 	| "model-window-only"
 	| "ratchet-ask"
 	| "ratchet-revise-notify"
@@ -3465,8 +3467,10 @@ function handleCommand(command: Frame): void {
 			sessionFile,
 			sessionId,
 			autoCompactionEnabled: true,
-			fastModeEnabled: false,
-			fastModeActive: false,
+			...(scenario === "fast-unavailable" ? {} : {
+				fastModeEnabled: scenario === "fast-on",
+				fastModeActive: scenario === "fast-on",
+			}),
 			tokensPerSecond: null,
 			contextUsage: scenario === "model-window-only"
 				? {}
