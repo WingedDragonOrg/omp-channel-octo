@@ -3,6 +3,7 @@ import type { ChannelStore } from "../store/index.ts";
 import { LoopThreadBindings } from "./thread-bindings.ts";
 import { renderLoopInput } from "./render.ts";
 import type { LoopBinding, LoopInput, LoopReadPort, LoopTaskKey, LoopTaskRoute, LoopTaskRouteEnding } from "./types.ts";
+import type { LoopJudge } from "./decision.ts";
 
 const SCAN_INTERVAL_MS = 60_000;
 
@@ -12,6 +13,7 @@ export interface LoopControllerOptions {
   readonly store: ChannelStore;
   readonly read: LoopReadPort;
   readonly botUid: string;
+  readonly judge?: LoopJudge;
   readonly validateTarget: (binding: LoopBinding, target: ChatTarget, signal: AbortSignal) => Promise<void>;
   readonly deliver: (
     input: LoopInput,
@@ -52,6 +54,27 @@ function sameBinding(left: LoopBinding | null, right: LoopBinding | null): boole
 
 function bindingKey(binding: LoopBinding): string {
   return `${binding.botUid}:${binding.groupId}:${binding.workspaceId}`;
+}
+
+function sameLoopInputEvidence(left: LoopInput, right: LoopInput): boolean {
+  return left.id === right.id
+    && left.botUid === right.botUid
+    && left.groupId === right.groupId
+    && left.workspaceId === right.workspaceId
+    && left.bindingVersion === right.bindingVersion
+    && left.kind === right.kind
+    && left.taskId === right.taskId
+    && JSON.stringify(left.tasks) === JSON.stringify(right.tasks)
+    && JSON.stringify(left.previous) === JSON.stringify(right.previous)
+    && left.target?.channelType === right.target?.channelType
+    && left.target?.channelId === right.target?.channelId;
+}
+
+
+interface PreparedLoopDelivery {
+  input: LoopInput;
+  binding: LoopBinding;
+  destination: LoopDestination;
 }
 
 export class LoopController {
@@ -277,67 +300,9 @@ export class LoopController {
   private async deliverPendingInputs(): Promise<void> {
     for (const pending of this.options.store.listLoopInputs(this.options.botUid)) {
       if (this.stopping || this.options.isStopping() || this.abortController.signal.aborted) return;
-      const input = this.options.store.prepareLoopInput(pending.id);
-      if (input === null) continue;
-      const binding = this.options.store.getLoopBinding(input.botUid, input.groupId);
-      if (
-        binding === null
-        || binding.workspaceId !== input.workspaceId
-        || binding.version !== input.bindingVersion
-      ) continue;
-      let destination = this.destination(input);
-      const id = this.messageId(input);
-      const acceptedTask = this.options.store.getTaskByMessageId(
-        input.botUid,
-        destination.target,
-        id,
-      );
-      const commandState = this.options.store.getCommandClaimState(
-        input.botUid,
-        destination.target,
-        id,
-      );
-      if (acceptedTask !== null || commandState === "completed") {
-        if (this.options.store.claimLoopInputIntent(input.id, destination.target)) {
-          this.options.store.markLoopInputDelivered(input.id);
-        }
-        continue;
-      }
-      if (commandState === "pending") {
-        if (this.options.store.claimLoopInputIntent(input.id, destination.target)) {
-          this.options.store.markLoopInputUnknown(input.id);
-        }
-        continue;
-      }
-      const signal = this.abortController.signal;
-      try {
-        await this.options.validateTarget(binding, destination.target, signal);
-      } catch {
-        if (this.stopping || this.options.isStopping() || signal.aborted) return;
-        if (this.guard(input, binding, destination)) {
-          await this.notifyInputFault(input);
-          continue;
-        }
-      }
-      if (!this.guard(input, binding, destination)) {
-        const currentBinding = this.options.store.getLoopBinding(input.botUid, input.groupId);
-        if (!sameBinding(binding, currentBinding)) continue;
-        const updated = this.destination(input);
-        if (
-          updated.target.channelType === destination.target.channelType
-          && updated.target.channelId === destination.target.channelId
-          && updated.route?.version === destination.route?.version
-        ) continue;
-        destination = updated;
-        try {
-          await this.options.validateTarget(binding, destination.target, signal);
-        } catch {
-          if (this.stopping || this.options.isStopping() || signal.aborted) return;
-          if (this.guard(input, binding, destination)) await this.notifyInputFault(input);
-          continue;
-        }
-      }
-      if (!this.guard(input, binding, destination)) continue;
+      const prepared = await this.preparePendingInput(pending.id);
+      if (prepared === null) continue;
+      const { input, binding, destination } = prepared;
       const routes = new Map<string, string>();
       const endedRoutes = new Map<string, string>();
       for (const task of input.tasks) {
@@ -420,6 +385,114 @@ export class LoopController {
         this.options.store.markLoopInputUnknown(input.id);
       }
     }
+  }
+
+  private async preparePendingInput(id: string): Promise<PreparedLoopDelivery | null> {
+    const signal = this.abortController.signal;
+    const shouldStop = (): boolean => this.stopping || this.options.isStopping() || signal.aborted;
+    while (!shouldStop()) {
+      const input = this.options.store.prepareLoopInput(id);
+      if (input === null) return null;
+      const binding = this.options.store.getLoopBinding(input.botUid, input.groupId);
+      if (
+        binding === null
+        || binding.workspaceId !== input.workspaceId
+        || binding.version !== input.bindingVersion
+      ) return null;
+      let destination = this.destination(input);
+      const messageId = this.messageId(input);
+      const acceptedTask = this.options.store.getTaskByMessageId(input.botUid, destination.target, messageId);
+      const commandState = this.options.store.getCommandClaimState(input.botUid, destination.target, messageId);
+      if (acceptedTask !== null || commandState === "completed") {
+        if (this.options.store.claimLoopInputIntent(input.id, destination.target)) {
+          this.options.store.markLoopInputDelivered(input.id);
+        }
+        return null;
+      }
+      if (commandState === "pending") {
+        if (this.options.store.claimLoopInputIntent(input.id, destination.target)) {
+          this.options.store.markLoopInputUnknown(input.id);
+        }
+        return null;
+      }
+
+      try {
+        await this.options.validateTarget(binding, destination.target, signal);
+      } catch {
+        if (shouldStop()) return null;
+        if (this.guard(input, binding, destination)) {
+          await this.notifyInputFault(input);
+          return null;
+        }
+      }
+      if (shouldStop()) return null;
+      if (!this.guard(input, binding, destination)) {
+        const currentBinding = this.options.store.getLoopBinding(input.botUid, input.groupId);
+        if (!sameBinding(binding, currentBinding)) return null;
+        const updated = this.destination(input);
+        if (
+          updated.target.channelType === destination.target.channelType
+          && updated.target.channelId === destination.target.channelId
+          && updated.route?.version === destination.route?.version
+        ) return null;
+        destination = updated;
+        try {
+          await this.options.validateTarget(binding, destination.target, signal);
+        } catch {
+          if (shouldStop()) return null;
+          if (this.guard(input, binding, destination)) await this.notifyInputFault(input);
+          return null;
+        }
+        if (shouldStop()) return null;
+      }
+      if (!this.guard(input, binding, destination)) return null;
+
+
+      let decision: "wake" | "skip" | "unknown" = "wake";
+      if (this.options.judge !== undefined) {
+        try {
+          decision = await this.options.judge(input, signal);
+        } catch {
+          decision = "unknown";
+        }
+      }
+      if (shouldStop()) return null;
+      const refreshedInput = this.options.store.prepareLoopInput(input.id);
+      if (refreshedInput === null) return null;
+      if (!sameLoopInputEvidence(input, refreshedInput)) continue;
+      if (!this.guard(refreshedInput, binding, destination)) continue;
+      if (refreshedInput.state !== "pending") return null;
+
+      const acceptedAfterJudgment = this.options.store.getTaskByMessageId(
+        refreshedInput.botUid,
+        destination.target,
+        messageId,
+      );
+      const commandAfterJudgment = this.options.store.getCommandClaimState(
+        refreshedInput.botUid,
+        destination.target,
+        messageId,
+      );
+      if (acceptedAfterJudgment !== null || commandAfterJudgment === "completed") {
+        if (this.options.store.claimLoopInputIntent(refreshedInput.id, destination.target)) {
+          this.options.store.markLoopInputDelivered(refreshedInput.id);
+        }
+        return null;
+      }
+      if (commandAfterJudgment === "pending") {
+        if (this.options.store.claimLoopInputIntent(refreshedInput.id, destination.target)) {
+          this.options.store.markLoopInputUnknown(refreshedInput.id);
+        }
+        return null;
+      }
+
+      if (decision === "skip") {
+        if (this.options.store.markLoopInputSuperseded(refreshedInput, destination.target)) return null;
+        continue;
+      }
+      return { input: refreshedInput, binding, destination };
+    }
+    return null;
   }
 
   private destination(input: LoopInput): LoopDestination {

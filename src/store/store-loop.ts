@@ -4,6 +4,7 @@ import type { ChatTarget } from "../contracts.ts";
 import type { LoopBinding, LoopInput, LoopTask, LoopTaskKey, LoopTaskRoute, LoopThreadCreation, LoopThreadCreationAttempt, LoopWorkspace } from "../loop/types.ts";
 import { isLoopTaskAutomaticallyStartable } from "../loop/task-status.ts";
 import { getOwnerId } from "./store-chats.ts";
+import { getLoopTaskRouteEnding as readLoopTaskRouteEnding } from "./store-loop-endings.ts";
 import { asNullableString, asNumber, asString, query, run, transaction, type SqlRow, type SqlValue } from "./store-schema.ts";
 
 const BASELINE_BATCH_SIZE = 20;
@@ -614,6 +615,85 @@ export function markLoopInputPending(db: Database, id: string): void {
 
 export function markLoopInputUnknown(db: Database, id: string): void {
   run(db, "UPDATE loop_inputs SET state = 'unknown' WHERE id = ? AND state = 'intent'", [id]);
+}
+
+export function markLoopInputSuperseded(
+  db: Database,
+  expected: LoopInput,
+  target: ChatTarget,
+): boolean {
+  return transaction(db, () => {
+    if (expected.state !== "pending") return false;
+    const current = getLoopInput(db, expected.id);
+    if (
+      current === null
+      || current.state !== "pending"
+      || current.botUid !== expected.botUid
+      || current.groupId !== expected.groupId
+      || current.workspaceId !== expected.workspaceId
+      || current.bindingVersion !== expected.bindingVersion
+      || current.kind !== expected.kind
+      || current.taskId !== expected.taskId
+      || JSON.stringify(current.tasks) !== JSON.stringify(expected.tasks)
+      || JSON.stringify(current.previous) !== JSON.stringify(expected.previous)
+      || current.target?.channelType !== expected.target?.channelType
+      || current.target?.channelId !== expected.target?.channelId
+    ) return false;
+
+    const binding = loopBindingRow(db, current.botUid, current.groupId);
+    if (
+      !binding
+      || asString(binding.workspace_id) !== current.workspaceId
+      || asNumber(binding.version) !== current.bindingVersion
+      || !isLoopInputObserved(db, current)
+    ) return false;
+
+    let currentTarget: ChatTarget = { channelType: 2, channelId: current.groupId };
+    if (current.taskId !== null) {
+      const key = {
+        botUid: current.botUid,
+        groupId: current.groupId,
+        workspaceId: current.workspaceId,
+        taskId: current.taskId,
+      };
+      const routeRow = loopTaskRouteRow(db, key);
+      const route = routeRow ? loopTaskRouteFromRow(routeRow) : null;
+      const ending = readLoopTaskRouteEnding(db, key);
+      if (
+        route !== null
+        && (ending === null
+          || ending.threadChannelId !== route.threadChannelId
+          || ending.routeVersion !== route.version)
+      ) currentTarget = { channelType: 5, channelId: route.threadChannelId };
+    }
+    if (
+      target.channelType !== currentTarget.channelType
+      || target.channelId !== currentTarget.channelId
+    ) return false;
+
+    const tasksJson = JSON.stringify(expected.tasks);
+    const previousJson = expected.previous === null ? null : JSON.stringify(expected.previous);
+    return run(db,
+      `UPDATE loop_inputs SET state = 'superseded'
+       WHERE id = ? AND state = 'pending'
+         AND bot_uid = ? AND group_id = ? AND workspace_id = ? AND binding_version = ?
+         AND kind = ? AND task_id IS ? AND tasks_json = ? AND previous_json IS ?
+         AND target_channel_type IS ? AND target_channel_id IS ?`,
+      [
+        expected.id,
+        expected.botUid,
+        expected.groupId,
+        expected.workspaceId,
+        expected.bindingVersion,
+        expected.kind,
+        expected.taskId,
+        tasksJson,
+        previousJson,
+        expected.target?.channelType ?? null,
+        expected.target?.channelId ?? null,
+      ],
+    ).changes === 1;
+  });
 }
 
 export function markLoopInputFault(db: Database, id: string, notified: boolean): boolean {

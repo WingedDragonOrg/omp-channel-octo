@@ -65,6 +65,7 @@ import { AgentRuntimeUpgradeRequiredError, type AgentRuntimeWorker } from "./run
 import { AGENT_RUNTIME_SUPERSEDED_CODE, AgentRuntimeSessionBusyError, ensureAgentRuntimeFleet, type AgentRuntimeFleet } from "./runtime/agent-runtime-fleet.ts";
 import { AGENT_RUNTIME_TASK_SEAL_PROTOCOL_VERSION, AGENT_RUNTIME_PROTOCOL_VERSION, type AgentRuntimeWorkerSnapshot } from "./runtime/agent-runtime-protocol.ts";
 import { LoopController, type LoopDeliveryOutcome } from "./loop/controller.ts";
+import { createLoopJudge } from "./loop/decision.ts";
 import type { LoopBinding, LoopInput, LoopTaskKey, LoopTaskRoute, LoopTaskRouteEndingReason } from "./loop/types.ts";
 import { renderLoopInput } from "./loop/render.ts";
 import { TaskStartupError, WorkerGoalError, WorkerSteerRejectedError } from "./contracts.ts";
@@ -1123,6 +1124,9 @@ class CoreService implements ChannelService {
           store: this.store,
           read: this.options.loop,
           botUid: identity.uid,
+          ...(this.options.config.decisions?.enabled === true
+            ? { judge: createLoopJudge(this.options.config.decisions, this.options.decisionsFetch) }
+            : {}),
           validateTarget: (binding, target, signal) =>
             this.validateLoopTarget(binding, target, signal),
           deliver: (input, binding, target, text, guard, beforeWorkerSteer, beforeTaskAccept, onWorkerSteerAccepted) =>

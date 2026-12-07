@@ -2016,6 +2016,8 @@ export interface CoreHarnessOptions {
   /** `ask` wait configuration; absent means the service default (6-hour timeout). */
   ask?: AskConfig;
   decisions?: CoreServiceConfig["decisions"];
+  /** Injects the bounded Decisions transport used by semantic-classification integration tests. */
+  decisionsFetch?: ChannelServiceOptions["decisionsFetch"];
   /** Optional watch switch; defaults to the Decisions enablement. */
   watch?: CoreServiceConfig["watch"];
   /** Injectable watch runner/judge for real CoreService integration tests. */
@@ -2083,6 +2085,7 @@ export async function createCoreHarness(options: CoreHarnessOptions = {}): Promi
   const service = await createChannelService({
     config,
     transport,
+    ...(options.decisionsFetch === undefined ? {} : { decisionsFetch: options.decisionsFetch }),
     ...(options.loop === undefined ? {} : { loop: options.loop }),
     ...(options.loopWebOrigin === undefined ? {} : { loopWebOrigin: options.loopWebOrigin }),
     ...(options.agentRuntime === undefined ? {} : { agentRuntime: options.agentRuntime }),
