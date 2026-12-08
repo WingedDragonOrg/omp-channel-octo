@@ -50,7 +50,8 @@ import {
 import type { DestructiveResourceLease } from "./tasks/task-scheduler.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { realpathSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
@@ -309,6 +310,22 @@ const RESEARCH_HISTORY_EMPTY_TEXT =
   "本聊天还没有可导出的研究记录：先让任务运行 /autoresearch 并完成记录后再试。";
 const MEMBER_LOOKUP_TIMEOUT_MS = 15_000;
 const MEMBER_LOOKUP_FAILURE_STEER_NOTICE = "成员信息读取失败，本条消息未并入当前回合。";
+/** The enhancer polls every minute after a terminal command-catalog response. */
+const CHAT_COMMAND_CATALOG_REFRESH_INTERVAL_MS = 60_000;
+type ChatCommandCacheEntry = {
+  binding: BindingRecord | null;
+  scopeKey: string;
+  cwd: string | null;
+  commands: readonly OmpAvailableCommand[] | null;
+  settledAt: number;
+  requestId: number;
+};
+type ChatCommandRefresh = {
+  binding: BindingRecord | null;
+  scopeKey: string;
+  requestId: number;
+  controller: AbortController;
+};
 type RuntimeTask = {
   taskId: string;
   isGoalTask: boolean;
@@ -440,6 +457,16 @@ function sameSessionIdentity(left: BindingRecord | null, right: BindingRecord | 
     && left.sessionFile === right.sessionFile
     && left.cwd === right.cwd;
 }
+/** Probe cwd is realpath-normalized; persisted bindings may retain an equivalent symlink alias. */
+function cachedCwdMatchesBinding(bindingCwd: string, cachedCwd: string): boolean {
+  if (bindingCwd === cachedCwd) return true;
+  try {
+    return realpathSync(bindingCwd) === cachedCwd;
+  } catch {
+    return false;
+  }
+}
+
 
 function unavailableSessionContext(note: string): ChatDetailsSnapshot["context"] {
   return {
@@ -608,6 +635,9 @@ class CoreService implements ChannelService {
   /** 研究完整记录的私有落盘：按 bot+聊天原子替换 latest，导出时复制不可变 spool。 */
   private readonly researchReports: ResearchReportStore;
   private readonly commandHandlers: ReadonlyMap<string, ChannelCommandHandler>;
+  private readonly chatCommandCache = new Map<string, ChatCommandCacheEntry>();
+  private readonly chatCommandRefreshes = new Map<string, ChatCommandRefresh>();
+  private chatCommandRequestId = 0;
   /** 内建命令的 canonical handler 表：识别（alias 表）与分派共用同一份 canonical action。 */
   private readonly builtinHandlers: BuiltinHandlers;
   /** typing 租约：agent-attached 消息从门后到任务终态的持续「正在输入」。 */
@@ -4954,134 +4984,325 @@ class CoreService implements ChannelService {
 
   chatCommandsSnapshot(target: ChatTarget, requestSignal: AbortSignal): Promise<ChatCommandsSnapshot | null> {
     if (this.stopping) return Promise.reject(new Error("channel stopping"));
-    const operation = this.readChatCommandsSnapshot(target, requestSignal);
-    this.operationSet(operation.then(() => undefined, () => undefined));
-    return operation;
+    try {
+      requestSignal.throwIfAborted();
+      return Promise.resolve(this.readChatCommandsSnapshot(target));
+    } catch (error) {
+      return Promise.reject(error);
+    }
   }
 
-  private async readChatCommandsSnapshot(
-    target: ChatTarget,
-    requestSignal: AbortSignal,
-  ): Promise<ChatCommandsSnapshot | null> {
-    const signal = AbortSignal.any([requestSignal, this.shutdownController.signal]);
-    signal.throwIfAborted();
-    const botUid = this.bot?.uid;
-    if (botUid === undefined) return null;
+  private canReadChatCommands(botUid: string, target: ChatTarget): boolean {
+    if (this.bot?.uid !== botUid) return false;
     const ownerId = this.store.getOwnerId(botUid)?.trim();
-    if (!ownerId) return null;
-    const permitted = target.channelType === 1
+    if (!ownerId) return false;
+    return target.channelType === 1
       ? target.channelId === ownerId
       : this.authorization.isPermittedChat(target);
-    if (!permitted) return null;
+  }
 
-    const unavailable = (): ChatCommandsSnapshot =>
-      buildChatCommandsSnapshot(target, this.commandHandlers);
+  private readChatCommandsSnapshot(target: ChatTarget): ChatCommandsSnapshot | null {
+    const botUid = this.bot?.uid;
+    if (botUid === undefined) return null;
+    const cacheKey = JSON.stringify([botUid, target.channelType, target.channelId]);
+    if (!this.canReadChatCommands(botUid, target)) {
+      this.chatCommandCache.delete(cacheKey);
+      const refresh = this.chatCommandRefreshes.get(cacheKey);
+      if (refresh !== undefined) {
+        this.chatCommandRefreshes.delete(cacheKey);
+        refresh.controller.abort(new Error("chat permission changed"));
+      }
+      return null;
+    }
+
     const binding = this.store.getBinding(botUid, target);
-    let live: WorkerSession | undefined;
-    if (binding !== null && binding.sessionFile !== null) {
-      for (const runtime of this.runtimes.values()) {
-        if (
-          runtime.closing
-          || runtime.suspended
-          || runtime.target.channelType !== target.channelType
-          || runtime.target.channelId !== target.channelId
-        ) continue;
-        const worker = runtime.lease?.worker;
-        if (worker !== undefined && worker.sessionId === binding.sessionId) {
-          live = worker;
-          break;
-        }
-      }
+    const scopeKey = this.chatCommandScopeKey(botUid, target, binding);
+    let cached = this.chatCommandCache.get(cacheKey);
+    if (
+      cached !== undefined
+      && (!sameSessionIdentity(cached.binding, binding) || cached.scopeKey !== scopeKey)
+    ) {
+      this.chatCommandCache.delete(cacheKey);
+      cached = undefined;
     }
 
-    if (live !== undefined) {
-      let commands: readonly OmpAvailableCommand[] | undefined;
+    let refresh = this.chatCommandRefreshes.get(cacheKey);
+    if (
+      refresh !== undefined
+      && (!sameSessionIdentity(refresh.binding, binding) || refresh.scopeKey !== scopeKey)
+    ) {
+      this.chatCommandRefreshes.delete(cacheKey);
+      refresh.controller.abort(new Error("chat binding or cwd scope changed"));
+      refresh = undefined;
+    }
+
+    const cacheCwdMatches = cached === undefined
+      || cached.cwd === null
+      || binding === null
+      || (binding.sessionFile === null && !binding.cwdPinned)
+      || cachedCwdMatchesBinding(binding.cwd, cached.cwd);
+    const cacheFresh = cached !== undefined
+      && cacheCwdMatches
+      && Date.now() - cached.settledAt < CHAT_COMMAND_CATALOG_REFRESH_INTERVAL_MS;
+    if (cacheFresh && cached !== undefined) {
+      return this.chatCommandSnapshot(target, cached.commands, refresh !== undefined);
+    }
+
+    if (refresh === undefined) {
+      this.startChatCommandRefresh(botUid, target, cacheKey, binding, scopeKey);
+      refresh = this.chatCommandRefreshes.get(cacheKey);
+    }
+    return this.chatCommandSnapshot(
+      target,
+      cacheCwdMatches ? cached?.commands ?? null : null,
+      refresh !== undefined,
+    );
+  }
+
+  private chatCommandScopeKey(botUid: string, target: ChatTarget, binding: BindingRecord | null): string {
+    const parentGroupId = target.channelType === 5 ? threadParentGroupId(target.channelId) : null;
+    const parentBinding = parentGroupId === null
+      ? null
+      : this.store.getBinding(botUid, { channelType: 2, channelId: parentGroupId });
+    const workspace = target.channelType === 5 ? this.store.getThreadWorkspace(botUid, target) : null;
+    return JSON.stringify([
+      binding === null ? null : [
+        binding.sessionId,
+        binding.sessionFile,
+        binding.cwd,
+        binding.cwdPinned,
+      ],
+      parentBinding === null ? null : [
+        parentBinding.sessionId,
+        parentBinding.sessionFile,
+        parentBinding.cwd,
+        parentBinding.cwdPinned,
+      ],
+      workspace,
+      this.options.config.homeDir ?? homedir(),
+    ]);
+  }
+
+  private chatCommandSnapshot(
+    target: ChatTarget,
+    commands: readonly OmpAvailableCommand[] | null,
+    refreshing: boolean,
+  ): ChatCommandsSnapshot {
+    const snapshot = buildChatCommandsSnapshot(target, this.commandHandlers, commands ?? undefined);
+    return { ...snapshot, refreshing };
+  }
+
+  private startChatCommandRefresh(
+    botUid: string,
+    target: ChatTarget,
+    cacheKey: string,
+    binding: BindingRecord | null,
+    scopeKey: string,
+  ): void {
+    const refresh: ChatCommandRefresh = {
+      binding,
+      scopeKey,
+      requestId: ++this.chatCommandRequestId,
+      controller: new AbortController(),
+    };
+    this.chatCommandRefreshes.set(cacheKey, refresh);
+    const operation = this.refreshChatCommandCatalog(botUid, target, cacheKey, refresh);
+    this.operationSet(operation.then(() => undefined, () => undefined));
+  }
+
+  private chatCommandRefreshIsCurrent(
+    botUid: string,
+    target: ChatTarget,
+    cacheKey: string,
+    refresh: ChatCommandRefresh,
+    signal: AbortSignal,
+  ): boolean {
+    const binding = this.store.getBinding(botUid, target);
+    return !signal.aborted
+      && !this.stopping
+      && this.chatCommandRefreshes.get(cacheKey) === refresh
+      && this.canReadChatCommands(botUid, target)
+      && sameSessionIdentity(refresh.binding, binding)
+      && refresh.scopeKey === this.chatCommandScopeKey(botUid, target, binding);
+  }
+
+  private finishChatCommandRefresh(
+    botUid: string,
+    target: ChatTarget,
+    cacheKey: string,
+    refresh: ChatCommandRefresh,
+    signal: AbortSignal,
+    cwd: string | null,
+    commands: readonly OmpAvailableCommand[] | null,
+  ): void {
+    if (this.chatCommandRefreshes.get(cacheKey) !== refresh) return;
+    if (!this.canReadChatCommands(botUid, target)) {
+      this.chatCommandCache.delete(cacheKey);
+      return;
+    }
+    const binding = this.store.getBinding(botUid, target);
+    if (
+      signal.aborted
+      || this.stopping
+      || !sameSessionIdentity(refresh.binding, binding)
+      || refresh.scopeKey !== this.chatCommandScopeKey(botUid, target, binding)
+    ) return;
+
+    let availableCommands = commands;
+    if (availableCommands !== null) {
       try {
-        commands = await live.availableCommands?.(signal);
+        if (buildChatCommandsSnapshot(target, this.commandHandlers, availableCommands).omp !== "available") {
+          availableCommands = null;
+        }
       } catch {
-        signal.throwIfAborted();
-        return unavailable();
+        availableCommands = null;
       }
-      signal.throwIfAborted();
-      if (commands === undefined || !sameSessionIdentity(binding, this.store.getBinding(botUid, target))) {
-        return unavailable();
-      }
-      return buildChatCommandsSnapshot(target, this.commandHandlers, commands);
     }
+    const previous = this.chatCommandCache.get(cacheKey);
+    if (previous !== undefined && previous.requestId > refresh.requestId) return;
+    let availableCwd = cwd;
+    if (
+      availableCommands === null
+      && previous !== undefined
+      && previous.scopeKey === refresh.scopeKey
+      && sameSessionIdentity(previous.binding, refresh.binding)
+      && previous.commands !== null
+      && (cwd === null || previous.cwd === null || cwd === previous.cwd)
+    ) {
+      availableCommands = previous.commands;
+      availableCwd = previous.cwd;
+    }
+    this.chatCommandCache.set(cacheKey, {
+      binding: refresh.binding,
+      scopeKey: refresh.scopeKey,
+      cwd: availableCwd,
+      commands: availableCommands,
+      settledAt: Date.now(),
+      requestId: refresh.requestId,
+    });
+  }
 
-    let cwd: string | null;
-    try {
-      cwd = await this.sessions.probeDirectory(target);
-    } catch {
-      signal.throwIfAborted();
-      return unavailable();
-    }
-    signal.throwIfAborted();
-    if (cwd === null || !sameSessionIdentity(binding, this.store.getBinding(botUid, target))) {
-      return unavailable();
-    }
-
-    let sessionDir: string;
-    try {
-      sessionDir = await mkdtemp(join(tmpdir(), "omp-channel-octo-commands-"));
-    } catch {
-      signal.throwIfAborted();
-      return unavailable();
-    }
-    const sessionId = randomUUID();
-    const model = this.store.resolveChatModel(botUid, target).model;
+  private async refreshChatCommandCatalog(
+    botUid: string,
+    target: ChatTarget,
+    cacheKey: string,
+    refresh: ChatCommandRefresh,
+  ): Promise<void> {
+    const signal = AbortSignal.any([refresh.controller.signal, this.shutdownController.signal]);
+    let cwd: string | null = null;
+    let sessionDir: string | undefined;
     let lease: TrackedWorker | undefined;
-    let commands: readonly OmpAvailableCommand[] | undefined;
-    let stopConfirmed = false;
+    let stopConfirmed = true;
     let uncertain = false;
+    let failed = false;
+    let commands: readonly OmpAvailableCommand[] | undefined;
+
     try {
-      signal.throwIfAborted();
       try {
-        lease = await openTrackedWorker({
-          workerFactory: this.options.workerFactory,
-          store: this.store,
-          worker: { cwd, sessionDir, signal, ...(model === null ? {} : { model }) },
-          ledger: {
-            id: `commands-${sessionId}`,
-            botUid,
-            sessionId,
-            sessionFile: join(sessionDir, `${sessionId}.jsonl`),
-          },
-          blockDirectory: blockedCwd => {
-            this.blockedDirectories.add(blockedCwd);
-            uncertain = true;
-          },
-        });
-      } catch {
         signal.throwIfAborted();
-        return unavailable();
-      }
+        if (!this.chatCommandRefreshIsCurrent(botUid, target, cacheKey, refresh, signal)) return;
+        cwd = await this.sessions.probeDirectory(target);
+        signal.throwIfAborted();
+        if (cwd === null) {
+          failed = true;
+        } else if (!this.chatCommandRefreshIsCurrent(botUid, target, cacheKey, refresh, signal)) {
+          return;
+        } else {
+          let live: WorkerSession | undefined;
+          if (refresh.binding !== null) {
+            for (const runtime of this.runtimes.values()) {
+              if (
+                runtime.closing
+                || runtime.suspended
+                || runtime.target.channelType !== target.channelType
+                || runtime.target.channelId !== target.channelId
+              ) continue;
+              const worker = runtime.lease?.worker;
+              if (worker !== undefined && worker.sessionId === refresh.binding.sessionId) {
+                live = worker;
+                break;
+              }
+            }
+          }
 
-      try {
-        commands = await lease.worker.availableCommands?.(signal);
-      } catch {
-        signal.throwIfAborted();
-      }
-    } finally {
-      if (lease !== undefined) {
-        try {
-          stopConfirmed = await lease.close();
-        } catch {
-          uncertain = true;
-          this.blockedDirectories.add(cwd);
+          if (live !== undefined) {
+            commands = await live.availableCommands?.(signal);
+          } else {
+            sessionDir = await mkdtemp(join(tmpdir(), "omp-channel-octo-commands-"));
+            signal.throwIfAborted();
+            const sessionId = randomUUID();
+            const model = this.store.resolveChatModel(botUid, target).model;
+            try {
+              lease = await openTrackedWorker({
+                workerFactory: this.options.workerFactory,
+                store: this.store,
+                worker: { cwd, sessionDir, signal, ...(model === null ? {} : { model }) },
+                ledger: {
+                  id: `commands-${sessionId}`,
+                  botUid,
+                  sessionId,
+                  sessionFile: join(sessionDir, `${sessionId}.jsonl`),
+                },
+                blockDirectory: blockedCwd => {
+                  this.blockedDirectories.add(blockedCwd);
+                  uncertain = true;
+                },
+              });
+            } catch {
+              signal.throwIfAborted();
+            }
+            if (lease !== undefined) commands = await lease.worker.availableCommands?.(signal);
+          }
+          signal.throwIfAborted();
+
+          if (commands !== undefined) {
+            const verifiedCwd = await this.sessions.probeDirectory(target);
+            signal.throwIfAborted();
+            if (
+              verifiedCwd !== cwd
+              || !this.chatCommandRefreshIsCurrent(botUid, target, cacheKey, refresh, signal)
+            ) commands = undefined;
+          }
         }
-        if (!stopConfirmed) uncertain = true;
-      } else if (!uncertain) {
-        // A failed create with no unconfirmed spawned process is safe to clean up.
-        stopConfirmed = true;
+      } catch {
+        signal.throwIfAborted();
+        failed = true;
+      } finally {
+        if (lease !== undefined) {
+          try {
+            stopConfirmed = await lease.close();
+          } catch {
+            uncertain = true;
+            if (cwd !== null) this.blockedDirectories.add(cwd);
+          }
+          if (!stopConfirmed) {
+            uncertain = true;
+            if (cwd !== null) this.blockedDirectories.add(cwd);
+          }
+        } else if (sessionDir !== undefined) {
+          stopConfirmed = !uncertain;
+        }
+        if (sessionDir !== undefined && stopConfirmed && !uncertain) {
+          await rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+        }
       }
-      if (stopConfirmed && !uncertain) await rm(sessionDir, { recursive: true, force: true }).catch(() => {});
-    }
 
-    signal.throwIfAborted();
-    if (!stopConfirmed || uncertain || commands === undefined) return unavailable();
-    if (!sameSessionIdentity(binding, this.store.getBinding(botUid, target))) return unavailable();
-    return buildChatCommandsSnapshot(target, this.commandHandlers, commands);
+      if (signal.aborted) return;
+      this.finishChatCommandRefresh(
+        botUid,
+        target,
+        cacheKey,
+        refresh,
+        signal,
+        cwd,
+        failed || !stopConfirmed || uncertain ? null : commands ?? null,
+      );
+    } finally {
+      if (!this.canReadChatCommands(botUid, target)) this.chatCommandCache.delete(cacheKey);
+      if (this.chatCommandRefreshes.get(cacheKey) === refresh) {
+        this.chatCommandRefreshes.delete(cacheKey);
+      }
+    }
   }
 
   async chatDetailsSnapshot(target: ChatTarget, requestSignal: AbortSignal): Promise<ChatDetailsSnapshot> {

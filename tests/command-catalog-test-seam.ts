@@ -37,6 +37,7 @@ export interface TestChatCommandsSnapshot extends ChatTarget {
   version: 1;
   commands: TestChatCommandSuggestion[];
   omp: "available" | "unavailable";
+  refreshing?: boolean;
 }
 
 export type AvailableCommandsHandler = (

@@ -60,24 +60,34 @@ realOmpSuite("installed OMP command catalog", () => {
       const baseUrl = `http://127.0.0.1:${server.port}`;
       expect((await fetch(`${baseUrl}/v1/chats/commands?channelType=2&channelId=project-chat-a`)).status).toBe(401);
 
-      const responses: unknown[] = [];
+      type Snapshot = {
+        channelId: string;
+        commands: Array<{ name: string; source: "channel" | "omp" }>;
+        omp: "available" | "unavailable";
+        refreshing?: boolean;
+      };
+      const responses: Snapshot[] = [];
       for (const { target } of targets) {
         const query = new URLSearchParams({
           channelType: String(target.channelType),
           channelId: target.channelId,
         });
-        const response = await fetch(`${baseUrl}/v1/chats/commands?${query}`, {
-          headers: { authorization: `Bearer ${TOKEN}` },
-        });
-        expect(response.status).toBe(200);
-        responses.push(await response.json());
+        let snapshot: Snapshot | undefined;
+        for (let attempt = 0; attempt < 120; attempt += 1) {
+          const response = await fetch(`${baseUrl}/v1/chats/commands?${query}`, {
+            headers: { authorization: `Bearer ${TOKEN}` },
+          });
+          expect(response.status).toBe(200);
+          snapshot = await response.json() as Snapshot;
+          if (snapshot.refreshing !== true) break;
+          // The isolated real OMP startup is asynchronous; mirror the enhancer's 500ms refresh poll.
+          await Bun.sleep(500);
+        }
+        expect(snapshot?.refreshing).toBe(false);
+        responses.push(snapshot!);
       }
 
-      const [commandsA, commandsB] = responses as Array<{
-        channelId: string;
-        commands: Array<{ name: string; source: "channel" | "omp" }>;
-        omp: "available" | "unavailable";
-      }>;
+      const [commandsA, commandsB] = responses;
       expect(commandsA?.channelId).toBe("project-chat-a");
       expect(commandsA?.omp).toBe("available");
       expect(commandsA?.commands.some(command => command.name === "project-a-suggestion" && command.source === "omp")).toBe(true);

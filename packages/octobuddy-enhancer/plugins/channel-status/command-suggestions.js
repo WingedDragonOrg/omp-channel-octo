@@ -3,6 +3,7 @@
   const CHAT_MESSAGE_TYPE = "octobuddy-enhancer:chat";
   const CHAT_REQUEST_TYPE = "octobuddy-enhancer:chat-request";
   const REFRESH_INTERVAL_MS = 60_000;
+  const REFRESHING_INTERVAL_MS = 500;
   const existing = window[INSTANCE_KEY];
   if (existing && existing.active) return;
 
@@ -620,12 +621,15 @@
 
   function scheduleRefresh() {
     clearRefreshTimer();
-    if (disposed || !menuVisible) return;
+    if (disposed || !menuVisible || activeRequest) return;
+    const interval = catalogState === "refreshing" && catalog?.refreshing === true
+      ? REFRESHING_INTERVAL_MS
+      : REFRESH_INTERVAL_MS;
     refreshTimer = window.setTimeout(() => {
       refreshTimer = 0;
       if (disposed || !menuVisible) return;
       loadCommands(true);
-    }, REFRESH_INTERVAL_MS);
+    }, interval);
   }
 
   function cancelActiveRequest() {
@@ -927,7 +931,7 @@
     if (result?.state === "online") {
       catalog = result.snapshot;
       catalogFetchedAt = Date.now();
-      catalogState = "ready";
+      catalogState = result.snapshot.refreshing === true ? "refreshing" : "ready";
       catalogError = undefined;
     } else if (result?.lastSuccess) {
       catalog = result.lastSuccess;

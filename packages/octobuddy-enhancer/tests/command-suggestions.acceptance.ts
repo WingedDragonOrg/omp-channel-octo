@@ -25,6 +25,7 @@ type CommandsSnapshot = {
   channelId: string;
   commands: Command[];
   omp: "available" | "unavailable";
+  refreshing?: boolean;
 };
 
 type CommandsResult =
@@ -677,6 +678,97 @@ test("unavailable OMP catalogs show channel commands and stale results with expl
   }
 });
 
+test("shows channel commands immediately while a refreshing catalog updates", async () => {
+  const channelCommand: Command = { name: "status", source: "channel", description: "Channel status" };
+  const ompCommand: Command = { name: "deploy", source: "omp", description: "Deploy project" };
+  const update = Promise.withResolvers<CommandsResult>();
+  const harness = await createHarness({
+    getCommands: (target, requestId) => requestId === 1
+      ? {
+        state: "online",
+        snapshot: {
+          version: 1,
+          ...target,
+          commands: [channelCommand],
+          omp: "unavailable",
+          refreshing: true,
+        },
+      }
+      : update.promise,
+  });
+  try {
+    await typeCommand(harness.page, "/");
+    await waitForCandidate(harness.page, "/status");
+    await waitForNote(harness.page, "正在更新命令目录");
+    expect(await harness.page.locator(noteSelector).innerText()).toContain("OMP 命令不可用");
+    expect(await itemCount(harness.page)).toBe(1);
+
+    await waitFor(
+      async () => (await harness.state()).commandsCalls.length === 2,
+      "the short-interval catalog refresh",
+    );
+    expect(await menuTextCount(harness.page, "/status")).toBe(1);
+    update.resolve({
+      state: "online",
+      snapshot: {
+        version: 1,
+        channelType: 5,
+        channelId: "group____thread",
+        commands: [channelCommand, ompCommand],
+        omp: "available",
+        refreshing: false,
+      },
+    });
+    await waitForCandidate(harness.page, "/deploy");
+    expect(await itemCount(harness.page)).toBe(2);
+    expect(await harness.page.locator(noteSelector).innerText()).not.toContain("正在更新命令目录");
+
+    await Bun.sleep(600);
+    expect((await harness.state()).commandsCalls).toHaveLength(2);
+  } finally {
+    update.resolve({ state: "offline" });
+    await harness.cleanup();
+  }
+});
+
+test("keeps cached commands visible and stops short polling after a refresh failure", async () => {
+  const cached: CommandsSnapshot = {
+    version: 1,
+    channelType: 5,
+    channelId: "group____thread",
+    commands: [
+      { name: "status", source: "channel", description: "Channel status" },
+      { name: "cached", source: "omp", description: "Cached OMP command" },
+    ],
+    omp: "available",
+    refreshing: true,
+  };
+  let calls = 0;
+  const harness = await createHarness({
+    getCommands: () => {
+      calls += 1;
+      return calls === 1
+        ? { state: "online", snapshot: cached }
+        : { state: "offline", lastSuccess: cached };
+    },
+  });
+  try {
+    await typeCommand(harness.page, "/");
+    await waitForCandidate(harness.page, "/status");
+    await waitForCandidate(harness.page, "/cached");
+    await waitForNote(harness.page, "正在更新命令目录");
+    expect(await itemCount(harness.page)).toBe(2);
+
+    await waitForNote(harness.page, "显示上次结果");
+    expect(await itemCount(harness.page)).toBe(2);
+    expect(await menuTextCount(harness.page, "/cached")).toBe(1);
+    await Bun.sleep(600);
+    expect((await harness.state()).commandsCalls).toHaveLength(2);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 test("a 125-command catalog is fully rendered and scrollable", async () => {
   const commands: Command[] = Array.from({ length: 125 }, (_, index) => ({
     name: `skill-${String(index + 1).padStart(3, "0")}`,
@@ -843,10 +935,85 @@ test("an older cross-chat response cannot replace the current chat catalog", asy
   }
 });
 
+test("switching chats cancels an in-flight catalog refresh and isolates its late result", async () => {
+  const oldRefresh = Promise.withResolvers<CommandsResult>();
+  let oldRequests = 0;
+  const harness = await createHarness({
+    getCommands: (target) => {
+      if (target.channelId === "group____thread") {
+        oldRequests += 1;
+        if (oldRequests === 1) {
+          return {
+            state: "online",
+            snapshot: {
+              version: 1,
+              ...target,
+              commands: [{ name: "old", source: "channel", description: "Old chat" }],
+              omp: "available",
+              refreshing: true,
+            },
+          };
+        }
+        return oldRefresh.promise;
+      }
+      return {
+        state: "online",
+        snapshot: {
+          version: 1,
+          ...target,
+          commands: [{ name: "new", source: "channel", description: "New chat" }],
+          omp: "available",
+          refreshing: false,
+        },
+      };
+    },
+  });
+  try {
+    await typeCommand(harness.page, "/old");
+    await waitForCandidate(harness.page, "/old");
+    await waitForNote(harness.page, "正在更新命令目录");
+    await waitFor(
+      async () => (await harness.state()).commandsCalls.filter((call) => call.target.channelId === "group____thread").length === 2,
+      "the old chat's refresh request",
+    );
+    const refreshRequest = (await harness.state()).commandsCalls.find((call) => call.target.channelId === "group____thread" && call.requestId !== 1);
+    expect(refreshRequest).toBeDefined();
+
+    await postChat(harness.page, 2, "group-current");
+    await waitFor(
+      async () => (await harness.state()).cancelCalls.includes(refreshRequest!.requestId),
+      "the old chat refresh to be cancelled",
+    );
+    await resetEditor(harness.page, "/new", 4);
+    await waitFor(
+      async () => (await harness.state()).commandsCalls.some((call) => call.target.channelId === "group-current"),
+      "the new chat command request",
+    );
+    await waitForCandidate(harness.page, "/new");
+
+    oldRefresh.resolve({
+      state: "online",
+      snapshot: {
+        version: 1,
+        channelType: 5,
+        channelId: "group____thread",
+        commands: [{ name: "old", source: "channel", description: "Old chat" }],
+        omp: "available",
+        refreshing: false,
+      },
+    });
+    await Bun.sleep(80);
+    expect(await menuTextCount(harness.page, "/old")).toBe(0);
+    expect(await menuTextCount(harness.page, "/new")).toBe(1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 test("disposing the plugin cancels an in-flight request and removes the active UI", async () => {
   const requests: { requestId: number; resolve: (result: CommandsResult) => void }[] = [];
   const harness = await createHarness({
-    getCommands: (target, requestId) => {
+    getCommands: (_target, requestId) => {
       const pending = Promise.withResolvers<CommandsResult>();
       requests.push({ requestId, resolve: pending.resolve });
       return pending.promise;

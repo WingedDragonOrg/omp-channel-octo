@@ -122,6 +122,7 @@ export interface ChatCommandsSnapshot {
   channelId: string;
   commands: ChatCommand[];
   omp: "available" | "unavailable";
+  refreshing?: boolean;
 }
 
 export type ChatCommandsResult =
@@ -545,7 +546,7 @@ function parseChatCommand(value: unknown): ChatCommand | undefined {
 
 function parseChatCommandsSnapshot(value: unknown, target: ChatTarget): ChatCommandsSnapshot | undefined {
   if (!isRecord(value)) return undefined;
-  const { version, channelType, channelId, commands, omp } = value;
+  const { version, channelType, channelId, commands, omp, refreshing } = value;
   if (
     version !== 1 ||
     channelType !== target.channelType ||
@@ -553,6 +554,7 @@ function parseChatCommandsSnapshot(value: unknown, target: ChatTarget): ChatComm
     !Array.isArray(commands) ||
     commands.length > 2_000 ||
     (omp !== "available" && omp !== "unavailable")
+    || (refreshing !== undefined && typeof refreshing !== "boolean")
   ) {
     return undefined;
   }
@@ -569,6 +571,7 @@ function parseChatCommandsSnapshot(value: unknown, target: ChatTarget): ChatComm
     channelId: target.channelId,
     commands: parsedCommands,
     omp,
+    ...(refreshing === undefined ? {} : { refreshing }),
   };
 }
 

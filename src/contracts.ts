@@ -1110,6 +1110,8 @@ export interface ChatCommandsSnapshot extends ChatTarget {
   version: 1;
   commands: ChatCommandSuggestion[];
   omp: "available" | "unavailable";
+  /** True while the service is refreshing the OMP catalog in the background. */
+  refreshing?: boolean;
 }
 
 export interface ChannelStatus {

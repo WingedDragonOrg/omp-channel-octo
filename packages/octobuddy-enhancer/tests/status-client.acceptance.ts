@@ -105,6 +105,7 @@ type ChatCommandsSnapshot = {
   channelId: string;
   commands: ChatCommand[];
   omp: "available" | "unavailable";
+  refreshing?: boolean;
 };
 
 type ChatCommandsResult =
@@ -1115,6 +1116,53 @@ test("queries authenticated chat commands with the exact identity and optional m
     channelId: target.channelId,
     authorization: `Bearer ${bearerToken}`,
   }]);
+}, 10_000);
+
+test("preserves optional command-catalog refresh status and rejects invalid values", async () => {
+  const clientModule = await loadStatusClient();
+  const target: ChatTarget = { channelType: 2, channelId: "group-command-refresh-state" };
+  const malformedTarget: ChatTarget = { channelType: 5, channelId: "group-command-bad-refresh-state" };
+  const refreshing = { ...chatCommandsSnapshotFor(target, 2), refreshing: true };
+
+  await withTempDirectory(async (directory) => {
+    await withLocalHttpFixture((request) => {
+      const channelId = new URL(request.url).searchParams.get("channelId");
+      if (channelId === target.channelId) return statusResponse(refreshing);
+      if (channelId === malformedTarget.channelId) {
+        return statusResponse({
+          ...chatCommandsSnapshotFor(malformedTarget, 1),
+          refreshing: "yes",
+        });
+      }
+      return statusResponse({ error: { code: "not_found" } }, 404);
+    }, async (fixture) => {
+      const configPath = join(directory, "status-client.json");
+      await writeConfig(configPath, fixture.baseUrl);
+      const client = clientModule.createStatusClient({ configPath });
+      expectChatCommandsQuery(client);
+      expect(await client.getChatCommands(target)).toEqual({ state: "online", snapshot: refreshing });
+      expect(await client.getChatCommands(malformedTarget)).toEqual({ state: "invalid" });
+    });
+  });
+}, 10_000);
+
+test("preserves false and omitted command-catalog refresh status", async () => {
+  const clientModule = await loadStatusClient();
+  const target: ChatTarget = { channelType: 2, channelId: "group-command-refresh-complete" };
+  const complete = { ...chatCommandsSnapshotFor(target, 2), refreshing: false };
+  const legacy = chatCommandsSnapshotFor(target, 2);
+  let responseIndex = 0;
+
+  await withTempDirectory(async (directory) => {
+    await withLocalHttpFixture(() => statusResponse([complete, legacy][responseIndex++] ?? legacy), async (fixture) => {
+      const configPath = join(directory, "status-client.json");
+      await writeConfig(configPath, fixture.baseUrl);
+      const client = clientModule.createStatusClient({ configPath });
+      expectChatCommandsQuery(client);
+      expect(await client.getChatCommands(target)).toEqual({ state: "online", snapshot: complete });
+      expect(await client.getChatCommands(target)).toEqual({ state: "online", snapshot: legacy });
+    });
+  });
 }, 10_000);
 
 test("a missing chat command catalog clears previously cached suggestions", async () => {
