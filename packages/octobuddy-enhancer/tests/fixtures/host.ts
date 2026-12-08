@@ -565,7 +565,10 @@ async function runCdpFixtureChild(): Promise<void> {
     };
     const sandbox: Record<string, unknown> = {
       document: documentFacade,
-      location: { href: location.href, origin: location.origin, pathname: location.pathname, hash: location.hash },
+      location: {
+        href: location.href, origin: location.origin, protocol: location.protocol, host: location.host,
+        hostname: location.hostname, port: location.port, pathname: location.pathname, search: location.search, hash: location.hash,
+      },
       innerWidth: 1280,
       innerHeight: 800,
       navigator: { userAgent: "OctoBuddy host fixture" },
@@ -784,7 +787,12 @@ async function runCdpFixtureChild(): Promise<void> {
             Object.assign(runtime.sandbox.location as Record<string, unknown>, {
               href: location.href,
               origin: location.origin,
+              protocol: location.protocol,
+              host: location.host,
+              hostname: location.hostname,
+              port: location.port,
               pathname: location.pathname,
+              search: location.search,
               hash: location.hash,
             });
           }

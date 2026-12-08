@@ -113,6 +113,7 @@ function cdpEvents(
   state: FixtureCdpState,
 ): FixtureCdpEvent[] {
   if (!state.rendererUrl) return [];
+  const rendererOrigin = "octo-preview://renderer";
   if (method === "Page.enable") {
     return [{
       method: "Page.frameNavigated",
@@ -121,7 +122,7 @@ function cdpEvents(
           id: state.frameId,
           url: state.rendererUrl,
           loaderId: "fixture-loader",
-          securityOrigin: "file://",
+          securityOrigin: rendererOrigin,
           mimeType: "text/html",
         },
       },
@@ -133,7 +134,7 @@ function cdpEvents(
       params: {
         context: {
           id: state.nextContextId,
-          origin: "file://",
+          origin: rendererOrigin,
           name: "",
           auxData: { frameId: state.frameId, isDefault: true, type: "default" },
         },
@@ -149,7 +150,7 @@ function cdpEvents(
       params: {
         context: {
           id: state.nextContextId,
-          origin: "file://",
+          origin: rendererOrigin,
           name: params.worldName,
           auxData: { frameId: state.frameId, isDefault: false, type: "isolated" },
         },

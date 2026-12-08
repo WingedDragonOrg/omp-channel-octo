@@ -3,8 +3,8 @@ import { existsSync } from "node:fs";
 import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { loadStatusEnvironment } from "../src/launcher/status-environment.ts";
+import { resolveOctoBuddyApp } from "../src/launcher/paths.ts";
 
 const packageDir = resolve(import.meta.dir, "..");
 const launcherCli = join(packageDir, "src/cli.ts");
@@ -100,29 +100,26 @@ function withoutFixtureStatusEnvironment(env: NodeJS.ProcessEnv): NodeJS.Process
   return result;
 }
 
-async function makeFixtureApp(directory: string): Promise<FixtureApp> {
+async function makeFixtureApp(directory: string, executableName = "OctoBuddy"): Promise<FixtureApp> {
   const canonicalDirectory = await realpath(directory);
-  const appPath = join(canonicalDirectory, "OctoBuddy.app");
-  const executable = join(appPath, "Contents", "MacOS", "OctoBuddy");
+  const appPath = join(canonicalDirectory, `${executableName}.app`);
+  const executable = join(appPath, "Contents", "MacOS", executableName);
   const launchLog = join(canonicalDirectory, "app-launches.jsonl");
   const stopFile = join(canonicalDirectory, "stop-fixture-app");
   const stateDir = join(canonicalDirectory, "state");
   const runner = join(canonicalDirectory, "octobuddy-app-fixture.ts");
-  const rendererDirectory = join(appPath, "Contents", "Resources", "communication-renderer");
-  const rendererUrl = pathToFileURL(join(rendererDirectory, "index.html")).href;
+  const rendererUrl = "octo-preview://renderer/index.html";
   await mkdir(join(appPath, "Contents", "MacOS"), { recursive: true });
-  await mkdir(rendererDirectory, { recursive: true });
   await writeFile(join(appPath, "Contents", "Info.plist"), [
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
     "<plist version=\"1.0\"><dict>",
-    "<key>CFBundleExecutable</key><string>OctoBuddy</string>",
+    `<key>CFBundleExecutable</key><string>${executableName}</string>`,
     "<key>CFBundleIdentifier</key><string>local.octobuddy.launcher.fixture</string>",
-    "<key>CFBundleName</key><string>OctoBuddy</string>",
+    `<key>CFBundleName</key><string>${executableName}</string>`,
     "<key>CFBundlePackageType</key><string>APPL</string>",
     "<key>CFBundleVersion</key><string>1</string>",
     "</dict></plist>",
   ].join("\n"), "utf8");
-  await writeFile(join(rendererDirectory, "index.html"), "<!doctype html><title>OctoBuddy fixture</title>\n", "utf8");
 
   const appFixtureArgs = ["--launch-log", launchLog, "--stop-file", stopFile, "--renderer-url", rendererUrl];
   await writeFile(runner, [
@@ -149,6 +146,18 @@ async function makeFixtureApp(directory: string): Promise<FixtureApp> {
     stateDir,
     env: isolatedEnvironment(directory),
   };
+}
+
+async function makeResolverBundle(
+  directory: string,
+  executableName: string,
+): Promise<{ bundlePath: string; executablePath: string }> {
+  const bundlePath = join(directory, `${executableName}.app`);
+  const executablePath = join(bundlePath, "Contents", "MacOS", executableName);
+  await mkdir(join(bundlePath, "Contents", "MacOS"), { recursive: true });
+  await writeFile(executablePath, "");
+  await chmod(executablePath, 0o755);
+  return { bundlePath, executablePath: await realpath(executablePath) };
 }
 
 function launcherCommand(app: FixtureApp, ...extraArgs: string[]): string[] {
@@ -514,6 +523,32 @@ async function assertHostRejectsIdentity(
   expect(processIsAlive(listener.pid)).toBe(true);
 }
 
+test("Preview bundles in either application directory outrank the regular app", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "octobuddy-launcher-app-priority-"));
+  try {
+    const systemApplications = join(directory, "system", "Applications");
+    const userApplications = join(directory, "home", "Applications");
+    const applicationDirectories = [systemApplications, userApplications];
+    const systemPreview = await makeResolverBundle(systemApplications, "OctoBuddy Preview");
+    const systemRegular = await makeResolverBundle(systemApplications, "OctoBuddy");
+    const userPreview = await makeResolverBundle(userApplications, "OctoBuddy Preview");
+    const userRegular = await makeResolverBundle(userApplications, "OctoBuddy");
+
+    expect(await resolveOctoBuddyApp(undefined, applicationDirectories)).toEqual(systemPreview);
+    expect(await resolveOctoBuddyApp(userPreview.bundlePath, applicationDirectories)).toEqual(userPreview);
+    expect(await resolveOctoBuddyApp(userRegular.bundlePath, applicationDirectories)).toEqual(userRegular);
+
+    await rm(systemPreview.executablePath);
+    expect(await resolveOctoBuddyApp(undefined, applicationDirectories)).toEqual(userPreview);
+    await rm(userPreview.executablePath);
+    expect(await resolveOctoBuddyApp(undefined, applicationDirectories)).toEqual(systemRegular);
+    await rm(systemRegular.executablePath);
+    expect(await resolveOctoBuddyApp(undefined, applicationDirectories)).toEqual(userRegular);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("a moved app launches without the source checkout or installed Bun", async () => {
   const directory = await mkdtemp(join(tmpdir(), "octobuddy-standalone-app-"));
   let app: FixtureApp | undefined;
@@ -673,6 +708,45 @@ test("an unrelated OctoBuddy-named bundle does not block the explicitly selected
     await rm(directory, { recursive: true, force: true });
   }
 }, 20_000);
+
+test("a running OctoBuddy Preview executable blocks a second explicit launch", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "octobuddy-launcher-preview-running-"));
+  let app: FixtureApp | undefined;
+  const launchers: CapturedProcess[] = [];
+  try {
+    app = await makeFixtureApp(directory, "OctoBuddy Preview");
+    await preAcceptCdpConsent(app.stateDir);
+    const first = startInteractive(launcherCommand(app), app.env);
+    launchers.push(first);
+    await waitUntil(async () => {
+      const state = await readLauncherState(app!.stateDir);
+      return state === "ready" || state === "error" || first.finished();
+    }, 20_000);
+    expect(await readLauncherState(app.stateDir), capturedOutput(first)).toBe("ready");
+
+    const secondApp = { ...app, stateDir: join(directory, "second-state") };
+    await preAcceptCdpConsent(secondApp.stateDir);
+    const second = startInteractive(launcherCommand(secondApp), secondApp.env);
+    launchers.push(second);
+    await waitUntil(async () => {
+      const state = await readLauncherState(secondApp.stateDir);
+      return state === "ready" || state === "error" || second.finished();
+    }, 10_000);
+    expect(await readLauncherState(secondApp.stateDir), capturedOutput(second)).toBe("error");
+    expect(capturedOutput(second)).toMatch(/already running/);
+    expect(await readLaunches(app.launchLog)).toHaveLength(1);
+  } finally {
+    if (app) await stopFixtureApp(app, (await readLaunches(app.launchLog)).map((launch) => launch.pid));
+    for (const launcher of launchers) {
+      if (processIsAlive(launcher.child.pid)) launcher.child.kill("SIGTERM");
+    }
+    await Promise.all(launchers.map(async (launcher) => {
+      await launcher.child.exited;
+      await launcher.outputDone;
+    }));
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 30_000);
 
 // This exercises the CLI's piped-stdin automation path; the packaged Dock entry must show its own native consent UI.
 test("does not start OctoBuddy until the user confirms local CDP exposure", async () => {

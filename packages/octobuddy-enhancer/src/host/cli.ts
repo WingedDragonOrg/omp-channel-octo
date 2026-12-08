@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertOwnedCdp, assertProcessExecutable } from "../launcher/identity.ts";
+import { resolveOctoBuddyApp } from "../launcher/paths.ts";
 
 const packageDirectory = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -88,7 +89,8 @@ async function run(args: string[]): Promise<number> {
   try {
     const parsed = parseArguments(args);
     const identity = { ...parsed, appPath: await realpath(parsed.appPath) };
-    await assertProcessExecutable(identity.pid, identity.startedAt, join(identity.appPath, "Contents", "MacOS", "OctoBuddy"));
+    const { executablePath } = await resolveOctoBuddyApp(parsed.appPath);
+    await assertProcessExecutable(identity.pid, identity.startedAt, executablePath);
     await assertOwnedCdp(identity);
     // Load the CDP runtime only after the process, executable, and listener are verified.
     const { startHost } = await import("./index.ts");

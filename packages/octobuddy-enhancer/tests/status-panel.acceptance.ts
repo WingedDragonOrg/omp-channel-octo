@@ -32,6 +32,7 @@ const isolatedWorldName = "octobuddy-channel-status-test-world";
 async function withStatusPanelPage(
   initialStatus: ChannelStatus,
   exercise: (fixture: StatusPanelFixture) => Promise<void>,
+  rendererEntry = "index.html",
 ): Promise<void> {
   expect(existsSync(contentScriptPath)).toBe(true);
   const pluginSource = await readFile(contentScriptPath, "utf8");
@@ -40,7 +41,7 @@ async function withStatusPanelPage(
   let context: BrowserContext | undefined;
   try {
     const profileDir = join(root, "profile");
-    const targetPath = join(root, "OctoBuddy.app", "Contents", "Resources", "communication-renderer", "index.html");
+    const targetPath = join(root, "OctoBuddy Preview.app", "Contents", "Resources", "app.asar", "out", "renderer", rendererEntry);
     await Promise.all([
       mkdir(profileDir, { recursive: true }),
       mkdir(dirname(targetPath), { recursive: true }),
@@ -184,6 +185,13 @@ test("channel status starts compact and expands and collapses with the live serv
     expect(await control.getAttribute("aria-expanded")).toBe("false");
     expect(await page.getByText(/运行中会话|running sessions/i).isVisible()).toBe(false);
   });
+}, 15_000);
+
+test("the Preview conversation window renderer also hosts the channel status panel", async () => {
+  await withStatusPanelPage({ state: "online", snapshot: onlineSnapshot }, async ({ page, statusCalls }) => {
+    await page.getByRole("button", { name: /状态|status/i }).waitFor({ state: "visible" });
+    expect(await statusCalls()).toBeGreaterThan(0);
+  }, "conversation-window.html");
 }, 15_000);
 
 test("status control stays unobtrusive at the right edge and can be dragged without opening", async () => {

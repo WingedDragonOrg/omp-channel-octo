@@ -171,7 +171,8 @@ class SqliteHistoryFixture {
 }
 
 
-const editorSelector = '.wk-messageinput-editor [contenteditable="true"]';
+const composerSelector = 'form.client-message-composer[data-voice-composer]';
+const editorSelector = `${composerSelector} .im-rich-editor .tiptap[contenteditable="true"]`;
 const historyRootSelector = "[data-octobuddy-input-history-root]";
 const historyItemSelector = "[data-octobuddy-input-history-item]";
 const commandRootSelector = "[data-octobuddy-command-suggestions-root]";
@@ -189,15 +190,17 @@ function fixtureHtml(): string {
 <html><head><meta charset="utf-8"><title>Octo input history fixture</title>
 <style>
 html, body { margin: 0; height: 100%; }
-.wk-messageinput-editor { position: fixed; left: 180px; top: 420px; width: 520px; }
-.wk-messageinput-editor .tiptap.ProseMirror { min-height: 22px; outline: none; font: 14px/22px -apple-system, BlinkMacSystemFont, sans-serif; white-space: pre-wrap; }
-.wk-messageinput-editor .mention { color: #6c56c9; }
+.client-message-composer { position: fixed; left: 180px; top: 420px; width: 520px; }
+.im-rich-editor { position: relative; min-width: 0; }
+.im-rich-editor .tiptap.ProseMirror { min-height: 22px; outline: none; font: 14px/22px -apple-system, BlinkMacSystemFont, sans-serif; white-space: pre-wrap; }
+.im-rich-editor .mention { color: #6c56c9; }
 </style></head><body>
-<div class="wk-chat-conversation">
-  <div class="wk-messageinput-editor">
-    <div class="tiptap ProseMirror" contenteditable="true" role="textbox" aria-label="消息输入"></div>
+<form class="client-message-composer im-message-composer" data-voice-composer>
+  <div class="im-rich-editor" data-voice-editor>
+    <div class="tiptap ProseMirror" contenteditable="true" role="textbox" aria-label="消息正文"></div>
+    <button class="im-composer-send" type="submit" aria-label="发送"><svg data-lucide="arrow-up"></svg></button>
   </div>
-</div>
+</form>
 </body></html>`;
 }
 
@@ -250,7 +253,7 @@ async function postChat(page: Page, target: ChatTarget): Promise<void> {
 
 async function resetEditor(page: Page, html: string, caretOffset?: number): Promise<void> {
   await page.evaluate(({ html: value, caretOffset: offset }) => {
-    const editor = document.querySelector('.wk-messageinput-editor [contenteditable="true"]');
+    const editor = document.querySelector('form.client-message-composer[data-voice-composer] .im-rich-editor .tiptap[contenteditable="true"]');
     if (!(editor instanceof HTMLElement)) throw new Error("fixture composer is missing");
     editor.innerHTML = value;
     editor.focus();
@@ -372,12 +375,22 @@ async function installScripts(
       }),
     });
 
-    const editor = document.querySelector('.wk-messageinput-editor [contenteditable="true"]');
+    const editor = document.querySelector('form.client-message-composer[data-voice-composer] .im-rich-editor .tiptap[contenteditable="true"]');
     if (!(editor instanceof HTMLElement)) throw new Error("fixture composer is missing");
+    const composer = editor.closest("form");
+    if (!(composer instanceof HTMLFormElement)) throw new Error("fixture send form is missing");
     editor.addEventListener("keydown", (event) => {
       const keyboard = event as KeyboardEvent;
       if (keyboard.defaultPrevented || keyboard.key !== "Enter" || keyboard.shiftKey || keyboard.isComposing || keyboard.keyCode === 229) return;
       keyboard.preventDefault();
+      testWindow.__octoTestState.sentTexts.push(editor.innerText);
+      window.setTimeout(() => {
+        editor.innerHTML = "";
+        editor.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
+      }, 0);
+    });
+    composer.addEventListener("submit", (event) => {
+      event.preventDefault();
       testWindow.__octoTestState.sentTexts.push(editor.innerText);
       window.setTimeout(() => {
         editor.innerHTML = "";
@@ -390,12 +403,12 @@ async function installScripts(
   await page.addScriptTag({ content: historySource });
 }
 
-async function createHarness(legacySeed?: LegacySeed): Promise<Harness> {
+async function createHarness(legacySeed?: LegacySeed, rendererEntry = "index.html"): Promise<Harness> {
   expect(existsSync(inputHistoryUrl), `Expected input history script at ${inputHistoryUrl.pathname}`).toBe(true);
   const historySource = await readFile(inputHistoryUrl, "utf8");
   const commandSuggestionsSource = await readFile(commandSuggestionsUrl, "utf8");
   const root = await mkdtemp(join(tmpdir(), "octo-input-history-test-"));
-  const file = join(root, "OctoBuddy.app/Contents/Resources/communication-renderer/index.html");
+  const file = join(root, "OctoBuddy Preview.app/Contents/Resources/app.asar/out/renderer", rendererEntry);
   const historyDb = new SqliteHistoryFixture(join(root, "input-history.sqlite"));
   await mkdir(dirname(file), { recursive: true });
   await writeFile(file, fixtureHtml(), "utf8");
@@ -820,7 +833,7 @@ test("IME composition does not open history, select an entry, or send", async ()
     await sendText(harness.page, "composed history");
     await resetEditor(harness.page, "composed");
     await harness.page.evaluate(() => {
-      const editor = document.querySelector('.wk-messageinput-editor [contenteditable="true"]');
+      const editor = document.querySelector('form.client-message-composer[data-voice-composer] .im-rich-editor .tiptap[contenteditable="true"]');
       if (!(editor instanceof HTMLElement)) throw new Error("fixture composer is missing");
       editor.dispatchEvent(new KeyboardEvent("keydown", {
         key: "ArrowUp",
@@ -835,7 +848,7 @@ test("IME composition does not open history, select an entry, or send", async ()
 
     await openHistory(harness.page, "composed");
     await harness.page.evaluate(() => {
-      const editor = document.querySelector('.wk-messageinput-editor [contenteditable="true"]');
+      const editor = document.querySelector('form.client-message-composer[data-voice-composer] .im-rich-editor .tiptap[contenteditable="true"]');
       if (!(editor instanceof HTMLElement)) throw new Error("fixture composer is missing");
       editor.dispatchEvent(new KeyboardEvent("keydown", {
         key: "Enter",
@@ -862,6 +875,32 @@ test("normal text still reaches the editor send path", async () => {
     await waitFor(async () => (await stateOf(harness.page)).sentTexts.length === 1, "the normal editor send");
     expect((await harness.state()).sentTexts).toEqual(["send this message"]);
     expect(await menuVisible(harness.page)).toBe(false);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("clicking the Preview send button saves the submitted draft to input history", async () => {
+  const harness = await createHarness();
+  try {
+    await resetEditor(harness.page, "sent from Preview button");
+    await harness.page.locator(".im-composer-send").click();
+    await waitFor(async () => (await stateOf(harness.page)).sentTexts.includes("sent from Preview button"), "the Preview button submission");
+    await harness.waitForStored(defaultChat, "sent from Preview button");
+    const snapshot = harness.snapshot(defaultChat);
+    expect(snapshot.entries.map((entry) => entry.text)).toContain("sent from Preview button");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("input history attaches to the Preview conversation-window composer", async () => {
+  const harness = await createHarness(undefined, "conversation-window.html");
+  try {
+    await sendText(harness.page, "conversation-window history");
+    await openHistory(harness.page);
+    expect(await itemCount(harness.page)).toBe(1);
+    expect(await harness.page.locator(historyItemSelector).innerText()).toContain("conversation-window history");
   } finally {
     await harness.cleanup();
   }
@@ -924,7 +963,8 @@ test("native mention suggestions keep the arrow keys", async () => {
     await resetEditor(harness.page, "@Bot");
     await harness.page.evaluate(() => {
       const menu = document.createElement("div");
-      menu.className = "mention-list";
+      menu.className = "im-composer-candidates";
+      menu.dataset.kind = "mention";
       menu.textContent = "Bot";
       document.body.append(menu);
     });

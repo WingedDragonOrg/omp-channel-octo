@@ -4,10 +4,12 @@
   const existing = window[INSTANCE_KEY];
   if (existing && existing.active) return;
 
-  if (window.top !== window || window.location.protocol !== "file:") return;
-  const pagePath = window.location.pathname;
-  const allowedPage = pagePath.endsWith("/Contents/Resources/communication-renderer/index.html")
-    || pagePath.endsWith("/Contents/Resources/app.asar/out/renderer/index.html");
+  if (window.top !== window) return;
+  const url = window.location;
+  const allowedPage = url.protocol === "octo-preview:" && url.hostname === "renderer"
+    && (url.pathname === "/index.html" || url.pathname === "/conversation-window.html")
+    || url.protocol === "file:" && (url.pathname.endsWith("/Contents/Resources/communication-renderer/index.html")
+      || url.pathname.endsWith("/Contents/Resources/app.asar/out/renderer/index.html"));
   if (!allowedPage) return;
 
   const capability = window.octoEnhancer;

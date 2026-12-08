@@ -28,9 +28,9 @@ type HostEntry = { startHost(options: HostStartOptions): Promise<HostSession> };
 async function createFakeAppBundle(parent: string): Promise<string> {
   const appPath = join(parent, "OctoBuddy.app");
   const pages = [
-    "Contents/Resources/communication-renderer/index.html",
     "Contents/Resources/app.asar/out/renderer/index.html",
-    "Contents/Resources/settings/index.html",
+    "Contents/Resources/app.asar/out/renderer/conversation-window.html",
+    "Contents/Resources/app.asar/out/renderer/shell-surface.html",
   ];
   for (const page of pages) {
     const path = join(appPath, page);
@@ -40,12 +40,11 @@ async function createFakeAppBundle(parent: string): Promise<string> {
   return await realpath(appPath);
 }
 
-const communicationUrl = (appPath: string) =>
-  pathToFileURL(join(appPath, "Contents/Resources/communication-renderer/index.html")).href;
-const mainConversationUrl = (appPath: string) =>
-  `${pathToFileURL(join(appPath, "Contents/Resources/app.asar/out/renderer/index.html")).href}#/conversation`;
-const unrelatedFileUrl = (appPath: string) =>
-  pathToFileURL(join(appPath, "Contents/Resources/settings/index.html")).href;
+const communicationUrl = (_appPath: string) => "octo-preview://renderer/conversation-window.html";
+const mainConversationUrl = (_appPath: string) => "octo-preview://renderer/index.html#/conversation";
+const unrelatedFileUrl = (_appPath: string) => "octo-preview://renderer/shell-surface.html";
+const bundledRendererUrl = (appPath: string, entry: "index.html" | "conversation-window.html" | "shell-surface.html") =>
+  pathToFileURL(join(appPath, "Contents", "Resources", "app.asar", "out", "renderer", entry)).href;
 
 async function loadHostEntry(): Promise<HostEntry> {
   // Keep the missing production entry a test failure, not a test-file load failure.
@@ -277,46 +276,85 @@ test("opening Zed does not pass the enhancer HTTP credentials to the editor", as
   }
 }, 10_000);
 
-test("matches every content_scripts entry and limits file pages to the two OctoBuddy entry points", async () => {
+test("matches content scripts only on exact installed chat renderer entries", async () => {
   await withHost(async (root, fixture, appPath) => {
     const pluginRoot = join(root, "plugins");
     await writePlugin(pluginRoot, {
       id: "match-probe",
       contentScripts: [
+        { matches: ["octo-preview://renderer/*"], js: ["preview-page.js"] },
         { matches: ["file:///*"], js: ["file-page.js"] },
         { matches: ["https://must-not-match.invalid/*"], js: ["https-page.js"] },
       ],
       files: {
+        "preview-page.js": 'document.documentElement.dataset.previewPage = "ran";',
         "file-page.js": 'document.documentElement.dataset.filePage = "ran";',
         "https-page.js": 'document.documentElement.dataset.httpsPage = "ran";',
       },
     });
-    const forgedAppPath = await createFakeAppBundle(join(root, "untrusted"));
-    await fixture.addTarget({ id: "communication-view", url: communicationUrl(appPath), title: "Octo Communication" });
-    await fixture.addTarget({ id: "main-conversation", url: mainConversationUrl(appPath), title: "OctoBuddy" });
-    await fixture.addTarget({ id: "unrelated-file-view", url: unrelatedFileUrl(appPath), title: "OctoBuddy settings" });
+    await fixture.addTarget({ id: "conversation-window", url: communicationUrl(appPath), title: "OctoBuddy Preview" });
+    await fixture.addTarget({ id: "main-conversation", url: mainConversationUrl(appPath), title: "OctoBuddy Preview" });
+    await fixture.addTarget({ id: "unrelated-renderer-view", url: unrelatedFileUrl(appPath), title: "OctoBuddy Preview" });
+    await fixture.addTarget({ id: "installed-main-renderer", url: `${bundledRendererUrl(appPath, "index.html")}#/conversation`, title: "OctoBuddy main renderer" });
+    await fixture.addTarget({ id: "installed-conversation-window", url: bundledRendererUrl(appPath, "conversation-window.html"), title: "OctoBuddy conversation renderer" });
+    await fixture.addTarget({ id: "installed-unrelated-view", url: bundledRendererUrl(appPath, "shell-surface.html"), title: "Unrelated installed renderer" });
+    await fixture.addTarget({ id: "foreign-app-main", url: bundledRendererUrl(join(root, "Other.app"), "index.html"), title: "Different app renderer" });
+    await fixture.addTarget({ id: "queried-installed-main", url: `${bundledRendererUrl(appPath, "index.html")}?unexpected=1`, title: "Installed renderer URL with query" });
     await fixture.addTarget({
-      id: "forged-communication-view",
-      url: communicationUrl(forgedAppPath),
-      title: "Forged Octo Communication",
+      id: "wrong-renderer-origin",
+      url: "octo-preview://elsewhere/conversation-window.html",
+      title: "Wrong renderer origin",
+    });
+    await fixture.addTarget({
+      id: "other-renderer-page",
+      url: "octo-preview://renderer/shell-surface.html",
+      title: "OctoBuddy shell",
+    });
+    await fixture.addTarget({
+      id: "queried-renderer",
+      url: "octo-preview://renderer/index.html?unexpected=1",
+      title: "Renderer URL with query",
+    });
+    await fixture.addTarget({
+      id: "ported-renderer",
+      url: "octo-preview://renderer:4567/index.html",
+      title: "Renderer URL with port",
     });
     return { pluginDirectories: [pluginRoot] };
   }, async (_host, fixture) => {
-    await waitUntil(async () => (await fixture.effects("communication-view", "communication-view-main")).dataset.filePage === "ran");
-    await waitUntil(async () => (await fixture.effects("main-conversation", "main-conversation-main")).dataset.filePage === "ran");
-    const communication = await fixture.effects("communication-view", "communication-view-main");
+    await waitUntil(async () => (await fixture.effects("conversation-window", "conversation-window-main")).dataset.previewPage === "ran");
+    await waitUntil(async () => (await fixture.effects("main-conversation", "main-conversation-main")).dataset.previewPage === "ran");
+    await waitUntil(async () => (await fixture.effects("installed-main-renderer", "installed-main-renderer-main")).dataset.filePage === "ran");
+    await waitUntil(async () => (await fixture.effects("installed-conversation-window", "installed-conversation-window-main")).dataset.filePage === "ran");
+    const conversation = await fixture.effects("conversation-window", "conversation-window-main");
     const main = await fixture.effects("main-conversation", "main-conversation-main");
-    const unrelated = await fixture.effects("unrelated-file-view", "unrelated-file-view-main");
-    const forged = await fixture.effects("forged-communication-view", "forged-communication-view-main");
+    const unrelated = await fixture.effects("unrelated-renderer-view", "unrelated-renderer-view-main");
+    const installedMain = await fixture.effects("installed-main-renderer", "installed-main-renderer-main");
+    const installedConversation = await fixture.effects("installed-conversation-window", "installed-conversation-window-main");
+    const installedUnrelated = await fixture.effects("installed-unrelated-view", "installed-unrelated-view-main");
+    const foreignApp = await fixture.effects("foreign-app-main", "foreign-app-main-main");
+    const queriedInstalled = await fixture.effects("queried-installed-main", "queried-installed-main-main");
+    const wrongOrigin = await fixture.effects("wrong-renderer-origin", "wrong-renderer-origin-main");
+    const otherPage = await fixture.effects("other-renderer-page", "other-renderer-page-main");
+    const queried = await fixture.effects("queried-renderer", "queried-renderer-main");
+    const ported = await fixture.effects("ported-renderer", "ported-renderer-main");
 
-    expect(communication.dataset.filePage).toBe("ran");
-    expect(main.dataset.filePage).toBe("ran");
+    expect(conversation.dataset.previewPage).toBe("ran");
+    expect(main.dataset.previewPage).toBe("ran");
+    expect(installedMain.dataset.filePage).toBe("ran");
+    expect(installedConversation.dataset.filePage).toBe("ran");
+    expect(installedUnrelated.dataset.filePage).toBeUndefined();
+    expect(foreignApp.dataset.filePage).toBeUndefined();
+    expect(queriedInstalled.dataset.filePage).toBeUndefined();
     expect(main.elementIds).not.toContain("octo-enhancer-toolbar");
-    expect(communication.elementIds).not.toContain("octo-enhancer-toolbar");
-    expect(communication.dataset.httpsPage).toBeUndefined();
+    expect(conversation.elementIds).not.toContain("octo-enhancer-toolbar");
+    expect(conversation.dataset.httpsPage).toBeUndefined();
     expect(main.dataset.httpsPage).toBeUndefined();
-    expect(unrelated.dataset.filePage).toBeUndefined();
-    expect(forged.dataset.filePage).toBeUndefined();
+    expect(unrelated.dataset.previewPage).toBeUndefined();
+    expect(wrongOrigin.dataset.previewPage).toBeUndefined();
+    expect(otherPage.dataset.previewPage).toBeUndefined();
+    expect(queried.dataset.previewPage).toBeUndefined();
+    expect(ported.dataset.previewPage).toBeUndefined();
   });
 }, 10_000);
 
@@ -325,7 +363,7 @@ test("rechecks the current hash route before a delayed document_idle script exec
     const pluginRoot = join(root, "plugins");
     await writePlugin(pluginRoot, {
       id: "idle-route-probe",
-      contentScripts: [{ matches: ["file:///*"], include_globs: ["*#/conversation"], js: ["idle.js"], run_at: "document_idle" }],
+      contentScripts: [{ matches: ["octo-preview://renderer/*"], include_globs: ["*#/conversation"], js: ["idle.js"], run_at: "document_idle" }],
       files: { "idle.js": 'document.documentElement.dataset.idleRouteProbe = "ran";' },
     });
     const targetId = "conversation-idle";
@@ -352,7 +390,7 @@ test("rechecks frame policy after navigation and never injects into child frames
     const pluginRoot = join(root, "plugins");
     await writePlugin(pluginRoot, {
       id: "frame-probe",
-      contentScripts: [{ matches: ["file:///*"], js: ["frame.js"], all_frames: true }],
+      contentScripts: [{ matches: ["octo-preview://renderer/*"], js: ["frame.js"], all_frames: true }],
       files: { "frame.js": 'document.documentElement.dataset.frameProbe = "ran";' },
     });
     await fixture.addTarget({
@@ -392,7 +430,7 @@ test("isolates management scripts and does not expose getAll to a page that forg
     const pluginRoot = join(root, "plugins");
     await writePlugin(pluginRoot, {
       id: "unprivileged-plugin",
-      contentScripts: [{ matches: ["file:///*"], js: ["content.js"] }],
+      contentScripts: [{ matches: ["octo-preview://renderer/*"], js: ["content.js"] }],
       files: { "content.js": 'document.documentElement.dataset.unprivileged = "ran";' },
     });
     await fixture.addTarget({ id: "communication-management", url: communicationUrl(appPath), title: "Octo Communication" });
@@ -451,12 +489,12 @@ test("a failing plugin does not prevent a separate valid plugin from injecting",
     const pluginRoot = join(root, "plugins");
     await writePlugin(pluginRoot, {
       id: "broken-plugin",
-      contentScripts: [{ matches: ["file:///*"], js: ["broken.js"] }],
+      contentScripts: [{ matches: ["octo-preview://renderer/*"], js: ["broken.js"] }],
       files: { "broken.js": "if (" },
     });
     await writePlugin(pluginRoot, {
       id: "working-plugin",
-      contentScripts: [{ matches: ["file:///*"], js: ["working.js"] }],
+      contentScripts: [{ matches: ["octo-preview://renderer/*"], js: ["working.js"] }],
       files: { "working.js": 'document.documentElement.dataset.survivingPlugin = "ran";' },
     });
     await fixture.addTarget({ id: "communication-plugin-isolation", url: communicationUrl(appPath), title: "Octo Communication" });
@@ -487,7 +525,7 @@ test("Zed requires a trusted plugin gesture, preserves path:line:column, and rev
     `;
     await writePlugin(pluginRoot, {
       id: "zed-open",
-      contentScripts: [{ matches: ["file:///*"], js: ["zed.js"] }],
+      contentScripts: [{ matches: ["octo-preview://renderer/*"], js: ["zed.js"] }],
       files: { "zed.js": pluginSource },
     });
     await fixture.addTarget({ id: "communication-zed", url: communicationUrl(appPath), title: "Octo Communication" });
@@ -527,7 +565,7 @@ test("reports incomplete disable when a plugin leaves DOM UI without a disposer"
     const pluginRoot = join(root, "plugins");
     await writePlugin(pluginRoot, {
       id: "residual-ui",
-      contentScripts: [{ matches: ["file:///*"], js: ["ui.js"] }],
+      contentScripts: [{ matches: ["octo-preview://renderer/*"], js: ["ui.js"] }],
       files: {
         "ui.js": `
           const panel = document.createElement("aside");
@@ -574,7 +612,7 @@ test("revokes Zed after navigation invalidates a context captured before realpat
     await writeFile(filePath, "valid file\n");
     await writePlugin(pluginRoot, {
       id: "zed-open",
-      contentScripts: [{ matches: ["file:///*"], js: ["zed.js"] }],
+      contentScripts: [{ matches: ["octo-preview://renderer/*"], js: ["zed.js"] }],
       files: {
         "zed.js": `
           const button = document.createElement("button");
@@ -666,7 +704,7 @@ test("stopping reports an unremoved plugin element", async () => {
     const pluginRoot = join(root, "plugins");
     await writePlugin(pluginRoot, {
       id: "residual-stop",
-      contentScripts: [{ matches: ["file:///*"], js: ["ui.js"] }],
+      contentScripts: [{ matches: ["octo-preview://renderer/*"], js: ["ui.js"] }],
       files: { "ui.js": 'const node = document.createElement("aside"); node.id = "residual-stop-ui"; document.body.appendChild(node);' },
     });
     await fixture.addTarget({ id: "residual-stop-target", url: communicationUrl(appPath) });
@@ -689,7 +727,7 @@ test("stopping the host detaches its CDP session and prevents later page injecti
     const pluginRoot = join(root, "plugins");
     await writePlugin(pluginRoot, {
       id: "stop-probe",
-      contentScripts: [{ matches: ["file:///*"], js: ["probe.js"] }],
+      contentScripts: [{ matches: ["octo-preview://renderer/*"], js: ["probe.js"] }],
       files: { "probe.js": 'document.documentElement.dataset.stopProbe = "ran";' },
     });
     await fixture.addTarget({ id: "before-stop", url: communicationUrl(appPath) });
@@ -753,7 +791,7 @@ test("input history persists through the authorized status bridge across host re
     const pluginRoot = join(root, "untrusted-plugins");
     await writePlugin(pluginRoot, {
       id: "untrusted-history-plugin",
-      contentScripts: [{ matches: ["file:///*"], js: ["plugin.js"] }],
+      contentScripts: [{ matches: ["octo-preview://renderer/*"], js: ["plugin.js"] }],
       files: { "plugin.js": "" },
     });
     await fixture.addTarget({ id: targetId, url: communicationUrl(appPath) });

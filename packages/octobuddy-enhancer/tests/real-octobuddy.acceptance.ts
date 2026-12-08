@@ -6,19 +6,19 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { assertOwnedCdp, processStartIdentity } from "../src/launcher/identity.ts";
+import { assertOwnedCdp, assertProcessExecutable, processStartIdentity } from "../src/launcher/identity.ts";
 import { resolveOctoBuddyApp } from "../src/launcher/paths.ts";
 import { createFakeZed } from "./fixtures/host.ts";
 
 /**
  * Prerequisites: Bun, the package's `chrome-remote-interface` dependency, Node on PATH for
- * the fake-Zed fixture, `/bin/ps` and `lsof`, and an installed OctoBuddy.app whose child
- * prints its loopback ephemeral CDP URL and opens `Contents/Resources/app.asar/out/renderer/index.html`.
- * The status acceptance also observes the installed communication renderer and uses only a disposable loopback HTTP fixture.
+ * the fake-Zed fixture, `/bin/ps` and `lsof`, and an installed OctoBuddy Preview.app. Its main
+ * process loads the chat renderer from its bundled `out/renderer/index.html` via BrowserWindow.loadFile.
+ * The status acceptance also observes the installed Preview main renderer and uses only a disposable loopback HTTP fixture.
  * The child uses no login and does not click the ordinary HTTP link. HOME, OCTOBUDDY_HOME,
  * workspace, fake Zed, and Electron's `--user-data-dir` are created under one temporary root;
  * the app child receives E2E_TEST=1 and does not reuse the user's instance.
- */
+*/
 
 
 type CdpTarget = {
@@ -332,19 +332,31 @@ async function send<T>(client: CdpClient, method: string, params: Record<string,
 async function evaluate<T>(client: CdpClient, sessionId: string, expression: string): Promise<T> {
   const response = await send<{
     result?: { value?: T };
-    exceptionDetails?: { text?: string };
+    exceptionDetails?: { text?: string; exception?: { description?: string } };
   }>(client, "Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, sessionId);
-  if (response.exceptionDetails) throw new Error(`Page evaluation failed: ${response.exceptionDetails.text ?? "unknown exception"}`);
+  if (response.exceptionDetails) throw new Error(`Page evaluation failed: ${response.exceptionDetails.exception?.description ?? response.exceptionDetails.text ?? "unknown exception"}`);
   return response.result?.value as T;
 }
 
 function pagePath(url: string): string | undefined {
   try {
     const parsed = new URL(url);
-    return parsed.protocol === "file:" ? parsed.pathname : undefined;
+    if (parsed.protocol === "file:") {
+      if (parsed.hostname !== "" || parsed.username !== "" || parsed.password !== "" || parsed.port !== "" || parsed.search !== "") return undefined;
+      return parsed.pathname;
+    }
+    if (parsed.protocol === "octo-preview:" && parsed.hostname === "renderer"
+      && parsed.username === "" && parsed.password === "" && parsed.port === "" && parsed.search === "") {
+      return `${parsed.protocol}//${parsed.hostname}${parsed.pathname}`;
+    }
+    return undefined;
   } catch {
     return undefined;
   }
+}
+
+function installedRendererUrl(bundlePath: string, entry: "index.html" | "conversation-window.html"): string {
+  return pathToFileURL(join(bundlePath, "Contents", "Resources", "app.asar", "out", "renderer", entry)).href;
 }
 
 async function waitForMainTarget(port: number, expectedPath: string): Promise<CdpTarget> {
@@ -581,7 +593,7 @@ async function readRendererChatEvents(client: CdpClient, sessionId: string): Pro
 }
 
 
-test("real installed OctoBuddy loads and disposes the Zed and channel status plugins in isolation", async () => {
+test("real installed OctoBuddy Preview loads and disposes the Zed and channel status plugins in isolation", async () => {
   const app = await resolveOctoBuddyApp();
 
   const root = await mkdtemp(join(tmpdir(), "octobuddy-real-zed-"));
@@ -647,7 +659,11 @@ test("real installed OctoBuddy loads and disposes the Zed and channel status plu
     const port = await waitForCdpPort(child, stderr);
     expect(port).toBeGreaterThan(0);
     const startedAt = await processStartIdentity(childPid);
+    await assertProcessExecutable(childPid, startedAt, app.executablePath);
     await assertOwnedCdp({ port, pid: childPid, startedAt });
+    const expectedRendererPath = pagePath(installedRendererUrl(app.bundlePath, "index.html"));
+    if (!expectedRendererPath) throw new Error("Could not construct the installed chat renderer URL");
+    const target = await waitForMainTarget(port, expectedRendererPath);
 
     restoreHostEnvironment = setProcessEnvironment({
       HOME: paths.home,
@@ -675,9 +691,6 @@ test("real installed OctoBuddy loads and disposes the Zed and channel status plu
     expect(Number(browserWebSocket.port)).toBe(port);
     browser = await cdp({ target: version.webSocketDebuggerUrl });
 
-    const rendererPath = join(app.bundlePath, "Contents", "Resources", "app.asar", "out", "renderer", "index.html");
-    const expectedRendererPath = new URL(pathToFileURL(rendererPath).href).pathname;
-    const target = await waitForMainTarget(port, expectedRendererPath);
     const attached = await send<{ sessionId: string }>(browser, "Target.attachToTarget", {
       targetId: target.id,
       flatten: true,
@@ -776,86 +789,107 @@ test("real installed OctoBuddy loads and disposes the Zed and channel status plu
       hasAction: false,
     });
 
-    // The isolated, unauthenticated renderer starts without a selected chat. Later,
-    // controlled channel values exercise its actual shared instance and observer.
-    const communicationPagePath = join(
-      app.bundlePath,
-      "Contents",
-      "Resources",
-      "communication-renderer",
-      "index.html",
-    );
-    expect((await stat(communicationPagePath)).isFile()).toBe(true);
-    const communicationPageUrl = pathToFileURL(communicationPagePath).href;
-    const communicationPath = new URL(communicationPageUrl).pathname;
-    const communicationTarget = await waitForMainTarget(port, communicationPath);
-    expect(pagePath(communicationTarget.url)).toBe(communicationPath);
-    const communicationAttachment = await send<{ sessionId: string }>(browser, "Target.attachToTarget", {
-      targetId: communicationTarget.id,
-      flatten: true,
-    });
-    const communicationSessionId = communicationAttachment.sessionId;
-    await send(browser, "Page.enable", {}, communicationSessionId);
-    await send(browser, "Runtime.enable", {}, communicationSessionId);
+    // The isolated Preview main renderer starts without a selected chat. Adapt its live
+    // sessions.message snapshot in this disposable process to exercise the status contract.
+    const communicationSessionId = pageSessionId;
     await waitUntil(async () => {
       try {
-        return await evaluate<boolean>(browser!, communicationSessionId, "typeof window.__octobuddyStatusNavigation?.dispose === 'function'");
+        return await evaluate<boolean>(browser!, communicationSessionId, "typeof window.__octobuddyStatusNavigation?.getCurrentChat === 'function'");
       } catch {
         return false;
       }
-    }, "the installed main-world channel navigation observer", 10_000);
+    }, "the installed main-world chat navigation observer", 10_000);
+    const messagesButton = await evaluate<ActionBox>(browser, communicationSessionId, `(() => {
+      const button = [...document.querySelectorAll("button")].find(element =>
+        element.getAttribute("aria-label") === "消息" || element.textContent.trim() === "消息");
+      if (!button) throw new Error("Messages navigation is unavailable");
+      const rect = button.getBoundingClientRect();
+      return { accessibleName: "消息", x: rect.x, y: rect.y, width: rect.width, height: rect.height, inViewport: true, disabled: button.disabled };
+    })()`);
+    await dispatchMouseClick(browser, communicationSessionId, messagesButton);
+    await waitUntil(async () => await evaluate<boolean>(browser!, communicationSessionId,
+      'document.querySelectorAll(".client-message-pane").length === 1'), "the Preview message pane", 10_000);
     const rendererProbe = await evaluate<{
-      appModuleUrl: string;
+      paneCount: number;
       initialIdentity: RendererChatIdentity | null;
       observerInstalled: boolean;
-    }>(browser, communicationSessionId, `(async () => {
-      const appLinks = [...document.querySelectorAll('link[rel="modulepreload"]')]
-        .filter((element) => /\\/App-[^/]+\\.js$/.test(element.href));
-      if (appLinks.length !== 1) throw new Error("Expected one installed OctoBuddy App module preload");
-      const appModule = await import(appLinks[0].href);
-      const shared = appModule.i?.shared;
-      if (!shared) throw new Error("Installed App module has no shared instance");
-      const initialChannel = shared.openChannel;
-      const identityOf = (channel) => channel
-        && [1, 2, 5].includes(channel.channelType)
-        && typeof channel.channelID === "string"
-        ? { channelType: channel.channelType, channelId: channel.channelID }
-        : null;
-      const probe = { shared, originalOpenChannel: initialChannel, identityOf, events: [], listener: undefined };
+    }>(browser, communicationSessionId, `(() => {
+      const panes = document.querySelectorAll(".client-message-pane");
+      if (panes.length !== 1) throw new Error("Expected one installed message pane; page: " + document.body.innerText.slice(0, 500));
+      const root = panes[0];
+      const fiberKey = Object.getOwnPropertyNames(root).find((key) => key.startsWith("__reactFiber$"));
+      let fiber = fiberKey ? root[fiberKey] : null;
+      let message;
+      while (fiber && typeof fiber === "object") {
+        const props = fiber.memoizedProps ?? fiber.pendingProps;
+        const candidate = props?.sessions?.message;
+        if (typeof candidate?.getNavigationSnapshot === "function") {
+          message = candidate;
+          break;
+        }
+        fiber = fiber.return;
+      }
+      if (!message) throw new Error("Installed message pane has no sessions.message navigation API");
+      const originalDescriptor = Object.getOwnPropertyDescriptor(message, "getNavigationSnapshot");
+      const initialSnapshot = message.getNavigationSnapshot();
+      const identityOf = (snapshot) => {
+        if (snapshot?.pendingSelection) return null;
+        const channel = snapshot?.selected;
+        return channel && [1, 2, 5].includes(channel.type) && typeof channel.id === "string"
+          ? { channelType: channel.type, channelId: channel.id }
+          : null;
+      };
+      const probe = {
+        message,
+        snapshot: { selected: null, pendingSelection: null, exitPreparing: false },
+        identityOf,
+        events: [],
+        listener: undefined,
+        restore() {
+          window.removeEventListener("message", probe.listener);
+          if (originalDescriptor) Object.defineProperty(message, "getNavigationSnapshot", originalDescriptor);
+          else delete message.getNavigationSnapshot;
+          delete window[${JSON.stringify(rendererChatProbeKey)}];
+        },
+      };
+      Object.defineProperty(message, "getNavigationSnapshot", {
+        configurable: true,
+        writable: true,
+        value: () => probe.snapshot,
+      });
       probe.listener = (event) => {
-        const message = event.data;
-        if (event.source === window && message?.type === "octobuddy-enhancer:chat") {
+        const value = event.data;
+        if (event.source === window && value?.type === "octobuddy-enhancer:chat") {
           probe.events.push({
-            type: message.type,
-            channelType: message.channelType ?? null,
-            channelId: message.channelId ?? null,
+            type: value.type,
+            channelType: value.channelType ?? null,
+            channelId: value.channelId ?? null,
           });
         }
       };
       Object.defineProperty(window, ${JSON.stringify(rendererChatProbeKey)}, { configurable: true, value: probe });
       window.addEventListener("message", probe.listener);
       return {
-        appModuleUrl: appLinks[0].href,
-        initialIdentity: identityOf(initialChannel),
-        observerInstalled: typeof window.__octobuddyStatusNavigation?.dispose === "function",
+        paneCount: panes.length,
+        initialIdentity: identityOf(initialSnapshot),
+        observerInstalled: typeof window.__octobuddyStatusNavigation?.getCurrentChat === "function",
       };
     })()`);
-    expect(rendererProbe.appModuleUrl).toMatch(/\/App-[^/]+\.js$/);
+    expect(rendererProbe.paneCount).toBe(1);
     expect(rendererProbe.observerInstalled).toBe(true);
     expect(rendererProbe.initialIdentity).toBeNull();
     await evaluate(browser, communicationSessionId, `window.postMessage({ type: ${JSON.stringify(rendererChatRequestType)} }, "*")`);
     await waitUntil(async () => (await readRendererChatEvents(browser!, communicationSessionId)).length > 0,
-      "the observer's initial selection from the installed App module", 10_000);
+      "the observer's empty message-session selection", 10_000);
     expect(await readRendererChatEvents(browser, communicationSessionId)).toContainEqual({
       type: "octobuddy-enhancer:chat",
       channelType: null,
       channelId: null,
     });
-    // The unauthenticated fixture keeps the communication view at zero size; emulate an open view.
     await send(browser, "Emulation.setDeviceMetricsOverride", {
       width: 1024, height: 768, deviceScaleFactor: 1, mobile: false,
     }, communicationSessionId);
-    let communicationFrameTree: { frameTree: { frame: { url: string; parentId?: string } } } | undefined;
+    let mainFrameTree: { frameTree: { frame: { url: string; parentId?: string } } } | undefined;
     await waitUntil(async () => {
       try {
         const frameTree = await send<{ frameTree: { frame: { url: string; parentId?: string } } }>(
@@ -864,13 +898,13 @@ test("real installed OctoBuddy loads and disposes the Zed and channel status plu
           {},
           communicationSessionId,
         );
-        communicationFrameTree = frameTree;
-        return pagePath(frameTree.frameTree.frame.url) === communicationPath;
+        mainFrameTree = frameTree;
+        return pagePath(frameTree.frameTree.frame.url) === expectedRendererPath;
       } catch {
         return false;
       }
-    }, "the installed communication renderer main frame", 15_000);
-    expect(communicationFrameTree?.frameTree.frame.parentId).toBeUndefined();
+    }, "the installed Preview main renderer frame", 15_000);
+    expect(mainFrameTree?.frameTree.frame.parentId).toBeUndefined();
 
     await waitUntil(async () => {
       try {
@@ -952,11 +986,27 @@ test("real installed OctoBuddy loads and disposes the Zed and channel status plu
       }>(browser!, communicationSessionId, `(() => {
         const probe = window[${JSON.stringify(rendererChatProbeKey)}];
         const before = probe.events.length;
-        probe.shared.openChannel = ${JSON.stringify(channel)};
+        probe.snapshot.pendingSelection = null;
+        probe.snapshot.selected = ${JSON.stringify(channel === null ? null : { id: channel.channelID, type: channel.channelType })};
         return {
           before,
           after: probe.events.length,
-          identity: probe.identityOf(probe.shared.openChannel),
+          identity: probe.identityOf(probe.snapshot),
+        };
+      })()`);
+    const assignRendererPending = async (channel: RendererChannel) =>
+      evaluate<{
+        before: number;
+        after: number;
+        identity: RendererChatIdentity | null;
+      }>(browser!, communicationSessionId, `(() => {
+        const probe = window[${JSON.stringify(rendererChatProbeKey)}];
+        const before = probe.events.length;
+        probe.snapshot.pendingSelection = { id: ${JSON.stringify(channel.channelID)}, type: ${channel.channelType} };
+        return {
+          before,
+          after: probe.events.length,
+          identity: window.__octobuddyStatusNavigation.getCurrentChat(),
         };
       })()`);
     const assertRendererEvent = async (identity: RendererChatIdentity | null, description: string, after: number) => {
@@ -980,7 +1030,7 @@ test("real installed OctoBuddy loads and disposes the Zed and channel status plu
     expect(groupAssignment.identity).toEqual({ channelType: 2, channelId: controlledGroup.channelID });
     expect(groupAssignment.after).toBe(groupAssignment.before);
     await assertRendererEvent({ channelType: 2, channelId: controlledGroup.channelID },
-      "silent shared.openChannel assignment to publish through the main-world observer", groupAssignment.after);
+      "confirmed sessions.message selection to publish through the main-world observer", groupAssignment.after);
     await waitUntil(async () => {
       const text = await rendererStatusText();
       return text.includes(`群聊 ${controlledGroup.channelID}`) && text.includes("空闲");
@@ -1002,13 +1052,32 @@ test("real installed OctoBuddy loads and disposes the Zed and channel status plu
       `ssh://fixture${pathToFileURL(await realpath(fileUrlPath)).pathname}:37`,
     ];
     expect((await readZedArguments(fakeZed.argvFile))[2]).toEqual(expectedGroup);
+    const pendingThread = await assignRendererPending(controlledThread);
+    expect(pendingThread.identity).toBeNull();
+    expect(pendingThread.after).toBe(pendingThread.before);
+    await assertRendererEvent(null,
+      "an unconfirmed pending thread selection to clear the current identity", pendingThread.after);
+    await waitUntil(async () => (await rendererStatusText()).includes("无法识别当前聊天"),
+      "the status panel to clear the prior group while thread selection is pending", 10_000);
+    const pendingLink = await evaluate<ActionBox>(browser, communicationSessionId, `(() => {
+      const link = document.createElement("a");
+      link.href = ${JSON.stringify(groupZedUrl)};
+      link.textContent = "Pending Zed file";
+      Object.assign(link.style, { position: "fixed", left: "24px", top: "310px", zIndex: "2147483647" });
+      document.body.append(link);
+      const rect = link.getBoundingClientRect();
+      return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+    })()`);
+    await dispatchMouseClick(browser, communicationSessionId, pendingLink);
+    await Bun.sleep(350);
+    expect(await readZedArguments(fakeZed.argvFile)).toHaveLength(3);
 
 
     const threadAssignment = await assignRendererChannel(controlledThread);
     expect(threadAssignment.identity).toEqual({ channelType: 5, channelId: controlledThread.channelID });
     expect(threadAssignment.after).toBe(threadAssignment.before);
     await assertRendererEvent({ channelType: 5, channelId: controlledThread.channelID },
-      "silent shared.openChannel reassignment to publish a chat change", threadAssignment.after);
+      "confirmed sessions.message selection to publish a chat change", threadAssignment.after);
     await waitUntil(async () => {
       const text = await rendererStatusText();
       return text.includes(`话题 ${controlledThread.channelID}`) && text.includes("空闲");
@@ -1075,15 +1144,11 @@ test("real installed OctoBuddy loads and disposes the Zed and channel status plu
     const clearedAssignment = await assignRendererChannel(null);
     expect(clearedAssignment.identity).toBeNull();
     expect(clearedAssignment.after).toBe(clearedAssignment.before);
-    await assertRendererEvent(null, "silent shared.openChannel clearing to publish an unknown-chat update", clearedAssignment.after);
+    await assertRendererEvent(null, "cleared sessions.message selection to publish an unknown-chat update", clearedAssignment.after);
     await waitUntil(async () => (await rendererStatusText()).includes("无法识别当前聊天"),
       "the real panel to clear the previous chat after selection is removed", 10_000);
-    await evaluate(browser, communicationSessionId, `(() => {
-      const probe = window[${JSON.stringify(rendererChatProbeKey)}];
-      probe.shared.openChannel = probe.originalOpenChannel;
-    })()`);
 
-    // Verify the command suggestion plugin against the installed communication renderer.
+    // Verify the command suggestion plugin against the installed Preview main renderer.
     // The unauthenticated child normally has no ChatComposer; record that limitation instead of
     // fabricating a composer or sending a message. A logged-in or pre-rendered composer, when
     // present, is exercised only with Tab/Escape and ordinary editing commands.
@@ -1096,7 +1161,7 @@ test("real installed OctoBuddy loads and disposes the Zed and channel status plu
       rootPresent: boolean;
       rootHidden: boolean | null;
     }>(browser, communicationSessionId, `(() => {
-      const editor = document.querySelector('.wk-messageinput-editor [contenteditable="true"]');
+      const editor = document.querySelector('.im-rich-editor .tiptap[contenteditable="true"]');
       const root = document.querySelector("[data-octobuddy-command-suggestions-root]");
       return {
         composerAvailable: Boolean(editor),
@@ -1127,7 +1192,7 @@ test("real installed OctoBuddy loads and disposes the Zed and channel status plu
     } else {
       // Never send a message in the isolated app: completion uses Tab, not Enter.
       await evaluate(browser, communicationSessionId, `(() => {
-        const editor = document.querySelector('.wk-messageinput-editor [contenteditable="true"]');
+        const editor = document.querySelector('.im-rich-editor .tiptap[contenteditable="true"]');
         if (!(editor instanceof HTMLElement)) throw new Error("command composer is missing");
         editor.focus();
         const selection = window.getSelection();
@@ -1155,7 +1220,7 @@ test("real installed OctoBuddy loads and disposes the Zed and channel status plu
       }, communicationSessionId);
       await waitUntil(async () => await evaluate<boolean>(browser!, communicationSessionId,
         `(() => {
-          const editor = document.querySelector('.wk-messageinput-editor [contenteditable="true"]');
+          const editor = document.querySelector('.im-rich-editor .tiptap[contenteditable="true"]');
           return editor instanceof HTMLElement && editor.innerText.trim() === "/status";
         })()`), "the installed composer to complete /status without sending", 10_000);
       expect(statusFixture.requests().some((request) => {
@@ -1165,7 +1230,7 @@ test("real installed OctoBuddy loads and disposes the Zed and channel status plu
           && url.searchParams.get("channelId") === controlledThread.channelID;
       })).toBe(true);
       await evaluate(browser, communicationSessionId, `(() => {
-        const editor = document.querySelector('.wk-messageinput-editor [contenteditable="true"]');
+        const editor = document.querySelector('.im-rich-editor .tiptap[contenteditable="true"]');
         if (!(editor instanceof HTMLElement)) throw new Error("command composer is missing");
         editor.focus();
         document.execCommand("selectAll");
@@ -1173,7 +1238,7 @@ test("real installed OctoBuddy loads and disposes the Zed and channel status plu
         return editor.innerText;
       })()`);
       expect(await evaluate<string>(browser, communicationSessionId,
-        `document.querySelector('.wk-messageinput-editor [contenteditable="true"]').innerText.trim()`)).toBe("");
+        `document.querySelector('.im-rich-editor .tiptap[contenteditable="true"]').innerText.trim()`)).toBe("");
       await evaluate(browser, communicationSessionId,
         `document.documentElement.dataset.octobuddyCommandComposer = "verified"`);
     }
@@ -1223,6 +1288,7 @@ test("real installed OctoBuddy loads and disposes the Zed and channel status plu
     const disposedPrefix = "zed-e2e-reloaded";
     await host.stop();
     host = undefined;
+    await evaluate(browser, communicationSessionId, `window[${JSON.stringify(rendererChatProbeKey)}]?.restore()`);
     restoreHostEnvironment();
     restoreHostEnvironment = undefined;
     await waitUntil(async () => (await probeActionCount(browser!, pageSessionId!, disposedPrefix)) === 0,

@@ -4,10 +4,15 @@
   const existing = window[INSTANCE_KEY];
   if (existing && existing.active) return;
 
-  if (window.top !== window || window.location.protocol !== "file:") return;
-  // Only the communication renderer owns the entry; the main renderer is intentionally excluded.
-  if (!window.location.pathname.endsWith("/Contents/Resources/communication-renderer/index.html")) return;
-
+  const PREVIEW_RENDERER_PATHS = new Set(["/index.html", "/conversation-window.html"]);
+  const previewLocation = window.location;
+  const previewEntry =
+    (previewLocation.protocol === "octo-preview:"
+      && previewLocation.host === "renderer"
+      && PREVIEW_RENDERER_PATHS.has(previewLocation.pathname))
+    || (previewLocation.protocol === "file:"
+      && /\/out\/renderer\/(?:index|conversation-window)\.html$/.test(previewLocation.pathname));
+  if (window.top !== window || !previewEntry) return;
   const capability = window.octoEnhancer;
   if (!capability || typeof capability.getChannelStatus !== "function" || typeof capability.onDispose !== "function") return;
 

@@ -244,15 +244,19 @@ function targetFrom(value: unknown, port: number, appPath: string): TargetInfo |
   };
 }
 
-function isCommunicationRendererUrl(value: string, appPath: string): boolean {
-  try {
-    const url = new URL(value);
-    if (url.protocol !== "file:" || url.hostname !== "" || url.search !== "") return false;
+function isChatRendererUrl(value: string, appPath: string): boolean {
+  return isAllowedOctoBuddyUrl(value, appPath);
+}
+
+function rendererPageGuard(appPath: string): string {
+  const allowedUrls = JSON.stringify(allowedOctoBuddyPageUrls(appPath));
+  return `if (window !== window.top) return;
+    let url;
+    try { url = new URL(window.location.href); } catch { return; }
+    if (url.username !== "" || url.password !== "" || url.port !== "" || url.search !== "") return;
+    if (url.protocol === "octo-preview:" ? url.hostname !== "renderer" : url.protocol !== "file:" || url.hostname !== "") return;
     url.hash = "";
-    return url.href === allowedOctoBuddyPageUrls(appPath)[0];
-  } catch {
-    return false;
-  }
+    if (!${allowedUrls}.includes(url.href)) return;`;
 }
 
 async function loadManagementAssets(): Promise<{ shim: string; scripts: ManagementAsset[] }> {
@@ -270,44 +274,58 @@ function identitySource(pluginId: string, isManagement: boolean): string {
 }
 
 function worldBootstrapSource(pluginId: string, isManagement: boolean, shim: string, appPath: string): string {
-  const allowedUrls = JSON.stringify(allowedOctoBuddyPageUrls(appPath));
   return `(() => {
-    if (window !== window.top) return;
-    let url;
-    try { url = new URL(window.location.href); } catch { return; }
-    if (url.protocol !== "file:" || url.hostname !== "" || url.search !== "") return;
-    url.hash = "";
-    if (!${allowedUrls}.includes(url.href)) return;
+    ${rendererPageGuard(appPath)}
     ${identitySource(pluginId, isManagement)}
     ${shim}
   })();`;
 }
 
 function managementScriptSource(source: string, appPath: string): string {
-  const allowedUrls = JSON.stringify(allowedOctoBuddyPageUrls(appPath));
   return `(() => {
-    if (window !== window.top) return;
-    let url;
-    try { url = new URL(window.location.href); } catch { return; }
-    if (url.protocol !== "file:" || url.hostname !== "" || url.search !== "") return;
-    url.hash = "";
-    if (!${allowedUrls}.includes(url.href)) return;
-    const run = () => { if (window === window.top) {\n${source}\n} };
+    ${rendererPageGuard(appPath)}
+    const run = () => { if (window === window.top) {
+${source}
+} };
     if (document.readyState === "complete" || document.readyState === "interactive") run();
     else { const ready = () => run(); document.addEventListener("DOMContentLoaded", ready, { once: true }); window.__ewHostRegisterDispose(() => document.removeEventListener("DOMContentLoaded", ready)); }
   })();`;
 }
+
 function statusNavigationSource(source: string, appPath: string): string {
-  const communicationUrl = JSON.stringify(allowedOctoBuddyPageUrls(appPath)[0] ?? "");
   return `(() => {
-    if (window !== window.top) return;
-    let url;
-    try { url = new URL(window.location.href); } catch { return; }
-    if (url.protocol !== "file:" || url.hostname !== "" || url.search !== "") return;
-    url.hash = "";
-    if (url.href !== ${communicationUrl}) return;
+    ${rendererPageGuard(appPath)}
     ${source}
   })();`;
+}
+
+function rendererCurrentChatExpression(): string {
+  return `(() => {
+    const readFromMessagePane = () => {
+      const panes = document.querySelectorAll(".client-message-pane");
+      if (panes.length !== 1) return null;
+      const root = panes[0];
+      const fiberKey = Object.getOwnPropertyNames(root).find((key) => key.startsWith("__reactFiber$"));
+      let fiber = fiberKey ? root[fiberKey] : null;
+      let message;
+      while (fiber && typeof fiber === "object") {
+        const props = fiber.memoizedProps ?? fiber.pendingProps;
+        const candidate = props?.sessions?.message;
+        if (typeof candidate?.getNavigationSnapshot === "function") {
+          message = candidate;
+          break;
+        }
+        fiber = fiber.return;
+      }
+      if (!message) return null;
+      const snapshot = message.getNavigationSnapshot();
+      if (snapshot?.exitPreparing || snapshot?.pendingSelection) return null;
+      const channel = snapshot?.selected;
+      if (!channel || ![1, 2, 5].includes(channel.type) || typeof channel.id !== "string" || !channel.id) return null;
+      return { channelType: channel.type, channelId: channel.id };
+    };
+    return readFromMessagePane();
+  })()`;
 }
 
 const defaultBridgePayloadLimit = 64 * 1024;
@@ -770,11 +788,7 @@ class OctoBuddyHost {
       await this.addScript(attachment, plugin.id, buildContentScriptSource(plugin, unit, this.#identity.appPath), world);
     }
     if (this.isBuiltinStatusPlugin(plugin) && this.#statusNavigationScript !== undefined) {
-      await this.addScript(
-        attachment,
-        plugin.id,
-        statusNavigationSource(this.#statusNavigationScript, this.#identity.appPath),
-      );
+      await this.addScript(attachment, plugin.id, statusNavigationSource(this.#statusNavigationScript, this.#identity.appPath));
     }
   }
 
@@ -797,7 +811,7 @@ class OctoBuddyHost {
     const plugin = this.#plugins.get("channel-status");
     const contextId = attachment.mainWorldContextId;
     if (!plugin || !this.isBuiltinStatusPlugin(plugin) || contextId === undefined || attachment.closed
-      || !isCommunicationRendererUrl(attachment.rootUrl, this.#identity.appPath)) return;
+      || !isChatRendererUrl(attachment.rootUrl, this.#identity.appPath)) return;
     const response = await withCdpTimeout(attachment.client.Runtime.evaluate({
       expression: `(() => {
         const observer = window.__octobuddyStatusNavigation;
@@ -963,14 +977,7 @@ class OctoBuddyHost {
       const generation = plugin.generation;
       const currentChat = async () => {
         const result = await withCdpTimeout(attachment.client.Runtime.evaluate({
-          expression: `(async () => {
-            const link = [...document.querySelectorAll('link[rel="modulepreload"]')]
-              .find(element => /\\/App-[^/]+\\.js$/.test(element.href));
-            const module = await import(link.href);
-            const chat = module.i.shared.openChannel;
-            return { channelType: chat?.channelType, channelId: chat?.channelID };
-          })()`,
-          awaitPromise: true,
+          expression: rendererCurrentChatExpression(),
           returnByValue: true,
         }), "reading current chat");
         return result.result?.value;
@@ -1120,26 +1127,18 @@ class OctoBuddyHost {
     let workspaceCwds: string[] | undefined;
     let chatStillCurrent: (() => Promise<boolean>) | undefined;
     if (isRecord(argument) && typeof argument.path === "string" && /^zed:\/\/ssh\//i.test(argument.path)) {
-      if (!isCommunicationRendererUrl(attachment.rootUrl, this.#identity.appPath)) {
+      if (!isChatRendererUrl(attachment.rootUrl, this.#identity.appPath)) {
         throw new Error("chat workspace is unavailable");
       }
       const currentChat = async (): Promise<ChatTarget> => {
-        // The page's hashed module is chosen by the installed OctoBuddy build.
         const result = await withCdpTimeout(attachment.client.Runtime.evaluate({
-          expression: `(async () => {
-            const link = [...document.querySelectorAll('link[rel="modulepreload"]')]
-              .find(element => /\\/App-[^/]+\\.js$/.test(element.href));
-            const module = await import(link.href);
-            const chat = module.i.shared.openChannel;
-            return { channelType: chat?.channelType, channelId: chat?.channelID };
-          })()`,
-          awaitPromise: true,
+          expression: rendererCurrentChatExpression(),
           returnByValue: true,
         }), "reading current chat");
         const target = result.result?.value;
-        if (!isRecord(target) || (target.channelType !== 2 && target.channelType !== 5)
+        if (!isRecord(target) || (target.channelType !== 1 && target.channelType !== 2 && target.channelType !== 5)
           || typeof target.channelId !== "string" || !target.channelId) {
-          throw new Error("current group or thread is unavailable");
+          throw new Error("current group, thread, or private chat is unavailable");
         }
         return { channelType: target.channelType, channelId: target.channelId };
       };
@@ -1191,7 +1190,7 @@ class OctoBuddyHost {
   private isAuthorizedStatusContext(plugin: HostPlugin, attachment: TargetAttachment, contextId: number): boolean {
     return this.isCurrentPluginContext(plugin, attachment, contextId)
       && this.isBuiltinStatusPlugin(plugin)
-      && isCommunicationRendererUrl(attachment.rootUrl, this.#identity.appPath);
+      && isChatRendererUrl(attachment.rootUrl, this.#identity.appPath);
   }
 
 

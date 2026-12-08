@@ -203,6 +203,7 @@ const chatPanelRegion = '[data-octobuddy-channel-status-panel]';
 async function withChatPanelPage(
   exercise: (fixture: ChatPanelFixture) => Promise<void>,
   initialServiceStatus: ChannelStatus = onlineChannelStatus,
+  rendererEntry = "index.html",
 ): Promise<void> {
   const pluginSource = await readFile(contentScriptPath, "utf8");
   const root = await mkdtemp(join(tmpdir(), "octobuddy-chat-panel-"));
@@ -210,7 +211,7 @@ async function withChatPanelPage(
 
   try {
     const profileDir = join(root, "profile");
-    const targetPath = join(root, "OctoBuddy.app", "Contents", "Resources", "communication-renderer", "index.html");
+    const targetPath = join(root, "OctoBuddy Preview.app", "Contents", "Resources", "app.asar", "out", "renderer", rendererEntry);
     await Promise.all([
       mkdir(profileDir, { recursive: true }),
       mkdir(dirname(targetPath), { recursive: true }),
@@ -478,6 +479,14 @@ test("the real content script displays the active chat snapshot from the page id
     expectChatDetails(await panelText(page), initialChat);
     expect(await panelText(page)).toMatch(/运行中|running/i);
   });
+}, 15_000);
+
+test("the Preview conversation window forwards the shared chat identity", async () => {
+  await withChatPanelPage(async ({ page, chatTargets }) => {
+    await openPanel(page);
+    await announceChat(page, threadTarget);
+    expect(await chatTargets()).toEqual([threadTarget]);
+  }, onlineChannelStatus, "conversation-window.html");
 }, 15_000);
 
 test("status panel shows live fast state and never treats historical or missing data as current", async () => {

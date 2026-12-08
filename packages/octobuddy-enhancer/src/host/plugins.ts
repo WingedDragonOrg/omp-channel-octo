@@ -2,7 +2,7 @@ import { lstat, readFile, readdir, realpath } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { isRecord } from "./type-guards.ts";
 
 export const managementPluginId = "_management";
@@ -229,30 +229,35 @@ export async function loadPlugins(pluginDirectories: string[]): Promise<Map<stri
   return result;
 }
 
+const previewRendererOrigin = "octo-preview://renderer";
+const chatRendererEntries = ["index.html", "conversation-window.html"] as const;
+
 export function allowedOctoBuddyPageUrls(appPath: string): string[] {
-  const resources = join(appPath, "Contents", "Resources");
+  const bundledRendererDirectory = join(appPath, "Contents", "Resources", "app.asar", "out", "renderer");
   return [
-    pathToFileURL(join(resources, "communication-renderer", "index.html")).href,
-    pathToFileURL(join(resources, "app.asar", "out", "renderer", "index.html")).href,
+    ...chatRendererEntries.map((entry) => `${previewRendererOrigin}/${entry}`),
+    ...chatRendererEntries.map((entry) => pathToFileURL(join(bundledRendererDirectory, entry)).href),
   ];
 }
 
 export function isAllowedOctoBuddyUrl(value: string, appPath: string): boolean {
   try {
     const url = new URL(value);
-    if (url.protocol !== "file:" || url.hostname !== "" || url.search !== "") return false;
+    if (url.username !== "" || url.password !== "" || url.port !== "" || url.search !== "") return false;
+    if (url.protocol === "octo-preview:" && url.hostname !== "renderer") return false;
+    if (url.protocol === "file:" && url.hostname !== "") return false;
+    if (url.protocol !== "octo-preview:" && url.protocol !== "file:") return false;
     url.hash = "";
-    return allowedOctoBuddyPageUrls(appPath).includes(pathToFileURL(fileURLToPath(url)).href);
+    return allowedOctoBuddyPageUrls(appPath).includes(url.href);
   } catch {
     return false;
   }
 }
-
-// Match and per-entry injection semantics follow electron-webext, restricted to the two OctoBuddy file pages.
+// Match semantics follow electron-webext, with page access restricted to Preview's two chat renderer entries.
 function matchPattern(value: string, pattern: string): boolean {
   if (pattern === "<all_urls>") return true;
   const parsedUrl = new URL(value);
-  const match = /^([a-zA-Z*]+):\/\/([^/]*)(\/.*)$/.exec(pattern);
+  const match = /^(\*|[a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/]*)(\/.*)$/.exec(pattern);
   if (!match) return false;
   const scheme = match[1]!;
   const host = match[2]!;
@@ -311,7 +316,8 @@ export function buildContentScriptSource(plugin: HostPlugin, unit: ContentScript
     const matchesCurrentUrl = (value) => {
       let url;
       try { url = new URL(value); } catch { return false; }
-      if (url.protocol !== "file:" || url.hostname !== "" || url.search !== "") return false;
+      if (url.username !== "" || url.password !== "" || url.port !== "" || url.search !== "") return false;
+      if (url.protocol === "octo-preview:" ? url.hostname !== "renderer" : url.protocol !== "file:" || url.hostname !== "") return false;
       const pathUrl = new URL(url.href);
       pathUrl.hash = "";
       if (!${allowedUrls}.includes(pathUrl.href)) return false;

@@ -77,7 +77,8 @@ interface Harness {
   cleanup(): Promise<void>;
 }
 
-const editorSelector = '.wk-messageinput-editor [contenteditable="true"]';
+const composerSelector = 'form.client-message-composer[data-voice-composer]';
+const editorSelector = `${composerSelector} .im-rich-editor .tiptap[contenteditable="true"]`;
 const rootSelector = "[data-octobuddy-command-suggestions-root]";
 const itemSelector = "[data-octobuddy-command-suggestions-item]";
 const noteSelector = "[data-octobuddy-command-suggestions-note]";
@@ -93,15 +94,17 @@ function fixtureHtml(): string {
 <html><head><meta charset="utf-8"><title>Octo command suggestions fixture</title>
 <style>
 html, body { margin: 0; height: 100%; }
-.wk-messageinput-editor { position: fixed; left: 180px; top: 420px; width: 520px; }
-.wk-messageinput-editor .tiptap.ProseMirror { min-height: 22px; outline: none; font: 14px/22px -apple-system, BlinkMacSystemFont, sans-serif; white-space: pre-wrap; }
-.wk-messageinput-editor .mention { color: #6c56c9; }
+.client-message-composer { position: fixed; left: 180px; top: 420px; width: 520px; }
+.im-rich-editor { position: relative; min-width: 0; }
+.im-rich-editor .tiptap.ProseMirror { min-height: 22px; outline: none; font: 14px/22px -apple-system, BlinkMacSystemFont, sans-serif; white-space: pre-wrap; }
+.im-rich-editor .mention { color: #6c56c9; }
 </style></head><body>
-<div class="wk-chat-conversation">
-  <div class="wk-messageinput-editor">
-    <div class="tiptap ProseMirror" contenteditable="true" role="textbox" aria-label="消息输入"></div>
+<form class="client-message-composer im-message-composer" data-voice-composer>
+  <div class="im-rich-editor" data-voice-editor>
+    <div class="tiptap ProseMirror" contenteditable="true" role="textbox" aria-label="消息正文"></div>
+    <button class="im-composer-send" type="submit" aria-label="发送"><svg data-lucide="arrow-up"></svg></button>
   </div>
-</div>
+</form>
 </body></html>`;
 }
 
@@ -177,7 +180,7 @@ async function postChat(page: Page, channelType: ChannelType, channelId: string)
 
 async function resetEditor(page: Page, html: string, caretOffset?: number): Promise<void> {
   await page.evaluate(({ html: value, caretOffset: offset }) => {
-    const editor = document.querySelector('.wk-messageinput-editor [contenteditable="true"]');
+    const editor = document.querySelector('form.client-message-composer[data-voice-composer] .im-rich-editor .tiptap[contenteditable="true"]');
     if (!(editor instanceof HTMLElement)) throw new Error("fixture composer is missing");
     editor.innerHTML = value;
     editor.focus();
@@ -224,9 +227,9 @@ async function typeCommand(page: Page, text: string): Promise<void> {
   await Bun.sleep(120);
 }
 
-async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
+async function createHarness(options: HarnessOptions = {}, rendererEntry = "index.html"): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), "octo-command-test-"));
-  const file = join(root, "OctoBuddy.app/Contents/Resources/communication-renderer/index.html");
+  const file = join(root, "OctoBuddy Preview.app/Contents/Resources/app.asar/out/renderer", rendererEntry);
   await mkdir(dirname(file), { recursive: true });
   await writeFile(file, fixtureHtml(), "utf8");
 
@@ -276,7 +279,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
         }),
       });
 
-      const editor = document.querySelector('.wk-messageinput-editor [contenteditable="true"]');
+      const editor = document.querySelector('form.client-message-composer[data-voice-composer] .im-rich-editor .tiptap[contenteditable="true"]');
       if (!(editor instanceof HTMLElement)) throw new Error("fixture composer is missing");
       editor.addEventListener("keydown", (event) => {
         const keyboard = event as KeyboardEvent;
@@ -610,7 +613,7 @@ test("partial command completion preserves text after the caret and its position
     await harness.page.keyboard.press("Enter");
     expect(await harness.page.locator(editorSelector).innerText()).toBe("/status --keep trailing");
     expect(await harness.page.evaluate(() => {
-      const editor = document.querySelector('.wk-messageinput-editor [contenteditable="true"]');
+      const editor = document.querySelector('form.client-message-composer[data-voice-composer] .im-rich-editor .tiptap[contenteditable="true"]');
       const selection = window.getSelection();
       if (!editor || !selection?.anchorNode) return -1;
       const range = document.createRange();
@@ -728,7 +731,7 @@ test("IME composition, escape, duplicate injection, and disposal preserve input 
     await waitForMenu(harness.page);
 
     await harness.page.evaluate(() => {
-      const editor = document.querySelector('.wk-messageinput-editor [contenteditable="true"]');
+      const editor = document.querySelector('form.client-message-composer[data-voice-composer] .im-rich-editor .tiptap[contenteditable="true"]');
       if (!(editor instanceof HTMLElement)) throw new Error("fixture composer is missing");
       editor.dispatchEvent(new KeyboardEvent("keydown", {
         key: "Enter",
@@ -1022,7 +1025,7 @@ test("the menu is a white system-font popover above the editor with a purple sel
     await waitForCandidate(harness.page, "/status");
     const visual = await harness.page.evaluate(() => {
       const root = document.querySelector("[data-octobuddy-command-suggestions-root]");
-      const editor = document.querySelector('.wk-messageinput-editor [contenteditable="true"]');
+      const editor = document.querySelector('form.client-message-composer[data-voice-composer] .im-rich-editor .tiptap[contenteditable="true"]');
       const selected = document.querySelector('[data-octobuddy-command-suggestions-item][data-selected="true"]');
       if (!(root instanceof HTMLElement) || !(editor instanceof HTMLElement) || !(selected instanceof HTMLElement)) {
         throw new Error("command suggestion visual fixture is missing");
@@ -1053,6 +1056,41 @@ test("the menu is a white system-font popover above the editor with a purple sel
     expect(Math.abs(visual.rootLeft - visual.editorLeft)).toBeLessThan(1);
     expect(visual.editorTop - visual.rootBottom).toBeLessThan(10);
     expect(visual.rootBottom).toBeLessThanOrEqual(visual.editorTop);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("the Preview command popover is hidden while plugin suggestions are active and restored on dismissal", async () => {
+  const harness = await createHarness();
+  try {
+    await harness.page.evaluate(() => {
+      const menu = document.createElement("div");
+      menu.className = "im-composer-candidates";
+      menu.dataset.kind = "command";
+      menu.textContent = "Native Preview command suggestions";
+      document.body.append(menu);
+    });
+    await typeCommand(harness.page, "/stat");
+    await waitForMenu(harness.page);
+    const nativeMenu = harness.page.locator('.im-composer-candidates[data-kind="command"]');
+    expect(await nativeMenu.getAttribute("data-octobuddy-command-suggestions-native-hidden")).not.toBeNull();
+    expect(await nativeMenu.evaluate((element) => getComputedStyle(element).display)).toBe("none");
+
+    await harness.page.keyboard.press("Escape");
+    expect(await nativeMenu.getAttribute("data-octobuddy-command-suggestions-native-hidden")).toBeNull();
+    expect(await nativeMenu.evaluate((element) => getComputedStyle(element).display)).toBe("block");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("command suggestions attach to the Preview conversation-window composer", async () => {
+  const harness = await createHarness({}, "conversation-window.html");
+  try {
+    await typeCommand(harness.page, "/stat");
+    await waitForCandidate(harness.page, "/status");
+    expect(await harness.page.locator(rootSelector).isVisible()).toBe(true);
   } finally {
     await harness.cleanup();
   }

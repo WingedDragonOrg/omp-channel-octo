@@ -5,7 +5,7 @@
   "version": "1.0.0",
   "content_scripts": [
     {
-      "matches": ["file:///*"],
+      "matches": ["file:///*", "octo-preview://renderer/*"],
       "js": ["content.js"],
       "run_at": "document_idle",
       "all_frames": false

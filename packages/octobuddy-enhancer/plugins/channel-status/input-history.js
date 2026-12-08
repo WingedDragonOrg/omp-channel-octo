@@ -9,9 +9,17 @@
   const existing = window[INSTANCE_KEY];
   if (existing && existing.active) return;
 
-  if (window.top !== window || window.location.protocol !== "file:") return;
-  if (!window.location.pathname.endsWith("/Contents/Resources/communication-renderer/index.html")) return;
-
+  const PREVIEW_RENDERER_PATHS = new Set(["/index.html", "/conversation-window.html"]);
+  const previewLocation = window.location;
+  const previewEntry =
+    (previewLocation.protocol === "octo-preview:"
+      && previewLocation.host === "renderer"
+      && PREVIEW_RENDERER_PATHS.has(previewLocation.pathname))
+    || (previewLocation.protocol === "file:"
+      && /\/out\/renderer\/(?:index|conversation-window)\.html$/.test(previewLocation.pathname));
+  if (window.top !== window || !previewEntry) return;
+  const COMPOSER_SELECTOR = 'form.client-message-composer[data-voice-composer]';
+  const EDITOR_WRAPPER_SELECTOR = `${COMPOSER_SELECTOR} .im-rich-editor`;
   const capability = window.octoEnhancer;
   if (!capability || typeof capability.onDispose !== "function") return;
 
@@ -480,10 +488,8 @@
 
   function higherPrioritySuggestionVisible() {
     const selectors = [
-      ".wk-slash-command-menu",
       "[data-octobuddy-command-suggestions-root]",
-      ".mention-list",
-      ".emoji-suggestion-bar",
+      ".im-composer-candidates[data-kind]",
     ];
     for (const selector of selectors) {
       for (const element of document.querySelectorAll(selector)) {
@@ -830,7 +836,7 @@
   }
 
   function editorWrapper() {
-    return editor?.closest(".wk-messageinput-editor") ?? editor;
+    return editor?.closest(COMPOSER_SELECTOR) ?? editor;
   }
 
   function isSubmitButton(button) {
@@ -955,7 +961,7 @@
     if (!(target instanceof Node)) return;
     if (editor && (editor === target || editor.contains(target))) return;
     if (target instanceof Element) {
-      const wrapper = target.closest(".wk-messageinput-editor");
+      const wrapper = target.closest(EDITOR_WRAPPER_SELECTOR);
       if (wrapper instanceof HTMLElement) {
         attachEditor(findEditor(wrapper));
         return;
@@ -965,12 +971,11 @@
     hideMenu();
   }
 
-  function findEditor(wrapper = document.querySelector(".wk-messageinput-editor")) {
+  function findEditor(wrapper = document.querySelector(EDITOR_WRAPPER_SELECTOR)) {
     if (!wrapper) return undefined;
-    const contentEditable = wrapper.querySelector('[contenteditable="true"]');
+    const contentEditable = wrapper.querySelector('.tiptap[contenteditable="true"]');
     if (contentEditable instanceof HTMLElement) return contentEditable;
     if (wrapper instanceof HTMLElement && wrapper.isContentEditable) return wrapper;
-    return undefined;
   }
 
   function detachEditor() {

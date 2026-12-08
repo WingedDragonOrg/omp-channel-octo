@@ -3,8 +3,22 @@ import { chmod, mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from "
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import { createOwnedCdpFixture, writePlugin, type OwnedCdpFixture } from "./fixtures/host.ts";
+
+const statusEnvironmentNames = ["OCTOBUDDY_HTTP_BASE_URL", "OCTOBUDDY_HTTP_TOKEN"] as const;
+const statusEnvironment = new Map(statusEnvironmentNames.map((name) => [name, process.env[name]]));
+
+// StatusClient gives these vars precedence over status.json; use only the local HTTP fixture.
+beforeAll(() => {
+  for (const name of statusEnvironmentNames) delete process.env[name];
+});
+afterAll(() => {
+  for (const [name, value] of statusEnvironment) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+});
 
 type HostStartOptions = {
   appPath: string;
@@ -167,12 +181,11 @@ async function createFakeAppBundle(parent: string): Promise<string> {
   return await realpath(appPath);
 }
 
-const communicationUrl = (appPath: string) =>
+const communicationUrl = (_appPath: string) => "octo-preview://renderer/index.html";
+const conversationUrl = (_appPath: string) => "octo-preview://renderer/conversation-window.html";
+const settingsUrl = (_appPath: string) => "octo-preview://renderer/settings.html";
+const legacyFileCommunicationUrl = (appPath: string) =>
   pathToFileURL(join(appPath, "Contents/Resources/communication-renderer/index.html")).href;
-const conversationUrl = (appPath: string) =>
-  `${pathToFileURL(join(appPath, "Contents/Resources/app.asar/out/renderer/index.html")).href}#/conversation`;
-const settingsUrl = (appPath: string) =>
-  pathToFileURL(join(appPath, "Contents/Resources/settings/index.html")).href;
 
 function chatStatusKey(target: ChatStatusTarget): string {
   return `${target.channelType}:${target.channelId}`;
@@ -562,14 +575,13 @@ async function statusContext(fixture: OwnedCdpFixture, targetId: string) {
     !context.isDefault && context.worldName.includes("channel-status"));
 }
 
-// The owned CDP fixture's synthetic location omits protocol; patch the isolated context before replaying the packaged source.
 async function activatePackagedStatusPlugin(fixture: OwnedCdpFixture, targetId: string): Promise<void> {
   const context = await statusContext(fixture, targetId);
   if (!context) throw new Error("The packaged status plugin has no authorized isolated-world context");
   const capability = await fixture.evaluate(targetId, context.id, "typeof window.octoEnhancer?.getChannelStatus");
   expect(capability).toBe("function");
   const source = await readFile(new URL("../plugins/channel-status/content.js", import.meta.url), "utf8");
-  await fixture.evaluate(targetId, context.id, `window.location.protocol = "file:";\n${source}`);
+  await fixture.evaluate(targetId, context.id, source);
 }
 async function readPanel(fixture: OwnedCdpFixture, targetId: string, contextId: number): Promise<{
   state: string | undefined;
@@ -596,27 +608,40 @@ async function readPanel(fixture: OwnedCdpFixture, targetId: string, contextId: 
   };
 }
 
-test("the packaged status plugin displays the real local snapshot only on its communication target", async () => {
+test("the packaged status plugin renders on both chat pages and rejects non-chat renderer URLs", async () => {
   await withStatusHost({
     prepareTargets: async (fixture, root, appPath) => {
       const forgedAppPath = await createFakeAppBundle(join(root, "forged"));
       await fixture.addTarget({ id: "status-communication-view", url: communicationUrl(appPath), title: "Octo Communication" });
       await fixture.addTarget({ id: "status-conversation-view", url: conversationUrl(appPath), title: "OctoBuddy conversation" });
       await fixture.addTarget({ id: "status-settings-view", url: settingsUrl(appPath), title: "OctoBuddy settings" });
-      await fixture.addTarget({ id: "status-forged-view", url: communicationUrl(forgedAppPath), title: "Forged Octo Communication" });
+      await fixture.addTarget({ id: "status-forged-view", url: legacyFileCommunicationUrl(forgedAppPath), title: "Forged Octo Communication" });
     },
   }, async ({ fixture, server }) => {
     const targetId = "status-communication-view";
-    await waitUntil(async () => (await statusContext(fixture, targetId)) !== undefined, "the channel-status isolated world");
+    const conversationTargetId = "status-conversation-view";
+    await waitUntil(async () =>
+      (await statusContext(fixture, targetId)) !== undefined &&
+      (await statusContext(fixture, conversationTargetId)) !== undefined,
+    "both chat renderer isolated worlds");
     const context = await statusContext(fixture, targetId);
+    const conversationContext = await statusContext(fixture, conversationTargetId);
     expect(context).toBeDefined();
+    expect(conversationContext).toBeDefined();
     await activatePackagedStatusPlugin(fixture, targetId);
-    await waitUntil(() => server.requests().length >= 1, "the real localhost status request");
-    await waitUntil(async () => (await readPanel(fixture, targetId, context!.id)).state === "online", "the live status button");
+    await activatePackagedStatusPlugin(fixture, conversationTargetId);
+    await waitUntil(() => server.requests().length >= 2, "the real localhost status requests from both chat pages");
+    await waitUntil(async () =>
+      (await readPanel(fixture, targetId, context!.id)).state === "online" &&
+      (await readPanel(fixture, conversationTargetId, conversationContext!.id)).state === "online",
+    "the live status buttons in both chat pages");
 
     const initialPanel = await readPanel(fixture, targetId, context!.id);
     expect(initialPanel.state).toBe("online");
     expect(initialPanel.expanded).toBe("false");
+    const conversationPanel = await readPanel(fixture, conversationTargetId, conversationContext!.id);
+    expect(conversationPanel.state).toBe("online");
+    expect(conversationPanel.expanded).toBe("false");
     expect(await fixture.click(targetId, context!.id, "[data-octobuddy-channel-status-button]", true)).toBe(true);
     await waitUntil(async () => {
       const panel = await readPanel(fixture, targetId, context!.id);
@@ -629,8 +654,9 @@ test("the packaged status plugin displays the real local snapshot only on its co
     expect(server.requests().every((request) => request.authorization === `Bearer ${bearerToken}`)).toBe(true);
     expect(server.requests().every((request) => request.path === "/v1/status" && request.method === "GET")).toBe(true);
 
-    expect((await fixture.effects("status-conversation-view", "status-conversation-view-main")).elementIds).not.toContain("octobuddy-channel-status-panel");
+    expect((await fixture.effects(conversationTargetId, `${conversationTargetId}-main`)).elementIds).toContain("octobuddy-channel-status-panel");
     expect((await fixture.effects("status-settings-view", "status-settings-view-main")).elementIds).not.toContain("octobuddy-channel-status-panel");
+    expect(await fixture.contexts("status-settings-view")).toEqual([]);
     expect(await fixture.contexts("status-forged-view")).toEqual([]);
   });
 }, 15_000);
@@ -735,7 +761,7 @@ test("a different plugin cannot impersonate the status plugin", async () => {
     preparePlugins: async (pluginRoot) => {
       await writePlugin(pluginRoot, {
         id: "status-spoof",
-        contentScripts: [{ matches: ["file:///*"], js: ["spoof.js"] }],
+        contentScripts: [{ matches: ["octo-preview://renderer/*"], js: ["spoof.js"] }],
         files: {
           "spoof.js": `window.__attemptStatusSpoof = () => {
             const method = window.octoEnhancer?.getChannelStatus;
@@ -1015,63 +1041,60 @@ test("cancelChatStatus aborts only the request with the matching panel generatio
   });
 }, 15_000);
 
-test("chat details are available only to the authorized status plugin on the communication page", async () => {
+test("chat details are available on both authorized chat renderer pages", async () => {
   const target = { channelType: 5, channelId: "group + 7____thread-details" } as const;
   await withStatusHost({
     prepareTargets: async (fixture, _root, appPath) => {
       await fixture.addTarget({ id: "details-authorized-communication", url: communicationUrl(appPath) });
-      await fixture.addTarget({ id: "details-denied-conversation", url: conversationUrl(appPath) });
+      await fixture.addTarget({ id: "details-authorized-conversation", url: conversationUrl(appPath) });
+      await fixture.addTarget({ id: "details-rejected-settings", url: settingsUrl(appPath) });
     },
   }, async ({ fixture, server }) => {
     const authorizedTargetId = "details-authorized-communication";
-    const deniedTargetId = "details-denied-conversation";
+    const conversationTargetId = "details-authorized-conversation";
     await waitUntil(async () =>
       (await statusContext(fixture, authorizedTargetId)) !== undefined &&
-      (await statusContext(fixture, deniedTargetId)) !== undefined,
-    "both status plugin contexts");
+      (await statusContext(fixture, conversationTargetId)) !== undefined,
+    "both authorized chat renderer contexts");
     await activatePackagedStatusPlugin(fixture, authorizedTargetId);
-    await activatePackagedStatusPlugin(fixture, deniedTargetId);
+    await activatePackagedStatusPlugin(fixture, conversationTargetId);
     const authorizedContext = await statusContext(fixture, authorizedTargetId);
-    const deniedContext = await statusContext(fixture, deniedTargetId);
+    const conversationContext = await statusContext(fixture, conversationTargetId);
     expect(authorizedContext).toBeDefined();
-    expect(deniedContext).toBeDefined();
+    expect(conversationContext).toBeDefined();
     expect(await fixture.evaluate(authorizedTargetId, authorizedContext!.id, "typeof window.octoEnhancer?.getChatDetails")).toBe("function");
-    expect(await fixture.evaluate(deniedTargetId, deniedContext!.id, "typeof window.octoEnhancer?.getChatDetails")).toBe("function");
+    expect(await fixture.evaluate(conversationTargetId, conversationContext!.id, "typeof window.octoEnhancer?.getChatDetails")).toBe("function");
 
     await fixture.evaluate(authorizedTargetId, authorizedContext!.id, `window.__detailsAuthorized = undefined;
       window.octoEnhancer.getChatDetails(${JSON.stringify(target)}, 401).then(
         (result) => { window.__detailsAuthorized = { result }; },
         (error) => { window.__detailsAuthorized = { error: String(error?.message ?? error) }; },
       );`);
-    await fixture.evaluate(deniedTargetId, deniedContext!.id, `window.__detailsDenied = undefined;
+    await fixture.evaluate(conversationTargetId, conversationContext!.id, `window.__detailsConversation = undefined;
       window.octoEnhancer.getChatDetails(${JSON.stringify(target)}, 402).then(
-        (result) => { window.__detailsDenied = { result }; },
-        (error) => { window.__detailsDenied = { error: String(error?.message ?? error) }; },
+        (result) => { window.__detailsConversation = { result }; },
+        (error) => { window.__detailsConversation = { error: String(error?.message ?? error) }; },
       );`);
 
-    await waitUntil(async () => await fixture.evaluate(
-      authorizedTargetId,
-      authorizedContext!.id,
-      "window.__detailsAuthorized !== undefined",
-    ) === true, "the authorized chat details result");
-    await waitUntil(async () => await fixture.evaluate(
-      deniedTargetId,
-      deniedContext!.id,
-      "window.__detailsDenied !== undefined",
-    ) === true, "the non-communication details denial");
-    expect(await fixture.evaluate(authorizedTargetId, authorizedContext!.id, "window.__detailsAuthorized")).toEqual({
-      result: { state: "online", snapshot: chatDetailsSnapshotFor(target) },
-    });
-    expect(await fixture.evaluate(deniedTargetId, deniedContext!.id, "window.__detailsDenied.error")).toContain("not authorized");
-    expect(server.detailsRequests()).toHaveLength(1);
-    const detailsUrl = new URL(server.detailsRequests()[0]!.path, server.baseUrl);
-    expect(detailsUrl.pathname).toBe("/v1/chats/details");
-    expect(detailsUrl.searchParams.get("channelType")).toBe("5");
-    expect(detailsUrl.searchParams.get("channelId")).toBe(target.channelId);
-    expect(server.detailsRequests()[0]).toMatchObject({
-      method: "GET",
-      authorization: `Bearer ${bearerToken}`,
-    });
+    await waitUntil(async () =>
+      await fixture.evaluate(authorizedTargetId, authorizedContext!.id, "window.__detailsAuthorized !== undefined") === true &&
+      await fixture.evaluate(conversationTargetId, conversationContext!.id, "window.__detailsConversation !== undefined") === true,
+    "the chat details results from both pages");
+    const expectedResult = { result: { state: "online", snapshot: chatDetailsSnapshotFor(target) } };
+    expect(await fixture.evaluate(authorizedTargetId, authorizedContext!.id, "window.__detailsAuthorized")).toEqual(expectedResult);
+    expect(await fixture.evaluate(conversationTargetId, conversationContext!.id, "window.__detailsConversation")).toEqual(expectedResult);
+    expect(await fixture.contexts("details-rejected-settings")).toEqual([]);
+    expect(server.detailsRequests()).toHaveLength(2);
+    for (const request of server.detailsRequests()) {
+      const detailsUrl = new URL(request.path, server.baseUrl);
+      expect(detailsUrl.pathname).toBe("/v1/chats/details");
+      expect(detailsUrl.searchParams.get("channelType")).toBe("5");
+      expect(detailsUrl.searchParams.get("channelId")).toBe(target.channelId);
+      expect(request).toMatchObject({
+        method: "GET",
+        authorization: `Bearer ${bearerToken}`,
+      });
+    }
 
     const pageContext = await fixture.context(authorizedTargetId, `${authorizedTargetId}-main`);
     expect(pageContext?.isDefault).toBe(true);
@@ -1321,63 +1344,60 @@ test("switching detail targets cancels the old request without canceling the cur
   });
 }, 15_000);
 
-test("chat commands are available only to the authorized status plugin on the communication page", async () => {
+test("chat commands are available on both authorized chat renderer pages", async () => {
   const target = { channelType: 5, channelId: "group + 7____thread-commands" } as const;
   await withStatusHost({
     prepareTargets: async (fixture, _root, appPath) => {
       await fixture.addTarget({ id: "commands-authorized-communication", url: communicationUrl(appPath) });
-      await fixture.addTarget({ id: "commands-denied-conversation", url: conversationUrl(appPath) });
+      await fixture.addTarget({ id: "commands-authorized-conversation", url: conversationUrl(appPath) });
+      await fixture.addTarget({ id: "commands-rejected-settings", url: settingsUrl(appPath) });
     },
   }, async ({ fixture, server }) => {
     const authorizedTargetId = "commands-authorized-communication";
-    const deniedTargetId = "commands-denied-conversation";
+    const conversationTargetId = "commands-authorized-conversation";
     await waitUntil(async () =>
       (await statusContext(fixture, authorizedTargetId)) !== undefined &&
-      (await statusContext(fixture, deniedTargetId)) !== undefined,
-    "both status plugin contexts");
+      (await statusContext(fixture, conversationTargetId)) !== undefined,
+    "both authorized chat renderer contexts");
     await activatePackagedStatusPlugin(fixture, authorizedTargetId);
-    await activatePackagedStatusPlugin(fixture, deniedTargetId);
+    await activatePackagedStatusPlugin(fixture, conversationTargetId);
     const authorizedContext = await statusContext(fixture, authorizedTargetId);
-    const deniedContext = await statusContext(fixture, deniedTargetId);
+    const conversationContext = await statusContext(fixture, conversationTargetId);
     expect(authorizedContext).toBeDefined();
-    expect(deniedContext).toBeDefined();
+    expect(conversationContext).toBeDefined();
     expect(await fixture.evaluate(authorizedTargetId, authorizedContext!.id, "typeof window.octoEnhancer?.getChatCommands")).toBe("function");
-    expect(await fixture.evaluate(deniedTargetId, deniedContext!.id, "typeof window.octoEnhancer?.getChatCommands")).toBe("function");
+    expect(await fixture.evaluate(conversationTargetId, conversationContext!.id, "typeof window.octoEnhancer?.getChatCommands")).toBe("function");
 
     await fixture.evaluate(authorizedTargetId, authorizedContext!.id, `window.__commandsAuthorized = undefined;
       window.octoEnhancer.getChatCommands(${JSON.stringify(target)}, 601).then(
         (result) => { window.__commandsAuthorized = { result }; },
         (error) => { window.__commandsAuthorized = { error: String(error?.message ?? error) }; },
       );`);
-    await fixture.evaluate(deniedTargetId, deniedContext!.id, `window.__commandsDenied = undefined;
+    await fixture.evaluate(conversationTargetId, conversationContext!.id, `window.__commandsConversation = undefined;
       window.octoEnhancer.getChatCommands(${JSON.stringify(target)}, 602).then(
-        (result) => { window.__commandsDenied = { result }; },
-        (error) => { window.__commandsDenied = { error: String(error?.message ?? error) }; },
+        (result) => { window.__commandsConversation = { result }; },
+        (error) => { window.__commandsConversation = { error: String(error?.message ?? error) }; },
       );`);
 
-    await waitUntil(async () => await fixture.evaluate(
-      authorizedTargetId,
-      authorizedContext!.id,
-      "window.__commandsAuthorized !== undefined",
-    ) === true, "the authorized chat commands result");
-    await waitUntil(async () => await fixture.evaluate(
-      deniedTargetId,
-      deniedContext!.id,
-      "window.__commandsDenied !== undefined",
-    ) === true, "the non-communication command denial");
-    expect(await fixture.evaluate(authorizedTargetId, authorizedContext!.id, "window.__commandsAuthorized")).toEqual({
-      result: { state: "online", snapshot: chatCommandsSnapshotFor(target) },
-    });
-    expect(await fixture.evaluate(deniedTargetId, deniedContext!.id, "window.__commandsDenied.error")).toContain("not authorized");
-    expect(server.commandsRequests()).toHaveLength(1);
-    const commandsUrl = new URL(server.commandsRequests()[0]!.path, server.baseUrl);
-    expect(commandsUrl.pathname).toBe("/v1/chats/commands");
-    expect(commandsUrl.searchParams.get("channelType")).toBe("5");
-    expect(commandsUrl.searchParams.get("channelId")).toBe(target.channelId);
-    expect(server.commandsRequests()[0]).toMatchObject({
-      method: "GET",
-      authorization: `Bearer ${bearerToken}`,
-    });
+    await waitUntil(async () =>
+      await fixture.evaluate(authorizedTargetId, authorizedContext!.id, "window.__commandsAuthorized !== undefined") === true &&
+      await fixture.evaluate(conversationTargetId, conversationContext!.id, "window.__commandsConversation !== undefined") === true,
+    "the chat command results from both pages");
+    const expectedResult = { result: { state: "online", snapshot: chatCommandsSnapshotFor(target) } };
+    expect(await fixture.evaluate(authorizedTargetId, authorizedContext!.id, "window.__commandsAuthorized")).toEqual(expectedResult);
+    expect(await fixture.evaluate(conversationTargetId, conversationContext!.id, "window.__commandsConversation")).toEqual(expectedResult);
+    expect(await fixture.contexts("commands-rejected-settings")).toEqual([]);
+    expect(server.commandsRequests()).toHaveLength(2);
+    for (const request of server.commandsRequests()) {
+      const commandsUrl = new URL(request.path, server.baseUrl);
+      expect(commandsUrl.pathname).toBe("/v1/chats/commands");
+      expect(commandsUrl.searchParams.get("channelType")).toBe("5");
+      expect(commandsUrl.searchParams.get("channelId")).toBe(target.channelId);
+      expect(request).toMatchObject({
+        method: "GET",
+        authorization: `Bearer ${bearerToken}`,
+      });
+    }
 
     const pageContext = await fixture.context(authorizedTargetId, `${authorizedTargetId}-main`);
     expect(pageContext?.isDefault).toBe(true);
@@ -1428,57 +1448,59 @@ test("disabling the status plugin cancels a pending chat commands bridge request
   });
 }, 15_000);
 
-test("Agent Hub is available only on the authorized communication page and preserves its full snapshot", async () => {
+test("Agent Hub is available on both authorized chat pages and preserves its full snapshot", async () => {
   const target = { channelType: 5, channelId: "group + 7____thread/agent-hub" } as const;
   await withStatusHost({
     prepareTargets: async (fixture, _root, appPath) => {
       await fixture.addTarget({ id: "agent-hub-authorized", url: communicationUrl(appPath) });
-      await fixture.addTarget({ id: "agent-hub-denied", url: conversationUrl(appPath) });
+      await fixture.addTarget({ id: "agent-hub-conversation", url: conversationUrl(appPath) });
+      await fixture.addTarget({ id: "agent-hub-rejected-settings", url: settingsUrl(appPath) });
     },
   }, async ({ fixture, server }) => {
     const authorizedTargetId = "agent-hub-authorized";
-    const deniedTargetId = "agent-hub-denied";
+    const conversationTargetId = "agent-hub-conversation";
     await waitUntil(async () =>
       (await statusContext(fixture, authorizedTargetId)) !== undefined
-      && (await statusContext(fixture, deniedTargetId)) !== undefined,
-    "both Agent Hub plugin contexts");
+      && (await statusContext(fixture, conversationTargetId)) !== undefined,
+    "both authorized Agent Hub contexts");
     await activatePackagedStatusPlugin(fixture, authorizedTargetId);
-    await activatePackagedStatusPlugin(fixture, deniedTargetId);
+    await activatePackagedStatusPlugin(fixture, conversationTargetId);
     const authorizedContext = await statusContext(fixture, authorizedTargetId);
-    const deniedContext = await statusContext(fixture, deniedTargetId);
+    const conversationContext = await statusContext(fixture, conversationTargetId);
     expect(authorizedContext).toBeDefined();
-    expect(deniedContext).toBeDefined();
+    expect(conversationContext).toBeDefined();
     expect(await fixture.evaluate(authorizedTargetId, authorizedContext!.id, "typeof window.octoEnhancer?.getAgentHub")).toBe("function");
-    expect(await fixture.evaluate(deniedTargetId, deniedContext!.id, "typeof window.octoEnhancer?.getAgentHub")).toBe("function");
+    expect(await fixture.evaluate(conversationTargetId, conversationContext!.id, "typeof window.octoEnhancer?.getAgentHub")).toBe("function");
 
     await fixture.evaluate(authorizedTargetId, authorizedContext!.id, `window.__agentHubAuthorized = undefined;
       window.octoEnhancer.getAgentHub(${JSON.stringify(target)}).then(
         (result) => { window.__agentHubAuthorized = { result }; },
         (error) => { window.__agentHubAuthorized = { error: String(error?.message ?? error) }; },
       );`);
-    await fixture.evaluate(deniedTargetId, deniedContext!.id, `window.__agentHubDenied = undefined;
+    await fixture.evaluate(conversationTargetId, conversationContext!.id, `window.__agentHubConversation = undefined;
       window.octoEnhancer.getAgentHub(${JSON.stringify(target)}).then(
-        (result) => { window.__agentHubDenied = { result }; },
-        (error) => { window.__agentHubDenied = { error: String(error?.message ?? error) }; },
+        (result) => { window.__agentHubConversation = { result }; },
+        (error) => { window.__agentHubConversation = { error: String(error?.message ?? error) }; },
       );`);
 
     await waitUntil(async () =>
       await fixture.evaluate(authorizedTargetId, authorizedContext!.id, "window.__agentHubAuthorized !== undefined") === true
-      && await fixture.evaluate(deniedTargetId, deniedContext!.id, "window.__agentHubDenied !== undefined") === true,
-    "authorized and denied Agent Hub bridge results");
-    expect(await fixture.evaluate(authorizedTargetId, authorizedContext!.id, "window.__agentHubAuthorized")).toEqual({
-      result: { state: "online", snapshot: agentHubSnapshotFor(target) },
-    });
-    expect(await fixture.evaluate(deniedTargetId, deniedContext!.id, "window.__agentHubDenied.error")).toContain("not authorized");
-    expect(server.agentRequests()).toHaveLength(1);
-    const request = server.agentRequests()[0]!;
-    const url = new URL(request.path, server.baseUrl);
-    expect(url.pathname).toBe("/v1/chats/agents");
-    expect(url.searchParams.get("channelType")).toBe(String(target.channelType));
-    expect(url.searchParams.get("channelId")).toBe(target.channelId);
-    expect(request).toMatchObject({
-      method: "GET",
-      authorization: `Bearer ${bearerToken}`,
-    });
+      && await fixture.evaluate(conversationTargetId, conversationContext!.id, "window.__agentHubConversation !== undefined") === true,
+    "authorized Agent Hub results from both chat pages");
+    const expectedResult = { result: { state: "online", snapshot: agentHubSnapshotFor(target) } };
+    expect(await fixture.evaluate(authorizedTargetId, authorizedContext!.id, "window.__agentHubAuthorized")).toEqual(expectedResult);
+    expect(await fixture.evaluate(conversationTargetId, conversationContext!.id, "window.__agentHubConversation")).toEqual(expectedResult);
+    expect(await fixture.contexts("agent-hub-rejected-settings")).toEqual([]);
+    expect(server.agentRequests()).toHaveLength(2);
+    for (const request of server.agentRequests()) {
+      const url = new URL(request.path, server.baseUrl);
+      expect(url.pathname).toBe("/v1/chats/agents");
+      expect(url.searchParams.get("channelType")).toBe(String(target.channelType));
+      expect(url.searchParams.get("channelId")).toBe(target.channelId);
+      expect(request).toMatchObject({
+        method: "GET",
+        authorization: `Bearer ${bearerToken}`,
+      });
+    }
   });
 }, 15_000);

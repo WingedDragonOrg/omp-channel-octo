@@ -25,19 +25,33 @@ async function isExecutable(path: string): Promise<boolean> {
   }
 }
 
-export async function resolveOctoBuddyApp(explicitPath?: string): Promise<OctoBuddyApp> {
-  const candidates = explicitPath
-    ? [resolve(explicitPath)]
-    : ["/Applications/OctoBuddy.app", join(homedir(), "Applications", "OctoBuddy.app")];
-  for (const bundlePath of candidates) {
-    const executablePath = join(bundlePath, "Contents", "MacOS", "OctoBuddy");
+export async function resolveOctoBuddyApp(
+  explicitPath?: string,
+  applicationDirectories: readonly string[] = ["/Applications", join(homedir(), "Applications")],
+): Promise<OctoBuddyApp> {
+  const appBundles = [
+    { bundleName: "OctoBuddy Preview.app", executableName: "OctoBuddy Preview" },
+    { bundleName: "OctoBuddy.app", executableName: "OctoBuddy" },
+  ];
+  const explicitBundlePath = explicitPath ? resolve(explicitPath) : undefined;
+  const candidates = explicitBundlePath
+    ? [{
+      bundlePath: explicitBundlePath,
+      executableName: basename(explicitBundlePath) === "OctoBuddy Preview.app" ? "OctoBuddy Preview" : "OctoBuddy",
+    }]
+    : appBundles.flatMap(({ bundleName, executableName }) => applicationDirectories.map((directory) => ({
+      bundlePath: join(directory, bundleName),
+      executableName,
+    })));
+  for (const { bundlePath, executableName } of candidates) {
+    const executablePath = join(bundlePath, "Contents", "MacOS", executableName);
     if (await isExecutable(executablePath)) {
       return { bundlePath, executablePath: await realpath(executablePath) };
     }
   }
   throw new Error(explicitPath
     ? `OctoBuddy app bundle is not executable: ${explicitPath}`
-    : "OctoBuddy.app was not found in /Applications or ~/Applications");
+    : "OctoBuddy Preview.app or OctoBuddy.app was not found in /Applications or ~/Applications");
 }
 
 async function startIdentityIfRunning(pid: number): Promise<string | undefined> {
@@ -87,12 +101,14 @@ export async function findRunningOctoBuddy(expectedExecutablePath: string): Prom
     throw new Error("cannot determine whether OctoBuddy is already running", { cause: error });
   }
 
+  const expectedExecutableName = basename(targetExecutablePath);
   for (const line of stdout.split("\n")) {
     const match = line.trim().match(/^(\d+)\s+(.+)$/);
     if (!match) continue;
     const pid = Number(match[1]);
-    // The command name only narrows candidates; the executable path below confirms identity.
-    if (pid === process.pid || basename(match[2]!.trim()) !== "OctoBuddy") continue;
+    // The command name only narrows candidates; macOS may abbreviate "OctoBuddy Preview".
+    const processName = basename(match[2]!.trim());
+    if (pid === process.pid || !expectedExecutableName.startsWith(processName)) continue;
 
     const startedAt = await startIdentityIfRunning(pid);
     if (startedAt === undefined) continue;
