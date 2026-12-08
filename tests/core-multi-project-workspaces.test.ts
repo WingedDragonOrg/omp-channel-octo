@@ -229,6 +229,14 @@ async function storedThreadWorkspace(harness: CoreHarness, channelId: string) {
     store.close();
   }
 }
+async function storedThreadBinding(harness: CoreHarness, channelId: string) {
+  const store = await ChannelStore.open(join(harness.stateDir, "channel.sqlite"));
+  try {
+    return store.getBinding(harness.bot.uid, { channelId, channelType: 5 });
+  } finally {
+    store.close();
+  }
+}
 
 async function storedGroupCwd(harness: CoreHarness): Promise<string | null> {
   const store = await ChannelStore.open(join(harness.stateDir, "channel.sqlite"));
@@ -996,7 +1004,7 @@ test("thread dispatch follows an explicit cwd rebind after an owned project disa
 });
 
 
-test("separate multi-project threads each dispatch from their own actual repository worktree", async () => {
+test("separate multi-project threads each dispatch from their own centralized repository worktree", async () => {
   let created: SeparateOutcome | undefined;
   const taskSlug = "separate-services-with-one-task-name";
   const scheduledPaths = new Map<string, string>();
@@ -1040,18 +1048,29 @@ test("separate multi-project threads each dispatch from their own actual reposit
           return;
         }
         for (const thread of result.threads) {
-          const path = thread.projects[0]?.path;
+          const project = thread.projects[0];
+          const path = project?.path;
+          const pathSegments = typeof path === "string"
+            ? relative(join(harness.stateDir, "thread-workspaces"), path).split(sep)
+            : [];
           if (
             typeof thread.short_id !== "string" ||
+            !project ||
             typeof path !== "string" ||
             thread.cwd !== path ||
-            path !== `${thread.projects[0]?.repo}.${taskSlug}` ||
+            pathSegments.length !== 2 ||
+            pathSegments[1] !== basename(project.repo) ||
             await realpath(path) !== path ||
             await runGit(path, ["rev-parse", "--show-toplevel"]) !== path
           ) {
-            operationError = `separate thread ${thread.short_id} has no real project worktree cwd`;
+            operationError = `separate thread ${thread.short_id} has no real centralized project worktree cwd`;
             return;
           }
+        }
+        const taskDirectories = result.threads.map(({ projects }) => dirname(projects[0]!.path!));
+        if (new Set(taskDirectories).size !== result.threads.length) {
+          operationError = "separate child workspaces did not receive unique task directories";
+          return;
         }
         created = result;
         for (const [index, thread] of result.threads.entries()) {
@@ -1120,6 +1139,7 @@ test("separate multi-project threads each dispatch from their own actual reposit
       const persisted = await storedThreadWorkspace(harness, thread.channel_id);
       expect(persisted?.status).toBe("ready");
       expect(persisted?.entryPath).toBeNull();
+      expect(persisted?.workspaceRoot).toBe(dirname(expectedPath));
       expect(persisted?.projects[0]?.path).toBe(expectedPath);
       expect(persisted?.projects[0]?.branch).toBe(taskSlug);
       const context = await transport.getGroupContext({ channelId: thread.channel_id, channelType: 5 });
@@ -1379,12 +1399,22 @@ test("create-thread remains unready and sends a check notice when sync status is
     await closeCoreHarness(harness);
   }
 });
-test("single explicit project uses the complete task slug in its repository worktree path", async () => {
+test("single explicit project uses and recovers its centralized task-directory worktree", async () => {
   const taskSlug = "single-project-refresh-session-auth";
   let created: SingleOutcome | undefined;
   let callbackError: string | undefined;
+  let planned: {
+    workspaceRoot: string | null;
+    entryPath: string | null;
+    path: string | null;
+    branch: string | null;
+    created: boolean;
+  } | undefined;
+  let restarted: CoreHarness | undefined;
+  let firstHarnessClosed = false;
   const parentPrompt = promptCompletionLatch();
-  const { harness, transport } = await createWorkspaceHarness(async ({ promptContext, text }) => {
+  let harness!: CoreHarness;
+  const setup = await createWorkspaceHarness(async ({ promptContext, text }) => {
     if (text !== "create a single project workspace") return;
     try {
       created = JSON.parse(await createThread(managementTool(promptContext), {
@@ -1397,7 +1427,47 @@ test("single explicit project uses the complete task slug in its repository work
     } finally {
       parentPrompt.complete();
     }
+  }, {
+    instrument: (port) => ({
+      create: async (request, signal) => {
+        const originalOnPlanned = request.onPlanned;
+        return port.create({
+          ...request,
+          onPlanned: (candidate) => {
+            originalOnPlanned?.(candidate);
+            const database = new Database(join(harness.stateDir, "channel.sqlite"));
+            try {
+              const row = database.query(
+                "SELECT workspace_root, entry_path, projects FROM thread_workspaces WHERE bot_uid = ? AND channel_id = ?",
+              ).get(harness.bot.uid, `${GROUP_ID}____${request.threadId}`) as
+                | { workspace_root: string | null; entry_path: string | null; projects: string }
+                | null;
+              if (!row) throw new Error("planned single worktree ownership was not persisted");
+              const [project] = JSON.parse(row.projects) as Array<{
+                path: string | null;
+                branch: string | null;
+                created: boolean;
+              }>;
+              planned = {
+                workspaceRoot: row.workspace_root,
+                entryPath: row.entry_path,
+                path: project?.path ?? null,
+                branch: project?.branch ?? null,
+                created: project?.created ?? true,
+              };
+            } finally {
+              database.close();
+            }
+          },
+        }, signal);
+      },
+      merge: (request, signal) => port.merge(request, signal),
+      planMerge: (request, signal) => port.planMerge(request, signal),
+      remove: (request, signal) => port.remove(request, signal),
+      worktrunk: (signal) => port.worktrunk(signal),
+    }),
   });
+  harness = setup.harness;
   let repo = "";
   try {
     repo = await createRepo(harness.root, "single-source", "single origin\n");
@@ -1408,8 +1478,19 @@ test("single explicit project uses the complete task slug in its repository work
     if (!created) throw new Error("single project workspace result was not captured");
     expect(created.layout).toBe("single");
     expect(created.ready).toBe(true);
-    const path = `${repo}.${taskSlug}`;
+    const path = created.projects[0]?.path;
+    if (!path) throw new Error("single project workspace omitted its worktree path");
+    const pathSegments = relative(join(harness.stateDir, "thread-workspaces"), path).split(sep);
+    expect(pathSegments).toHaveLength(2);
+    expect(pathSegments[1]).toBe(basename(repo));
     expect(created.cwd).toBe(path);
+    expect(planned).toEqual({
+      workspaceRoot: dirname(path),
+      entryPath: null,
+      path,
+      branch: taskSlug,
+      created: false,
+    });
     expect(created.projects).toMatchObject([
       { name: "admin-web", repo, path, branch: taskSlug, created: true },
     ]);
@@ -1417,10 +1498,108 @@ test("single explicit project uses the complete task slug in its repository work
     expect(await runGit(path, ["rev-parse", "--show-toplevel"])).toBe(path);
     const persisted = await storedThreadWorkspace(harness, created.channel_id);
     expect(persisted?.entryPath).toBeNull();
+    expect(persisted?.workspaceRoot).toBe(dirname(path));
     expect(persisted?.projects[0]?.path).toBe(path);
     expect(persisted?.projects[0]?.branch).toBe(taskSlug);
-    const context = await transport.getGroupContext({ channelId: created.channel_id, channelType: 5 });
+    const context = await setup.transport.getGroupContext({ channelId: created.channel_id, channelType: 5 });
     expect(context?.content).toContain(path);
+
+    const worktrees = harness.worktreePort;
+    if (!worktrees) throw new Error("single-workspace recovery requires a real WorktreePort");
+    await closeCoreHarness(harness, { remove: false });
+    firstHarnessClosed = true;
+    restarted = await createCoreHarness({
+      root: harness.root,
+      bot: harness.bot,
+      transport: setup.transport,
+      allowedGroupIds: [GROUP_ID],
+      prompt: async () => {},
+      worktreePort: worktrees,
+    });
+    expect(await pathExists(path)).toBe(true);
+    expect(await realpath(path)).toBe(path);
+    expect(await runGit(path, ["branch", "--show-current"])).toBe(taskSlug);
+    const recovered = await storedThreadWorkspace(restarted, created.channel_id);
+    expect(recovered).toMatchObject({
+      layout: "single",
+      status: "ready",
+      workspaceRoot: dirname(path),
+      entryPath: null,
+      projects: [{ repo, path, branch: taskSlug, created: true }],
+    });
+  } finally {
+    if (restarted) await closeCoreHarness(restarted, { remove: false });
+    if (!firstHarnessClosed) await closeCoreHarness(harness, { remove: false });
+    await rm(harness.root, { recursive: true, force: true });
+  }
+});
+
+test("single projects with colliding task names reserve distinct task directories", async () => {
+  const taskSlug = "single-collision-reservation";
+  let created: SingleOutcome[] = [];
+  let callbackError: string | undefined;
+  let firstRepo = "";
+  let secondRepo = "";
+  const parentPrompt = promptCompletionLatch();
+  const { harness } = await createWorkspaceHarness(async ({ promptContext, text }) => {
+    if (text !== "create two colliding single workspaces") return;
+    try {
+      const management = managementTool(promptContext);
+      created = [
+        JSON.parse(await createThread(management, {
+          name: "Collision One",
+          worktree_name: taskSlug,
+          projects: [{ name: "api-one", repo: firstRepo }],
+        })) as SingleOutcome,
+        JSON.parse(await createThread(management, {
+          name: "Collision Two",
+          worktree_name: taskSlug,
+          projects: [{ name: "api-two", repo: secondRepo }],
+        })) as SingleOutcome,
+      ];
+    } catch (error) {
+      callbackError = error instanceof Error ? error.message : String(error);
+    } finally {
+      parentPrompt.complete();
+    }
+  });
+
+  try {
+    firstRepo = await createRepo(harness.root, "collision-source-one", "one\n");
+    secondRepo = await createRepo(harness.root, "collision-source-two", "two\n");
+    await sendGroupTask(harness, "single-collision-create", "create two colliding single workspaces");
+    await finishGroupTask(harness, parentPrompt.completion);
+
+    expect(callbackError).toBeUndefined();
+    expect(created).toHaveLength(2);
+    expect(created.map(({ layout, ready }) => ({ layout, ready }))).toEqual([
+      { layout: "single", ready: true },
+      { layout: "single", ready: true },
+    ]);
+    const roots: string[] = [];
+    for (const [index, result] of created.entries()) {
+      const project = result.projects[0];
+      if (!project?.path) throw new Error(`single collision ${index} omitted its project path`);
+      const expectedRoot = join(
+        harness.stateDir,
+        "thread-workspaces",
+        index === 0 ? taskSlug : `${taskSlug}-2`,
+      );
+      roots.push(dirname(project.path));
+      expect(result.cwd).toBe(project.path);
+      expect(project.path).toBe(join(expectedRoot, basename(project.repo)));
+      expect(await realpath(project.path)).toBe(project.path);
+      expect(await runGit(project.path, ["rev-parse", "--show-toplevel"])).toBe(project.path);
+      const persisted = await storedThreadWorkspace(harness, result.channel_id);
+      expect(persisted?.workspaceRoot).toBe(expectedRoot);
+      expect(persisted?.entryPath).toBeNull();
+      expect(persisted?.projects[0]?.path).toBe(project.path);
+    }
+    expect(roots).toEqual([
+      join(harness.stateDir, "thread-workspaces", taskSlug),
+      join(harness.stateDir, "thread-workspaces", `${taskSlug}-2`),
+    ]);
+    expect(new Set(roots).size).toBe(2);
   } finally {
     await closeCoreHarness(harness);
   }
@@ -2413,6 +2592,113 @@ test("restart keeps historical UUID entry and numbered project paths unchanged",
     });
     const context = await transport.getGroupContext({ channelId: thread.channelId, channelType: 5 });
     expect(context?.content).toContain(legacyProjectPath);
+    expect(await storedThreadBinding(restarted, thread.channelId)).toMatchObject({
+      sessionId: "legacy-workspace-session",
+      cwd: legacyEntry,
+      cwdPinned: true,
+    });
+  } finally {
+    if (restarted) await closeCoreHarness(restarted, { remove: false });
+    if (!firstHarnessClosed) await closeCoreHarness(harness, { remove: false });
+    await rm(harness.root, { recursive: true, force: true });
+  }
+});
+
+test("restart keeps a legacy single worktree path, session, and branch unchanged", async () => {
+  let restarted: CoreHarness | undefined;
+  let firstHarnessClosed = false;
+  let observedPrompt: { cwd: string; sessionId: string } | undefined;
+  const { harness, transport } = await createWorkspaceHarness(async ({ cwd, sessionId, text }) => {
+    if (text === "use the existing legacy single workspace") observedPrompt = { cwd, sessionId };
+  });
+  try {
+    const repo = await createRepo(harness.root, "legacy-single-source", "legacy single origin\n");
+    const legacyPath = `${repo}.legacy-single-task`;
+    const legacyBranch = "legacy-single-task";
+    const worktrees = harness.worktreePort;
+    if (!worktrees) throw new Error("legacy workspace fixture requires a real WorktreePort");
+    const existing = await worktrees.create({
+      baseDir: repo,
+      label: legacyBranch,
+      threadId: "legacy-single-thread",
+      path: legacyPath,
+    });
+    const thread = await transport.createThread(GROUP_ID, "Historical Single Workspace", toolSignal());
+    const store = await ChannelStore.open(join(harness.stateDir, "channel.sqlite"));
+    try {
+      store.saveThreadWorkspace({
+        botUid: harness.bot.uid,
+        channelType: 5,
+        channelId: thread.channelId,
+        layout: "single",
+        status: "ready",
+        workspaceRoot: null,
+        entryPath: null,
+        projects: [{
+          name: "legacy-single-source",
+          repo,
+          path: existing.cwd,
+          branch: existing.branch,
+          created: true,
+        }],
+        error: null,
+      });
+      store.ensureBinding({
+        botUid: harness.bot.uid,
+        channelType: 5,
+        channelId: thread.channelId,
+        sessionId: "legacy-single-session",
+        cwd: legacyPath,
+        sessionFile: null,
+        cwdPinned: true,
+      });
+    } finally {
+      store.close();
+    }
+    await transport.updateGroupContext(
+      { channelId: thread.channelId, channelType: 5 },
+      `用途：历史单仓工作区\n- legacy-single-source: ${legacyPath}`,
+    );
+
+    await closeCoreHarness(harness, { remove: false });
+    firstHarnessClosed = true;
+    restarted = await createCoreHarness({
+      root: harness.root,
+      bot: harness.bot,
+      transport,
+      allowedGroupIds: [GROUP_ID],
+      prompt: async ({ cwd, sessionId, text }) => {
+        if (text === "use the existing legacy single workspace") observedPrompt = { cwd, sessionId };
+      },
+      worktreePort: worktrees,
+    });
+
+    expect(await pathExists(legacyPath)).toBe(true);
+    expect(await realpath(legacyPath)).toBe(legacyPath);
+    expect(await readFile(join(legacyPath, "origin.txt"), "utf8")).toBe("legacy single origin\n");
+    expect(await runGit(legacyPath, ["branch", "--show-current"])).toBe(legacyBranch);
+    expect(await storedThreadWorkspace(restarted, thread.channelId)).toMatchObject({
+      layout: "single",
+      status: "ready",
+      workspaceRoot: null,
+      entryPath: null,
+      projects: [{ repo, path: legacyPath, branch: legacyBranch, created: true }],
+    });
+    expect(await storedThreadBinding(restarted, thread.channelId)).toMatchObject({
+      sessionId: "legacy-single-session",
+      cwd: legacyPath,
+      cwdPinned: true,
+    });
+    await sendThreadTask(
+      restarted,
+      thread.channelId,
+      "legacy-single-after-restart",
+      "use the existing legacy single workspace",
+    );
+    await finishThreadTask(restarted, thread.channelId);
+    expect(observedPrompt?.cwd).toBe(legacyPath);
+    const context = await transport.getGroupContext({ channelId: thread.channelId, channelType: 5 });
+    expect(context?.content).toContain(legacyPath);
   } finally {
     if (restarted) await closeCoreHarness(restarted, { remove: false });
     if (!firstHarnessClosed) await closeCoreHarness(harness, { remove: false });

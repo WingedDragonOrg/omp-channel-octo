@@ -629,6 +629,8 @@ export interface ThreadWorkspaceProjectRecord {
   accessPath?: string;
   /** Persisted original worktree destination used to verify an accessPath after project.path is cleared. */
   accessTarget?: string;
+  /** Explicit ownership of a pre-conversion task root; legacy rows never infer this from project paths. */
+  priorWorkspaceRoot?: string;
   /** Persisted force-cleanup snapshot; preserves actual branch identity after worktree removal. */
   removal?: WorktreeRemovalPlan;
 }

@@ -61,7 +61,7 @@ export interface ThreadWorkspaceHost {
     | "saveThreadWorkspaceWithOutbox"
     | "commitThreadWorkspaceBatch"
     | "listThreadWorkspaces"
-  >;
+  > & Partial<Pick<ChannelStore, "listThreadWorkspaceOperations">>;
   readonly botUid: string;
   readonly flushTarget?: (target: ChatTarget) => Promise<void>;
 }
@@ -367,9 +367,10 @@ export async function prepareThreadWorkspaceScope(
 }
 
 
-async function validateSharedWorkspaceParent(
+async function validateWorkspaceParent(
   stateDir: string,
   signal: AbortSignal,
+  purpose = "共享工作区入口",
 ): Promise<void> {
   let candidate = stateDir;
   const parent = join(stateDir, "thread-workspaces");
@@ -380,20 +381,20 @@ async function validateSharedWorkspaceParent(
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       parentExists = false;
     } else {
-      throw new Error("无法验证共享工作区入口路径，拒绝创建");
+      throw new Error(`无法验证${purpose}路径，拒绝创建`);
     }
   }
   if (parentExists) {
     try {
       candidate = await realpath(parent);
       if (candidate !== parent) {
-        throw new Error("共享工作区入口父目录不是规范路径，拒绝创建");
+        throw new Error(`${purpose}父目录不是规范路径，拒绝创建`);
       }
       if (!(await stat(candidate)).isDirectory()) {
-        throw new Error("共享工作区入口父目录无效，拒绝创建");
+        throw new Error(`${purpose}父目录无效，拒绝创建`);
       }
     } catch {
-      throw new Error("无法验证共享工作区入口路径，拒绝创建");
+      throw new Error(`无法验证${purpose}路径，拒绝创建`);
     }
   }
 
@@ -401,14 +402,14 @@ async function validateSharedWorkspaceParent(
     ["git", "-C", candidate, "rev-parse", "--show-toplevel"],
     { timeoutMs: INPUT_CHECK_TIMEOUT_MS, signal },
   );
-  if (!result) throw new Error("无法验证共享工作区入口是否位于 Git worktree 内");
-  if (result.timedOut) throw new Error("共享工作区入口 Git 验证超时");
-  if (result.aborted) throw new Error("共享工作区入口 Git 验证已取消");
+  if (!result) throw new Error(`无法验证${purpose}是否位于 Git worktree 内`);
+  if (result.timedOut) throw new Error(`${purpose} Git 验证超时`);
+  if (result.aborted) throw new Error(`${purpose} Git 验证已取消`);
   if (result.exitCode === 0) {
     if (result.stdout.trim().length === 0) {
-      throw new Error("无法验证共享工作区入口是否位于 Git worktree 内");
+      throw new Error(`无法验证${purpose}是否位于 Git worktree 内`);
     }
-    throw new Error("共享工作区入口位于 Git worktree 内，拒绝创建");
+    throw new Error(`${purpose}位于 Git worktree 内，拒绝创建`);
   }
 }
 
@@ -476,8 +477,8 @@ export async function validateThreadCreation(
   if (rawProjects === undefined) {
     if (layout !== undefined) throw new Error("layout requires projects");
     if (legacyWorktreeName === undefined) throw new Error("create-thread requires worktree_name");
-    const repo = await realpath(callerCwd);
-    if (!(await stat(repo)).isDirectory()) throw new Error("调用方工作目录不是目录");
+    const callerDir = await realpath(callerCwd);
+    const repo = await canonicalRepository(callerDir, signal);
     return {
       workspace: {
         layout: "single",
@@ -728,6 +729,9 @@ export async function expandThreadWorkspace(
           reservedPaths.add(owned.workspaceRoot);
         }
         if (owned.entryPath !== null) reservedPaths.add(owned.entryPath);
+        for (const project of owned.projects) {
+          if (project.priorWorkspaceRoot != null) reservedPaths.add(project.priorWorkspaceRoot);
+        }
       }
       for (const pending of host.store.listThreadWorkspaceOperations(host.botUid)) {
         if (pending.status !== "queued" && pending.status !== "running" && pending.status !== "unknown") continue;
@@ -736,6 +740,9 @@ export async function expandThreadWorkspace(
         }
         if (pending.candidateWorkspace.entryPath !== null) {
           reservedPaths.add(pending.candidateWorkspace.entryPath);
+        }
+        for (const project of pending.candidateWorkspace.projects) {
+          if (project.priorWorkspaceRoot != null) reservedPaths.add(project.priorWorkspaceRoot);
         }
       }
 
@@ -808,6 +815,7 @@ function expansionCandidateWorkspace(
   const existingProjects = existing.projects.map(project => converting
     ? {
       ...project,
+      ...(existing.workspaceRoot == null ? {} : { priorWorkspaceRoot: existing.workspaceRoot }),
       accessPath: join(entryPath, projectDirectoryName(project)),
       accessTarget: project.path!,
     }
@@ -1106,7 +1114,7 @@ async function ensureExpansionEntry(
   if (operation.phase === "accepted") {
     operation = updateWorkspaceOperation(host, operation, { phase: "entry-creating" });
     update(operation);
-    await validateSharedWorkspaceParent(await realpath(host.stateDir), signal);
+    await validateWorkspaceParent(await realpath(host.stateDir), signal);
     await mkdir(dirname(root), { recursive: true });
     const parent = await realpath(dirname(root));
     if (parent !== dirname(root)) throw new Error("共享工作区任务根父目录被替换");
@@ -1551,7 +1559,7 @@ function pathContains(parent: string, child: string): boolean {
 }
 
 async function canonicalReservedPath(path: string): Promise<string> {
-  if (!isAbsolute(path)) throw new Error("持久化的共享工作区路径不是绝对路径");
+  if (!isAbsolute(path)) throw new Error("持久化的线程工作区路径不是绝对路径");
   let current = resolve(path);
   const missingSegments: string[] = [];
   for (;;) {
@@ -1571,6 +1579,42 @@ async function canonicalReservedPath(path: string): Promise<string> {
   }
 }
 
+async function reservedThreadWorkspacePaths(
+  host: ThreadWorkspaceHost,
+  excludeChannelId?: string,
+): Promise<Set<string>> {
+  const paths = new Set<string>();
+  for (const workspace of host.store.listThreadWorkspaces(host.botUid)) {
+    if (workspace.channelId === excludeChannelId) continue;
+    if (workspace.workspaceRoot != null) {
+      paths.add(await canonicalReservedPath(workspace.workspaceRoot));
+    }
+    if (workspace.entryPath !== null) {
+      paths.add(await canonicalReservedPath(workspace.entryPath));
+    }
+    for (const project of workspace.projects) {
+      if (project.priorWorkspaceRoot !== undefined) {
+        paths.add(await canonicalReservedPath(project.priorWorkspaceRoot));
+      }
+    }
+  }
+  for (const operation of host.store.listThreadWorkspaceOperations?.(host.botUid) ?? []) {
+    if (operation.status !== "queued" && operation.status !== "running" && operation.status !== "unknown") continue;
+    if (operation.candidateWorkspace.workspaceRoot != null) {
+      paths.add(await canonicalReservedPath(operation.candidateWorkspace.workspaceRoot));
+    }
+    if (operation.candidateWorkspace.entryPath !== null) {
+      paths.add(await canonicalReservedPath(operation.candidateWorkspace.entryPath));
+    }
+    for (const project of operation.candidateWorkspace.projects) {
+      if (project.priorWorkspaceRoot !== undefined) {
+        paths.add(await canonicalReservedPath(project.priorWorkspaceRoot));
+      }
+    }
+  }
+  return paths;
+}
+
 async function allocateSharedEntry(
   host: ThreadWorkspaceHost,
   record: ThreadWorkspaceRecord,
@@ -1581,22 +1625,13 @@ async function allocateSharedEntry(
   const stateDir = await realpath(host.stateDir);
   return withSharedEntryAllocationLock(stateDir, async () => {
     const parent = join(stateDir, "thread-workspaces");
-    await validateSharedWorkspaceParent(stateDir, signal);
+    await validateWorkspaceParent(stateDir, signal);
     await mkdir(parent, { recursive: true });
     if (await realpath(parent) !== parent || !(await stat(parent)).isDirectory()) {
       throw new Error("共享工作区入口父目录不是规范目录，拒绝创建");
     }
 
-    const reservedPaths = new Set<string>();
-    for (const workspace of host.store.listThreadWorkspaces(host.botUid)) {
-      if (workspace.channelId === record.channelId) continue;
-      if (workspace.workspaceRoot !== null && workspace.workspaceRoot !== undefined) {
-        reservedPaths.add(await canonicalReservedPath(workspace.workspaceRoot));
-      }
-      if (workspace.entryPath !== null) {
-        reservedPaths.add(await canonicalReservedPath(workspace.entryPath));
-      }
-    }
+    const reservedPaths = await reservedThreadWorkspacePaths(host, record.channelId);
     for (let suffix = 1; ; suffix += 1) {
       const name = suffix === 1 ? taskSlug : `${taskSlug}-${suffix}`;
       const candidate = join(parent, name);
@@ -1641,6 +1676,56 @@ async function allocateSharedEntry(
         throw new Error("共享工作区作用域入口路径被替换，拒绝使用");
       }
       return entryPath;
+    }
+  });
+}
+
+async function allocateProjectWorkspaceRoot(
+  host: ThreadWorkspaceHost,
+  record: ThreadWorkspaceRecord,
+  taskSlug: string,
+  signal: AbortSignal,
+): Promise<string> {
+  const stateDir = await realpath(host.stateDir);
+  return withSharedEntryAllocationLock(stateDir, async () => {
+    const parent = join(stateDir, "thread-workspaces");
+    await validateWorkspaceParent(stateDir, signal, "子区工作区任务目录");
+    await mkdir(parent, { recursive: true });
+    if (await realpath(parent) !== parent || !(await stat(parent)).isDirectory()) {
+      throw new Error("子区工作区任务目录父目录不是规范目录，拒绝创建");
+    }
+
+    const reservedPaths = await reservedThreadWorkspacePaths(host);
+    for (let suffix = 1; ; suffix += 1) {
+      if (signal.aborted) throw new Error("子区工作区任务目录创建已取消");
+      const name = suffix === 1 ? taskSlug : `${taskSlug}-${suffix}`;
+      const candidateRoot = join(parent, name);
+      if (reservedPaths.has(candidateRoot)) continue;
+      try {
+        await lstat(candidateRoot);
+        continue;
+      } catch (error) {
+        if (errorCode(error) !== "ENOENT") throw error;
+      }
+
+      const reserved = { ...record, workspaceRoot: candidateRoot, entryPath: null };
+      host.store.saveThreadWorkspace(reserved);
+      Object.assign(record, reserved);
+      try {
+        await mkdir(candidateRoot);
+      } catch (error) {
+        if (errorCode(error) !== "EEXIST") throw error;
+        const released = { ...record, workspaceRoot: null };
+        host.store.saveThreadWorkspace(released);
+        Object.assign(record, released);
+        continue;
+      }
+
+      const canonicalRoot = await realpath(candidateRoot);
+      if (canonicalRoot !== candidateRoot || !(await stat(canonicalRoot)).isDirectory()) {
+        throw new Error("子区工作区任务目录路径被替换，拒绝使用");
+      }
+      return candidateRoot;
     }
   });
 }
@@ -1722,7 +1807,11 @@ export async function createThreadWorkspaceBatch(
   }
 
   const stateDir = await realpath(host.stateDir);
-  if (plan.layout === "shared") await validateSharedWorkspaceParent(stateDir, signal);
+  await validateWorkspaceParent(
+    stateDir,
+    signal,
+    plan.layout === "shared" ? undefined : "子区工作区任务目录",
+  );
   const sharedScopeName = plan.layout === "shared"
     ? (await resolveSharedScopeName(host, groupId, signal, plan.sharedScope)).name
     : null;
@@ -1898,21 +1987,55 @@ export async function createThreadWorkspaceBatch(
         outcome.projectErrors = record.projects.map(() => outcome.error ?? "工作区准备状态未持久化");
         continue;
       }
-      for (const [index, project] of record.projects.entries()) {
-        if (plan.layout === "shared" && !entryAvailable) {
-          outcome.projectErrors[index] = outcome.error ?? "共享工作区入口不可用";
+      if (plan.layout === "shared" && !entryAvailable) {
+        outcome.projectErrors = record.projects.map(() => outcome.error ?? "共享工作区入口不可用");
+        continue;
+      }
+      if (plan.layout !== "shared") {
+        try {
+          await allocateProjectWorkspaceRoot(host, record, plan.worktreeNameSeed, signal);
+        } catch (error) {
+          const detail = addFailure(errors, error, "子区工作区任务目录创建或持久化失败");
+          outcome.error ??= detail;
+          outcome.projectErrors = record.projects.map(() => detail);
           continue;
         }
+      }
+      for (const [index, project] of record.projects.entries()) {
         const requestedPath = plan.layout === "shared"
           ? join(entryPath!, projectDirectoryName(project))
-          : undefined;
+          : join(record.workspaceRoot!, worktreeSlug(basename(project.repo)) || projectDirectoryName(project));
+        if (plan.layout !== "shared") {
+          if (project.path !== null && project.path !== requestedPath) {
+            const detail = addFailure(
+              errors,
+              new Error("持久化项目路径与任务目录候选不一致"),
+              "工作区项目路径候选不一致",
+            );
+            outcome.projectErrors[index] ??= detail;
+            outcome.error ??= detail;
+            continue;
+          }
+          if (project.path === null) {
+            project.path = requestedPath;
+            try {
+              host.store.saveThreadWorkspace(record);
+            } catch (error) {
+              project.path = null;
+              const detail = addFailure(errors, error, "无法持久化任务目录中的项目路径");
+              outcome.projectErrors[index] ??= detail;
+              outcome.error ??= detail;
+              continue;
+            }
+          }
+        }
         const label = plan.worktreeNameSeed;
         const request: ThreadWorkspaceRequest = {
           baseDir: project.repo,
           label,
           threadId: thread.shortId,
           sync: true,
-          ...(requestedPath === undefined ? {} : { path: requestedPath }),
+          path: requestedPath,
           ...(project.base === undefined ? {} : { base: project.base }),
           onPlanned: (planned) => {
             if (!isAbsolute(planned.cwd) || !isAbsolute(planned.repo) || planned.branch.length === 0) {
@@ -1921,8 +2044,12 @@ export async function createThreadWorkspaceBatch(
             if (!plan.legacyWorktreeName && planned.repo !== project.repo) {
               throw new Error("WorktreePort 选择的来源仓库与项目不一致");
             }
-            if (requestedPath !== undefined && !isRequestedPathCandidate(planned.cwd, requestedPath)) {
-              throw new Error("WorktreePort 选择的路径与共享项目目录不一致");
+            if (
+              plan.layout === "shared"
+                ? !isRequestedPathCandidate(planned.cwd, requestedPath)
+                : planned.cwd !== requestedPath
+            ) {
+              throw new Error("WorktreePort 选择的路径与已持久化任务目录候选不一致");
             }
             project.path = planned.cwd;
             project.branch = planned.branch;
@@ -1939,7 +2066,9 @@ export async function createThreadWorkspaceBatch(
             canonicalPath !== workspace.cwd ||
             !details.isDirectory() ||
             workspace.branch.length === 0 ||
-            (requestedPath !== undefined && !isRequestedPathCandidate(canonicalPath, requestedPath)) ||
+            (plan.layout === "shared"
+              ? !isRequestedPathCandidate(canonicalPath, requestedPath)
+              : canonicalPath !== requestedPath) ||
             (project.path !== null && project.path !== canonicalPath)
           ) {
             throw new Error("WorktreePort 创建的目录与计划所有权不一致");

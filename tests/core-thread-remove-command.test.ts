@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { access, chmod, lstat, mkdir, rm, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type {
   ThreadWorkspace,
   ThreadWorkspaceRequest,
@@ -84,6 +84,7 @@ async function seedOwnedWorkspace(
     readonly entryPath?: string | null;
     readonly bindingCwd?: string;
     readonly missingPaths?: readonly string[];
+    readonly workspaceRoot?: string;
   } = {},
 ): Promise<{
   readonly record: ThreadWorkspaceRecord;
@@ -96,6 +97,8 @@ async function seedOwnedWorkspace(
   const entryPath = options.entryPath === undefined
     ? layout === "shared" ? join(harness.root, `${tag}-entry`) : null
     : options.entryPath;
+  const workspaceRoot = options.workspaceRoot ?? null;
+  if (workspaceRoot !== null) await mkdir(workspaceRoot, { recursive: true });
   if (entryPath !== null) await mkdir(entryPath, { recursive: true });
 
   const missingPaths = new Set(options.missingPaths ?? []);
@@ -103,7 +106,7 @@ async function seedOwnedWorkspace(
     const repo = join(harness.root, `${tag}-repo-${name}`);
     const path = layout === "shared"
       ? join(entryPath!, name)
-      : join(harness.root, `${tag}-worktree-${name}`);
+      : workspaceRoot !== null ? join(workspaceRoot, basename(repo)) : join(harness.root, `${tag}-worktree-${name}`);
     return { name, repo, path, branch: `thread-${tag}-${name}`, created: true };
   });
   for (const project of projects) {
@@ -122,6 +125,7 @@ async function seedOwnedWorkspace(
     layout,
     status: "ready",
     entryPath,
+    workspaceRoot,
     projects,
     error: null,
   };
@@ -382,6 +386,30 @@ test("/thread remove cleans persisted ownership once and archives only after its
       expect(store.getLatestTask(harness.bot.uid, target)).toBeNull();
       expect(store.listThreadMergeEvents(harness.bot.uid)).toEqual([]);
       expect(store.listHostRemovalLeases(harness.bot.uid)).toEqual([]);
+    });
+  } finally {
+    await closeCoreHarness(harness);
+  }
+});
+test("/thread remove removes a single-project task directory after releasing its worktree", async () => {
+  const target: ThreadTarget = { channelType: 5, channelId: `${REMOVE_GROUP}____remove-single-root` };
+  const worktrees = new RecordingWorktrees();
+  const harness = await createCoreHarness({ worktreePort: worktrees });
+  const taskRoot = join(harness.stateDir, "thread-workspaces", "remove-single-root");
+  try {
+    const workspace = await seedOwnedWorkspace(harness, target, { workspaceRoot: taskRoot });
+    expect(workspace.record.workspaceRoot).toBe(taskRoot);
+    expect(workspace.record.projects[0]?.path).toBe(join(taskRoot, basename(workspace.record.projects[0]!.repo)));
+
+    await harness.service.submitInbound(removalCommand(harness, target, "remove-single-root-command"));
+    expect(await waitForAction(harness, "thread-archive")).toBe(true);
+
+    expect(await pathExists(workspace.record.projects[0]!.path!)).toBe(false);
+    expect(await pathExists(taskRoot)).toBe(false);
+    await withStore(harness, (store) => {
+      const persisted = store.getThreadWorkspace(harness.bot.uid, target);
+      expect(persisted?.workspaceRoot).toBeNull();
+      expect(persisted?.projects[0]).toMatchObject({ created: false, path: null, branch: null });
     });
   } finally {
     await closeCoreHarness(harness);

@@ -55,6 +55,7 @@ export function threadWorkspaceCleanupPaths(
     if ((project.created || (deleteBranch && project.removal !== undefined)) && ownedPath !== null) paths.push(ownedPath);
     if (project.accessPath != null) paths.push(project.accessPath);
     if (project.accessTarget != null) paths.push(project.accessTarget);
+    if (project.priorWorkspaceRoot != null) paths.push(project.priorWorkspaceRoot);
     if (deleteBranch && (project.created || project.branch !== null)) paths.push(project.repo);
   }
   if (ownership.entryPath !== null) paths.push(ownership.entryPath);
@@ -109,6 +110,51 @@ export async function cleanupOwnedThreadWorkspace(
         }
         if (rootState?.kind === "missing" && entryState.kind === "valid") {
           return { complete: false, unknown: false, messages: ["任务目录已不存在但入口仍存在，资源已保留"] };
+        }
+      }
+    } else if (ownership.workspaceRoot != null) {
+      const rootPath = ownership.workspaceRoot;
+      if (ownership.entryPath !== null || resolve(rootPath) !== rootPath) {
+        return { complete: false, unknown: false, messages: ["单项目任务目录归属无法验证，资源已保留"] };
+      }
+      const rootState = await inspectOwnedDirectory(rootPath);
+      if (rootState.kind === "unsafe") {
+        return { complete: false, unknown: false, messages: [`任务目录已被替换，资源已保留：${rootState.reason}`] };
+      }
+      for (const project of ownership.projects) {
+        const projectPath = project.removal?.path ?? project.path;
+        if (
+          projectPath !== null
+          && (resolve(projectPath) !== projectPath || !isDirectChildPath(rootPath, projectPath))
+        ) {
+          return { complete: false, unknown: false, messages: [`${project.name} 不属于已记录的任务目录，资源已保留`] };
+        }
+      }
+    }
+    for (const project of ownership.projects) {
+      const priorRoot = project.priorWorkspaceRoot;
+      if (priorRoot === undefined) continue;
+      const rootPath = ownership.workspaceRoot ?? null;
+      if (
+        ownership.layout !== "shared"
+        || rootPath === null
+        || resolve(rootPath) !== rootPath
+        || resolve(priorRoot) !== priorRoot
+        || !isDirectChildPath(dirname(rootPath), priorRoot)
+        || priorRoot === rootPath
+      ) {
+        return { complete: false, unknown: false, messages: [`${project.name} 的原任务目录归属无法验证，资源已保留`] };
+      }
+      const priorState = await inspectOwnedDirectory(priorRoot);
+      if (priorState.kind === "unsafe") {
+        return { complete: false, unknown: false, messages: [`${project.name} 的原任务目录已被替换，资源已保留：${priorState.reason}`] };
+      }
+      for (const ownedPath of [project.path, project.removal?.path, project.accessTarget]) {
+        if (
+          ownedPath != null
+          && (resolve(ownedPath) !== ownedPath || !isDirectChildPath(priorRoot, ownedPath))
+        ) {
+          return { complete: false, unknown: false, messages: [`${project.name} 的原任务目录与项目路径不匹配，资源已保留`] };
         }
       }
     }
@@ -313,6 +359,29 @@ export async function cleanupOwnedThreadWorkspace(
         }
       }
     }
+    if (!stop && !isAborted(signal) && ownership.layout === "shared" && projectsReleased(ownership)) {
+      for (const project of ownership.projects) {
+        const priorRoot = project.priorWorkspaceRoot;
+        if (priorRoot === undefined) continue;
+        const result = await removeOwnedTaskDirectory(priorRoot, signal);
+        if (result === "removed" || result === "missing") {
+          delete project.priorWorkspaceRoot;
+          try {
+            store.saveThreadWorkspace(ownership);
+            if (result === "removed") messages.push(`${project.name} 的原任务目录已清理`);
+          } catch (error) {
+            project.priorWorkspaceRoot = priorRoot;
+            messages.push(`${project.name} 的原任务目录处置结果已知但所有权更新失败：${boundedError(error)}`);
+            stop = true;
+            break;
+          }
+        } else if (result === "nonempty") {
+          messages.push(`${project.name} 的原任务目录仍含有未知资源，已保留`);
+        } else {
+          messages.push(`${project.name} 的原任务目录未清理：${result}`);
+        }
+      }
+    }
 
     if (!stop && !isAborted(signal) && ownership.layout === "shared" && ownership.entryPath !== null && projectsReleased(ownership)) {
       const entryPath = ownership.entryPath;
@@ -336,12 +405,12 @@ export async function cleanupOwnedThreadWorkspace(
     if (
       !stop
       && !isAborted(signal)
-      && ownership.layout === "shared"
       && rootPath !== null
       && ownership.entryPath === null
+      && ownership.projects.every(project => project.priorWorkspaceRoot === undefined)
       && projectsReleased(ownership)
     ) {
-      const rootResult = await removeSharedEntry(rootPath, signal);
+      const rootResult = await removeOwnedTaskDirectory(rootPath, signal);
       if (rootResult === "removed" || rootResult === "missing") {
         ownership.workspaceRoot = null;
         try {
@@ -369,13 +438,58 @@ export async function cleanupOwnedThreadWorkspace(
     && project.branch === null
     && project.removal === undefined
     && project.accessPath == null
-    && project.accessTarget == null,
+    && project.accessTarget == null
+    && project.priorWorkspaceRoot === undefined,
   ) && ownership.entryPath === null && (ownership.workspaceRoot ?? null) === null;
   return {
     complete,
     unknown: options.isUnknown?.() === true,
     messages,
   };
+}
+/**
+ * Reconcile a confirmed merge that removed a single/separate worktree. The explicit persisted
+ * workspaceRoot is the only authority for removing its now-empty task directory; legacy rows do
+ * not infer ownership from the worktree's parent.
+ */
+export async function reconcileMergedThreadWorkspace(
+  ownership: ThreadWorkspaceRecord,
+  mergedPath: string,
+  branch: string | undefined,
+  store: Pick<ChannelStore, "saveThreadWorkspace">,
+): Promise<string | null> {
+  if (ownership.layout === "shared") return null;
+  let current = ownership;
+  const projectIndex = ownership.projects.findIndex(project =>
+    project.created
+    && project.path === mergedPath
+    && (branch === undefined || project.branch === branch),
+  );
+  if (projectIndex >= 0) {
+    current = {
+      ...ownership,
+      projects: ownership.projects.map((project, index) =>
+        index === projectIndex ? { ...project, created: false, path: null, branch: null } : project,
+      ),
+    };
+    store.saveThreadWorkspace(current);
+  }
+
+  const rootPath = current.workspaceRoot ?? null;
+  if (
+    rootPath === null
+    || current.entryPath !== null
+    || resolve(rootPath) !== rootPath
+    || resolve(mergedPath) !== mergedPath
+    || !isDirectChildPath(rootPath, mergedPath)
+    || !projectsReleased(current)
+  ) return rootPath;
+
+  const result = await removeOwnedTaskDirectory(rootPath);
+  if (result !== "removed" && result !== "missing") return rootPath;
+  current = { ...current, workspaceRoot: null };
+  store.saveThreadWorkspace(current);
+  return null;
 }
 
 function applyRemovalOutcome(
@@ -486,6 +600,29 @@ async function inspectOwnedDirectory(path: string): Promise<OwnedDirectoryInspec
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "missing" };
     return { kind: "unsafe", reason: boundedError(error) };
+  }
+}
+
+async function removeOwnedTaskDirectory(
+  path: string,
+  signal?: AbortSignal,
+): Promise<"removed" | "missing" | "nonempty" | string> {
+  if (resolve(path) !== path) return "任务目录路径不是规范绝对路径，保留原路径";
+  try {
+    const info = await lstat(path);
+    if (info.isSymbolicLink() || !info.isDirectory()) return "任务目录已被替换或不是目录，保留原路径";
+    if (await realpath(path) !== path) return "任务目录路径未规范化或父路径已变化，保留原路径";
+    if (isAborted(signal)) return "清理已中止，任务目录保留";
+    await rmdir(path);
+    return "removed";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      const state = await inspectOwnedDirectory(path);
+      return state.kind === "missing" ? "missing" : "删除时路径发生变化，保留原路径";
+    }
+    if (code === "ENOTEMPTY" || code === "EEXIST") return "nonempty";
+    return boundedError(error);
   }
 }
 

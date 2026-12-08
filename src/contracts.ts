@@ -1295,6 +1295,8 @@ export interface WorktreeMergeSummary {
   removed: boolean;
   /** Actual target-branch commit, when the merge port can report it. */
   commit?: string;
+  /** Single/separate task directory kept because it could not be safely removed after the merge. */
+  workspaceRootRetained?: string;
 }
 
 export interface WorktreeRemovalRequest {

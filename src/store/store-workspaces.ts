@@ -618,9 +618,13 @@ export function workspaceDirectories(db: Database, cwd: string): string[] {
 
     const entry = record.entryPath;
     const workspaceRoot = record.workspaceRoot ?? null;
+    const priorWorkspaceRoots = record.projects.flatMap(project =>
+      project.priorWorkspaceRoot == null ? [] : [project.priorWorkspaceRoot],
+    );
     const projects = record.projects.flatMap((project) => project.path ? [project.path] : []);
     if (entry !== null) directories.add(entry);
     if (workspaceRoot !== null) directories.add(workspaceRoot);
+    for (const priorRoot of priorWorkspaceRoots) directories.add(priorRoot);
     for (const projectPath of projects) directories.add(projectPath);
   }
 
@@ -675,8 +679,12 @@ function listThreadWorkspaceRecords(db: Database): ThreadWorkspaceRecord[] {
 function matchesOwnedResource(cwd: string, record: ThreadWorkspaceRecord): boolean {
   const entry = record.entryPath;
   const workspaceRoot = record.workspaceRoot ?? null;
+  const priorWorkspaceRoots = record.projects.flatMap(project =>
+    project.priorWorkspaceRoot == null ? [] : [project.priorWorkspaceRoot],
+  );
   const projects = record.projects.flatMap((project) => project.path ? [project.path] : []);
   return (workspaceRoot !== null && pathsRelated(cwd, workspaceRoot))
+    || priorWorkspaceRoots.some(priorRoot => pathsRelated(cwd, priorRoot))
     || (entry !== null && pathsRelated(cwd, entry))
     || projects.some((projectPath) => pathsRelated(cwd, projectPath));
 }
@@ -729,6 +737,7 @@ function isWorkspaceProject(value: unknown): value is ThreadWorkspaceProjectReco
     && (project.syncState !== "settled" || project.sync !== undefined)
     && (project.accessPath === undefined || typeof project.accessPath === "string")
     && (project.accessTarget === undefined || typeof project.accessTarget === "string")
+    && (project.priorWorkspaceRoot === undefined || typeof project.priorWorkspaceRoot === "string")
     && (project.removal === undefined || isWorktreeRemovalPlan(project.removal))
   );
 }

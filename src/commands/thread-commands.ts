@@ -161,7 +161,10 @@ function threadMergeReceipt(summary: WorktreeMergeSummary & { archive?: "schedul
     ? "已清理工作区与已合并分支"
     : "按参数保留工作区";
   const archive = summary.archive === "scheduled" ? "；回执送达后将归档子区" : "";
-  return `子区合并成功：${summary.branch} → ${summary.target}；${workspace}${archive}。`;
+  const retainedRoot = summary.workspaceRootRetained === undefined
+    ? ""
+    : `；任务目录清理未完成（登记路径：${safeDisplayText(summary.workspaceRootRetained, 300) ?? "路径无法安全显示"}）`;
+  return `子区合并成功：${summary.branch} → ${summary.target}；${workspace}${retainedRoot}${archive}。`;
 }
 
 function threadMergeNotStartedReceipt(diagnostic: string): string {
@@ -358,8 +361,13 @@ export class ThreadCommands {
       const archiveScheduled = outcome.summary.removed
         ? this.deps.recoverMergeArchive(target, receiptId, lease.sourceId, lease.archiveGeneration)
         : false;
+      const currentOwnership = this.deps.store.getThreadWorkspace(lease.botUid, target);
+      const workspaceRootRetained = currentOwnership?.layout === "shared"
+        ? undefined
+        : currentOwnership?.workspaceRoot ?? undefined;
       const generatedReceipt = threadMergeReceipt({
         ...outcome.summary,
+        ...(workspaceRootRetained === undefined ? {} : { workspaceRootRetained }),
         ...(archiveScheduled !== false ? { archive: "scheduled" as const } : {}),
       });
       const existingReceipt = this.deps.store.getOutbox(receiptId);

@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import type { ChatTarget, ThreadWorkspace, ThreadWorkspaceRequest } from "../src/contracts.ts";
 import { ChannelStore } from "../src/store/index.ts";
+import type { ThreadWorkspaceRecord } from "../src/store/store-records.ts";
 import {
   closeCoreHarness,
   createCoreHarness,
@@ -236,14 +237,20 @@ async function sendThreadTask(
   }));
 }
 
-async function createExistingSingleProjectFixture(harness: CoreHarness) {
+async function createExistingSingleProjectFixture(
+  harness: CoreHarness,
+  options: { readonly ownedTaskRoot?: string; readonly dirty?: boolean } = {},
+) {
   const sourceRepo = await createRepo(harness.root, "legacy-source");
   const additionalRepo = await createRepo(harness.root, "added-source");
-  const legacyWorktree = join(harness.root, "legacy-project-worktree");
+  const legacyWorktree = options.ownedTaskRoot === undefined
+    ? join(harness.root, "legacy-project-worktree")
+    : join(options.ownedTaskRoot, basename(sourceRepo));
   const legacyBranch = "legacy-existing-branch";
+  await mkdir(dirname(legacyWorktree), { recursive: true });
   await git(sourceRepo, "worktree", "add", "-q", "-b", legacyBranch, legacyWorktree);
   const canonicalLegacyWorktree = await realpath(legacyWorktree);
-  await writeFile(join(canonicalLegacyWorktree, "dirty.txt"), DIRTY_CONTENT, "utf8");
+  if (options.dirty !== false) await writeFile(join(canonicalLegacyWorktree, "dirty.txt"), DIRTY_CONTENT, "utf8");
 
   const thread = await harness.transport.createThread(GROUP_ID, "Existing single-project thread");
   const threadTarget = { channelId: thread.channelId, channelType: 5 as const };
@@ -270,7 +277,7 @@ async function createExistingSingleProjectFixture(harness: CoreHarness) {
       ...threadTarget,
       layout: "single",
       status: "ready",
-      workspaceRoot: null,
+      workspaceRoot: options.ownedTaskRoot ?? null,
       entryPath: null,
       projects: [{
         name: "legacy-project",
@@ -448,6 +455,113 @@ test("adding a project converts a single thread to shared without moving or repl
     primePrompt.release();
     expansionPrompt.release();
     queryPrompt.release();
+    await closeCoreHarness(harness, { remove: false });
+    await rm(root, { recursive: true, force: true });
+  }
+}, { timeout: 30_000 });
+
+test("removing an expanded single workspace cleans its explicitly owned original task root", async () => {
+  let additionalRepo = "";
+  let expansionReceipt: ExpansionReceipt | undefined;
+  let operationError: string | undefined;
+  const primePrompt = createHeldPrompt();
+  const expansionPrompt = createHeldPrompt();
+  const root = await mkdtemp(join(tmpdir(), "omp-thread-workspace-expand-owned-root-"));
+  const bot = fixtureBot("Workspace Expansion Owned Root Fixture");
+  const transport = new FakeTransport({ bot });
+  const worktrees = new GitWorktreeFixturePort(root);
+  const harness = await createCoreHarness({
+    root,
+    bot,
+    transport,
+    worktreePort: worktrees,
+    allowedGroupIds: [GROUP_ID],
+    prompt: async ({ text, promptContext }) => {
+      if (text !== PRIME_TEXT && text !== "expand owned single workspace") return;
+      const prompt = text === PRIME_TEXT ? primePrompt : expansionPrompt;
+      await prompt.run(async () => {
+        if (text === PRIME_TEXT) return;
+        const management = promptContext?.tools?.find(({ name }) => name === "octo_management");
+        if (!management) throw new Error("octo_management host tool missing");
+        try {
+          expansionReceipt = JSON.parse(await management.execute({
+            action: "thread-workspace-add",
+            worktree_name: "expand-owned-single-root",
+            projects: [{ name: "added-project", repo: additionalRepo }],
+          }, new AbortController().signal)) as ExpansionReceipt;
+        } catch (error) {
+          operationError = error instanceof Error ? error.message : String(error);
+        }
+      });
+    },
+  });
+
+  try {
+    const ownedTaskRoot = join(harness.stateDir, "thread-workspaces", "legacy-owned-root");
+    const fixture = await createExistingSingleProjectFixture(harness, {
+      ownedTaskRoot,
+      dirty: false,
+    });
+    additionalRepo = fixture.additionalRepo;
+    const originalSessionId = await primeOriginalThreadSession(harness, fixture.threadTarget, primePrompt);
+
+    await sendThreadTask(harness, fixture.threadTarget, "expand-owned-single", "expand owned single workspace");
+    await waitForHeldPrompt(harness, fixture.threadTarget, "expand owned single workspace", expansionPrompt);
+    expect(operationError).toBeUndefined();
+    expect(expansionReceipt).toMatchObject({ accepted: true, status: "queued" });
+    expect((await finishHeldPrompt(harness, fixture.threadTarget, expansionPrompt)).state).toBe("completed");
+    await waitForWorkspaceOutcome(
+      harness.root,
+      harness.bot.uid,
+      fixture.threadTarget,
+      "ready",
+      originalSessionId,
+      fixture.legacyWorktree,
+    );
+
+    const store = await ChannelStore.open(join(harness.stateDir, "channel.sqlite"));
+    let expanded: ThreadWorkspaceRecord | null;
+    try {
+      expanded = store.getThreadWorkspace(harness.bot.uid, fixture.threadTarget);
+    } finally {
+      store.close();
+    }
+    expect(expanded?.layout).toBe("shared");
+    expect(expanded?.workspaceRoot).not.toBe(ownedTaskRoot);
+    expect(expanded?.projects.find(project => project.name === "legacy-project")?.priorWorkspaceRoot)
+      .toBe(ownedTaskRoot);
+    if (!expanded?.workspaceRoot || !expanded.entryPath) {
+      throw new Error("expanded workspace omitted its owned shared root or entry");
+    }
+
+    for (const project of expanded.projects) {
+      if (project.created && project.path !== null) {
+        await git(project.repo, "worktree", "remove", "--force", project.path);
+      }
+    }
+    await sendThreadTask(harness, fixture.threadTarget, "remove-expanded-owned-root", "/thread remove");
+    await harness.transport.waitForManagementCalls(call => call.action === "thread-archive");
+
+    expect(await realpath(ownedTaskRoot).catch(() => null)).toBeNull();
+    expect(await realpath(expanded.entryPath).catch(() => null)).toBeNull();
+    expect(await realpath(expanded.workspaceRoot).catch(() => null)).toBeNull();
+    const cleanedStore = await ChannelStore.open(join(harness.stateDir, "channel.sqlite"));
+    try {
+      const cleaned = cleanedStore.getThreadWorkspace(harness.bot.uid, fixture.threadTarget);
+      expect(cleaned?.workspaceRoot).toBeNull();
+      expect(cleaned?.entryPath).toBeNull();
+      expect(cleaned?.projects.every(project =>
+        !project.created
+        && project.path === null
+        && project.branch === null
+        && project.priorWorkspaceRoot === undefined,
+      )).toBe(true);
+    } finally {
+      cleanedStore.close();
+    }
+  } finally {
+    primePrompt.release();
+    expansionPrompt.release();
     await closeCoreHarness(harness, { remove: false });
     await rm(root, { recursive: true, force: true });
   }

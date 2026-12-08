@@ -40,7 +40,7 @@
 | merge 默认行为 | 沿用 `wt merge` 默认 pipeline（squash、rebase、fast-forward、合并后删除工作区与分支） | owner 定稿：wt 默认删除 |
 | merge 无回退 | `wt` 不可用时命令只提示、不注入任务 | 合并必须有可执行的 wt |
 | 删除联动 | 默认只清理干净工作区；`force=true` 用 `-f`/`--force`；wt 不可用回退 git | owner 定稿：默认干净清理，force 由 agent 自行传参 |
-| 目录命名 | shared 入口使用任务 slug、项目目录使用独立项目 slug；single/separate 保持 `<repo>.<任务 slug>`；实际重名才追加 `-2`、`-3` | 名称完整可读、项目顺序无关，wt 侧固定实际候选路径 |
+| 目录命名 | shared 入口使用任务 slug、项目目录使用独立项目 slug；新建单项目工作区集中在状态目录；实际重名才追加 `-2`、`-3` | 名称完整可读，旧资源保留实际路径 |
 
 ## 设计
 
@@ -86,7 +86,7 @@
 | --- | --- | --- |
 | shared 任务目录与入口 | `<stateDir>/thread-workspaces/<任务 slug>/<主群作用域名称>` | 任务目录以 `<任务 slug>-2`、`-3` 退让；入口名称保持作用域名称 |
 | shared 项目目录 | `<入口>/<项目 slug>` | 同父目录 `<项目 slug>-2`、`-3`，只在实际路径占用时退让 |
-| single/separate worktree | `<repo>.<任务 slug>` | 同父目录 `<repo>.<任务 slug>-2`、`-3` |
+| single/separate worktree | `<stateDir>/thread-workspaces/<任务目录>/<仓库名>` | 任务目录实际占用时以 `-2`、`-3` 退让 |
 | 各项目分支 | `<任务 slug>` | 仅在对应 Git 仓库重名时 `<任务 slug>-2`、`-3` |
 
 不同 Git 仓库可以使用同一个完整任务分支名；分支重名不改变 shared 内正常项目目录名。项目排列序号不进入正常资源名。示例任务 `fix-login-flow` 的 shared 入口下为 `backend/`、`frontend/`，两个仓库分支均为 `fix-login-flow`；这些是规则示意，不是固定资源路径。
@@ -98,6 +98,16 @@
 **交付与说明。** 创建结果和 SQLite 保存实际路径及分支；Octo THREAD.md 只含背景、项目、实际成功路径及 separate 关联线程，不加入任务正文或验收。host-tool schema、`/thread` handoff 与操作说明共同要求 agent 提供任务 slug 和明确项目名。
 
 **验收。** TDD 先观察完整任务名被截断、项目序号污染路径/分支的失败。真实 Git 回归覆盖 shared/single/separate、交换项目顺序、任务与项目长度边界、显示名/规范化冲突、入口/路径/分支占用、批内与并发重名；验证回执、SQLite、真实 Git 和 THREAD.md 一致。复用部分失败、取消、恢复、租约、dirty 保护及按归属删除测试，旧记录重开不改名。另以抛弃式真实仓库和本地 transport fixture smoke shared/separate，运行 typecheck、全量测试和离线 restart 工作负载；不操作常驻服务或用户已有资源。
+#### 单项目工作区集中存放 SDD（2026-12-08）
+
+**用户原始需求。**「解释为何子区 worktree 建在群聊 agent 工作环境附近，而非类似 shared workspace 的专门位置；解决用户认为其污染 cwd 环境的问题。」「调查单仓、separate、shared 的实际路径规则、原因及影响，区分仓库内与仓库旁边；给出集中隔离位置的方案，覆盖现有工作区、创建、查询、清理和迁移兼容性。」「先只读取证，不移动、删除或改写现有 worktree。路径选择、已有资源处理及兼容性涉及设计承诺：在子区内用最少问题与 owner 确认……方案确认后按现有规格、实现及测试流程执行，不将此消息当成迁移或删除现有资源的授权。」
+
+**确认。** 新建 single 和 separate 批量创建出的单项目子区均集中存放在 `<stateDir>/thread-workspaces/<唯一任务目录>/<仓库名>`；shared 布局不变。既有工作区、分支和会话保留原位置，不自动迁移、删除或重命名。
+
+**行为。** 单项目子区的 cwd 直接绑定其 Git worktree；任务目录独占分配，真实占用时递增后缀，分支按各来源仓库已有规则独立退让。创建副作用前持久化候选和所有权，查询、恢复和清理读取记录的真实路径，不以新规则推导旧资源。single/separate 项目释放后仅对已确认拥有的任务目录进行非递归空目录删除，确认删除或缺失后持久清空归属；未知创建或非空目录保留并报告。单项目向 shared 扩展时独立保留原任务目录的持久所有权，成功、部分失败和重启均可追踪，原 worktree 释放后按同一空目录规则清理；旧记录不得从路径反推父目录所有权。扩展保留原 worktree 路径及 session 迁移契约。Git 仍引用来源仓库的元数据，路径变化可能影响使用绝对路径的项目 hook 和工具。
+
+**验收。** 在临时真实 Git 仓库和隔离状态目录覆盖 single、separate、shared、任务目录及分支冲突、创建部分失败、重启恢复、查询、清理、旧记录和单项目扩展；不得操作现有业务资源。
+
 
 #### shared 记忆作用域复用（2026-11-05）
 
@@ -263,7 +273,7 @@ owner 已确认 `/thread remove [--force]` 的以下契约，并授权按 TDD �
 
 ## 验收标准
 
-1. wt 可用时 `create-thread --worktree_name` 经 `wt switch --create` 创建：single/separate 目录 `<repo>.<完整任务 slug>`、分支为任务 slug，shared 入口为任务 slug、项目目录独立命名；实际占用才递增后缀。hooks 按 `.config/wt.toml` 执行，绑定 cwd 为实际路径；wt 不可用时通过 `omp worktree add` 使用相同分配结果。
+1. wt 可用时 `create-thread --worktree_name` 经 `wt switch --create` 创建：single/separate worktree 集中在状态目录的独立任务目录、分支为任务 slug，shared 入口为任务 slug、项目目录独立命名；实际占用才递增后缀。hooks 按 `.config/wt.toml` 执行，绑定 cwd 为实际路径；wt 不可用时通过 `omp worktree add` 使用相同分配结果。
 2. 子区中 `/thread merge`：绑定隔离工作区且 wt 可用时宿主执行既有流程；dirty 工作树先由 OMP 原生自动提交，但整个 `/thread merge` 不因其他聊天任务、相关目录/仓库活动或旧未确认 ledger 等待/拒绝、不以等效路径锁替代。成功零 agent 任务、清理工作树和分支，回执送达及进度卡排空后归档一次；仅已确认的实际执行失败才接管修复。资格拒绝只回提示、不执行、不创建任务；重投、重启、取消和停止保持同一操作去重及未知结果不重放语义，保留当前 chat/session 顺序与 workspace identity/path 验证。
 3. `octo_management` 的 `thread-merge` 在合法子区上执行 `wt merge`（默认 pipeline，或逐参数映射的 `--no-*`/`--stage`/`target`），成功返回结果对象、失败返回单行 ≤200 字符原因；非子区、未绑定工作区、目录不存在或非 linked worktree、wt 不可用时明确拒绝且不执行。
 4. `thread-delete`：按持久归属安全清理；验证占用、脏改动、force、路径替换、显式换绑和未知入口文件。历史单项目绑定保持兼容，服务端删除与重试语义不变。

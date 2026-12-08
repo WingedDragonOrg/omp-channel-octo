@@ -184,6 +184,7 @@ import { ThreadForkController } from "./threads/thread-fork.ts";
 import { mergeThreadWorkspace, type ThreadMergeHost } from "./threads/thread-merge.ts";
 import {
   cleanupOwnedThreadWorkspace,
+  reconcileMergedThreadWorkspace,
   threadWorkspaceCleanupPaths,
 } from "./threads/thread-workspace-cleanup.ts";
 import {
@@ -2182,11 +2183,32 @@ class CoreService implements ChannelService {
         const outcome = lease.outcome;
         if (outcome?.kind !== "succeeded") continue;
         const target: ChatTarget = { channelId: lease.channelId, channelType: 5 };
-        const archiveScheduled = outcome.summary.removed
+        let summary = outcome.summary;
+        if (summary.removed) {
+          const workspace = this.store.getThreadWorkspace(identity.uid, target);
+          const binding = this.store.getBinding(identity.uid, target);
+          const project = workspace?.projects.find(candidate =>
+            candidate.created && candidate.branch === summary.branch,
+          );
+          const mergedPath = project?.path ?? binding?.cwd;
+          if (workspace != null && mergedPath != null) {
+            try {
+              const retainedRoot = await reconcileMergedThreadWorkspace(workspace, mergedPath, summary.branch, this.store);
+              summary = retainedRoot === null ? summary : { ...summary, workspaceRootRetained: retainedRoot };
+            } catch (error) {
+              const retainedRoot = workspace.layout === "shared" ? null : workspace.workspaceRoot ?? null;
+              summary = retainedRoot === null ? summary : { ...summary, workspaceRootRetained: retainedRoot };
+              console.error(
+                `[thread-merge-recovery] workspace cleanup failed channel=${target.channelId}: ${safeErrorMessage(error, "cleanup failed")}`,
+              );
+            }
+          }
+        }
+        const archiveScheduled = summary.removed
           && this.hostMergeArchiveGenerationForRecovery(lease, target) !== undefined;
         await this.persistThreadMergeSuccess(
           target,
-          outcome.summary,
+          summary,
           archiveScheduled ? "scheduled" : "not-scheduled",
           lease.sourceId,
         );
@@ -7725,6 +7747,28 @@ class CoreService implements ChannelService {
         );
       }
     }
+    const workspace = this.store.getThreadWorkspace(botUid, target);
+    let workspaceRootRetained: string | undefined;
+    if (event.removed && workspace !== null && workspace.layout !== "shared") {
+      const binding = this.store.getBinding(botUid, target);
+      const project = workspace.projects.find(candidate => candidate.created && candidate.path === binding?.cwd);
+      const mergedPath = project?.path ?? binding?.cwd;
+      if (mergedPath != null) {
+        try {
+          workspaceRootRetained = (await reconcileMergedThreadWorkspace(
+            workspace,
+            mergedPath,
+            project?.branch ?? undefined,
+            this.store,
+          )) ?? undefined;
+        } catch (error) {
+          workspaceRootRetained = workspace.workspaceRoot ?? undefined;
+          console.error(
+            `[thread-merge-replay] workspace cleanup failed channel=${target.channelId}: ${safeErrorMessage(error, "cleanup failed")}`,
+          );
+        }
+      }
+    }
     return JSON.stringify({
       merged: true,
       replayed: true,
@@ -7732,6 +7776,7 @@ class CoreService implements ChannelService {
       commit: event.commit,
       removed: event.removed,
       archive: event.archive,
+      ...(workspaceRootRetained === undefined ? {} : { workspaceRootRetained }),
     });
   }
 

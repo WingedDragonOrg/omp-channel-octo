@@ -11,9 +11,9 @@ import type {
 } from "../contracts.ts";
 import { threadWorkspaceIsAvailable } from "../session/session-lifecycle.ts";
 import type { ChannelStore } from "../store/index.ts";
-import type { ThreadWorkspaceRecord } from "../store/store-records.ts";
 import { threadParentGroupId, threadShortId } from "./thread-target.ts";
 import { WorktreeMergeExecutionError, worktrunkUnavailableText } from "../workspace/worktrunk.ts";
+import { reconcileMergedThreadWorkspace } from "./thread-workspace-cleanup.ts";
 
 export { WorktreeMergeExecutionError };
 
@@ -105,7 +105,7 @@ export async function mergeThreadWorkspace(
   const replayLifecycle = hasStableSourceId
     ? host.worktreeMergeLifecycle?.(target, binding?.cwd ?? "", host.sourceId, [], archiveGeneration)
     : undefined;
-  const replayOutcome = (outcome: HostMergeOutcome): WorktreeMergeSummary & { archive?: "scheduled" } => {
+  const replayOutcome = async (outcome: HostMergeOutcome): Promise<WorktreeMergeSummary & { archive?: "scheduled" }> => {
     if (outcome.kind === "not-started") {
       throw new HostMergeNotStartedError(outcome.diagnostic, outcome);
     }
@@ -113,31 +113,31 @@ export async function mergeThreadWorkspace(
       throw new HostMergeExecutionFailureError(outcome);
     }
     const replayOwnership = host.store.getThreadWorkspace(host.botUid, target);
-    if (outcome.summary.removed && binding && replayOwnership !== null) {
-      const projectIndex = replayOwnership.projects.findIndex(
-        (project) =>
-          project.created
-          && project.path === binding.cwd
-          && project.branch === outcome.summary.branch,
+    let replaySummary = outcome.summary;
+    if (replaySummary.removed && replayOwnership !== null) {
+      const project = replayOwnership.projects.find(candidate =>
+        candidate.created && candidate.branch === replaySummary.branch,
       );
-      if (projectIndex >= 0) {
-        host.store.saveThreadWorkspace({
-          ...replayOwnership,
-          projects: replayOwnership.projects.map((project, index) =>
-            index === projectIndex ? { ...project, created: false, path: null, branch: null } : project,
-          ),
-        });
+      const mergedPath = project?.path ?? binding?.cwd;
+      if (mergedPath != null) {
+        const retainedRoot = await reconcileMergedThreadWorkspace(
+          replayOwnership,
+          mergedPath,
+          replaySummary.branch,
+          host.store,
+        );
+        replaySummary = retainedRoot === null ? replaySummary : { ...replaySummary, workspaceRootRetained: retainedRoot };
       }
     }
-    if (outcome.summary.removed) {
+    if (replaySummary.removed) {
       const replayGeneration = replayLifecycle?.archiveGeneration === undefined
         ? archiveGeneration
         : replayLifecycle.archiveGeneration;
-      if (replayGeneration === null) return outcome.summary;
+      if (replayGeneration === null) return replaySummary;
       const scheduled = host.planThreadArchive(target, groupId, shortId, replayGeneration);
-      return scheduled === false ? outcome.summary : { ...outcome.summary, archive: "scheduled" };
+      return scheduled === false ? replaySummary : { ...replaySummary, archive: "scheduled" };
     }
-    return outcome.summary;
+    return replaySummary;
   };
   if (replayLifecycle?.existingOutcome !== undefined) return replayOutcome(replayLifecycle.existingOutcome);
 
@@ -220,24 +220,18 @@ export async function mergeThreadWorkspace(
       lifecycle.complete(outcome);
       outcomePersisted = true;
     }
+    let mergedSummary = summary;
     if (summary.removed && ownership !== null) {
-      const updated: ThreadWorkspaceRecord = {
-        ...ownership,
-        projects: ownership.projects.map((project, index) =>
-          index === ownedProjectIndex
-            ? { ...project, created: false, path: null, branch: null }
-            : project,
-        ),
-      };
-      host.store.saveThreadWorkspace(updated);
+      const retainedRoot = await reconcileMergedThreadWorkspace(ownership, binding.cwd, summary.branch, host.store);
+      mergedSummary = retainedRoot === null ? summary : { ...summary, workspaceRootRetained: retainedRoot };
     }
     let archiveScheduled: boolean | void = false;
     if (summary.removed) {
       archiveScheduled = host.planThreadArchive(target, groupId, shortId, archiveGeneration);
     }
     return summary.removed && archiveScheduled !== false
-      ? { ...summary, archive: "scheduled" }
-      : summary;
+      ? { ...mergedSummary, archive: "scheduled" }
+      : mergedSummary;
   } catch (error) {
     if (error instanceof WorktreeMergeExecutionError && confirmedExit) {
       if (lifecycle) {
