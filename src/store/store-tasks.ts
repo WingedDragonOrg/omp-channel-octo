@@ -702,23 +702,26 @@ function clearTaskSettlementReceipt(db: Database, taskId: string): void {
   );
 }
 
-function taskSettlementResultHash(db: Database, taskId: string, terminalState: TaskSettlementReceiptRecord["terminalState"]): string | null {
+export function taskSettlementResultHash(db: Database, taskId: string, terminalState: TaskSettlementReceiptRecord["terminalState"]): string | null {
   const row = query(db,
     `SELECT state, result_text, error_text, final_result_text FROM tasks WHERE id = ?`,
     [taskId],
   )[0];
   if (row === undefined || asString(row.state) !== terminalState) return null;
-  return taskSettlementResultHashFromRow(row, terminalState);
+  return taskSettlementResultHashFromRow(row, terminalState, taskId);
 }
 
 function taskSettlementResultHashFromRow(
   row: Record<string, unknown>,
   terminalState: TaskSettlementReceiptRecord["terminalState"],
+  taskId: string,
 ): string | null {
   const result = terminalState === "completed"
     ? asNullableString(row.result_text) ?? asNullableString(row.final_result_text)
     : asNullableString(row.error_text);
-  return result === null ? null : createHash("sha256").update(result).digest("hex");
+  return result === null
+    ? createHash("sha256").update(JSON.stringify(["task-terminal-result-absent-v1", taskId, terminalState])).digest("hex")
+    : createHash("sha256").update(result).digest("hex");
 }
 
 function isTaskSettlementReceiptRun(
@@ -869,9 +872,9 @@ function hasSettledByRun(receipt: TaskSettlementReceiptRecord): boolean {
     && runEvidence.stage === "exited-confirmed"
     && runEvidence.dispatches.some(dispatch =>
       dispatch.dispatchId === settledBy.dispatchId
-      && (dispatch.state === "completed" || dispatch.state === "failed")));
+      && (dispatch.state === "completed"
+        || (receipt.terminalState !== "completed" && dispatch.state === "failed"))));
 }
-
 export function listTaskSettlementReceipts(db: Database, botUid: string): TaskSettlementReceiptRecord[] {
   const receipts: TaskSettlementReceiptRecord[] = [];
   for (const row of query(db,
@@ -885,7 +888,7 @@ export function listTaskSettlementReceipts(db: Database, botUid: string): TaskSe
     if (receipt === null
       || receipt.taskId !== asString(row.id)
       || receipt.terminalState !== asString(row.state)
-      || taskSettlementResultHashFromRow(row, receipt.terminalState) !== receipt.resultHash) continue;
+      || taskSettlementResultHashFromRow(row, receipt.terminalState, receipt.taskId) !== receipt.resultHash) continue;
     receipts.push(receipt);
   }
   return receipts;
@@ -906,7 +909,7 @@ export function getTaskSettlementReceipt(
   if (receipt === null
     || receipt.taskId !== asString(row.id)
     || receipt.terminalState !== asString(row.state)
-    || taskSettlementResultHashFromRow(row, receipt.terminalState) !== receipt.resultHash) return null;
+    || taskSettlementResultHashFromRow(row, receipt.terminalState, receipt.taskId) !== receipt.resultHash) return null;
   return receipt;
 }
 
@@ -920,7 +923,7 @@ export function saveTaskSettlementReceipt(db: Database, receipt: TaskSettlementR
       [receipt.taskId],
     )[0];
     if (row === undefined || asString(row.state) !== receipt.terminalState
-      || taskSettlementResultHashFromRow(row, receipt.terminalState) !== receipt.resultHash
+      || taskSettlementResultHashFromRow(row, receipt.terminalState, receipt.taskId) !== receipt.resultHash
       || !settlementEvidenceMatches(receipt, getTaskSettlementEvidence(db, receipt.taskId))) return false;
     return run(db,
       `UPDATE tasks SET settlement_receipt_json = ?, settlement_receipt_released_at = NULL
@@ -949,7 +952,7 @@ export function markTaskSettlementReceiptReleased(
     if (receipt === null
       || receipt.resultHash !== resultHash
       || asString(row.state) !== receipt.terminalState
-      || taskSettlementResultHashFromRow(row, receipt.terminalState) !== receipt.resultHash
+      || taskSettlementResultHashFromRow(row, receipt.terminalState, taskId) !== receipt.resultHash
       || !hasSettledByRun(receipt)
       || !settlementEvidenceIsComplete(receipt)
       || !settlementEvidenceMatches(receipt, getTaskSettlementEvidence(db, taskId))) return false;
@@ -1328,6 +1331,13 @@ export function hasUnconfirmedTaskPrompt(db: Database, taskId: string): boolean 
     [taskId],
   ).length !== 0;
 }
+export function hasAcceptedTaskPrompt(db: Database, taskId: string): boolean {
+  return query(db,
+    "SELECT 1 FROM tasks WHERE id = ? AND prompt_started = 1 AND prompt_accepted = 1",
+    [taskId],
+  ).length !== 0;
+}
+
 
 export function clearRestartNotices(db: Database, botUid: string): void {
   run(db, "DELETE FROM restart_notices WHERE bot_uid = ?", [botUid]);

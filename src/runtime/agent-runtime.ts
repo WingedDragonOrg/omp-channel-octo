@@ -151,6 +151,7 @@ type RuntimeConnection = {
 };
 
 type PendingRequest = {
+  operation: string;
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   abort?: () => void;
@@ -210,6 +211,13 @@ class RuntimeConnectionLostError extends Error {
   constructor() {
     super("Agent runtime channel disconnected");
     this.name = "RuntimeConnectionLostError";
+  }
+}
+
+export class AgentRuntimeDispatchRejectedError extends Error {
+  constructor(message: string, cause: Error) {
+    super(message, { cause });
+    this.name = "AgentRuntimeDispatchRejectedError";
   }
 }
 export const AGENT_RUNTIME_SUPERSEDED_CODE = "agent-runtime-superseded" as const;
@@ -915,6 +923,7 @@ export class AgentRuntimeServer {
     } catch (error) {
       this.#send(connection, {
         kind: "response", id, ok: false, error: errorText(error),
+        ...(error instanceof AgentRuntimeDispatchRejectedError ? { dispatchRejected: true } : {}),
         ...(error instanceof TaskStartupError
           ? { startupFailure: { code: error.code, diagnostic: error.diagnostic } } : {}),
       });
@@ -1338,22 +1347,44 @@ export class AgentRuntimeServer {
 
   async #dispatch(input: { taskId: string; runId: string; dispatch: ServerDispatchInput }): Promise<AgentRunState> {
     const record = this.#getRecord(input);
-    if (record.snapshot.stage !== "omp-ready" && record.snapshot.stage !== "active") throw new Error("Agent runtime worker is not ready");
+    const rejectBeforeDispatch = (error: unknown): Error => {
+      if (record.snapshot.stage === "omp-ready"
+        && record.snapshot.activeDispatchId === null
+        && Object.keys(record.snapshot.dispatchMap).length === 0
+        && record.snapshot.dispatches.length === 0
+        && record.worker !== undefined) {
+        const cause = error instanceof Error ? error : new Error(String(error));
+        return new AgentRuntimeDispatchRejectedError(errorText(error), cause);
+      }
+      return error instanceof Error ? error : new Error(String(error));
+    };
+    let dispatchId: string;
+    let digest: string;
+    let previousStage: AgentRuntimeWorkerSnapshot["stage"];
+    try {
+      if (record.snapshot.stage !== "omp-ready" && record.snapshot.stage !== "active") {
+        throw new Error("Agent runtime worker is not ready");
+      }
+      const dispatchInput = input.dispatch;
+      dispatchId = safeId(dispatchInput.dispatchId, "dispatchId");
+      const prior = record.snapshot.dispatchMap[dispatchId];
+      digest = fingerprint(dispatchInput);
+      if (!prior && (this.#closedTasks.has(record.snapshot.taskId) || this.#fleetStore?.isTaskSealed(record.snapshot.taskId))) {
+        throw new Error("Agent runtime task is sealed");
+      }
+      if (prior) {
+        if (prior.fingerprint !== digest) throw new Error("Agent runtime dispatch ID was reused with different input");
+        return dispatchSnapshot(prior) as AgentRunState;
+      }
+      if (record.snapshot.activeDispatchId !== null) throw new Error("OMP session already has an active dispatch");
+      if (!record.worker) throw new Error("Agent runtime worker is not available");
+      if (dispatchInput.kind === "prompt" && typeof dispatchInput.text !== "string") throw new Error("Prompt text is required");
+      if (dispatchInput.kind === "goal" && !dispatchInput.goal) throw new Error("Goal operation is required");
+      previousStage = record.snapshot.stage;
+    } catch (error) {
+      throw rejectBeforeDispatch(error);
+    }
     const dispatchInput = input.dispatch;
-    const dispatchId = safeId(dispatchInput.dispatchId, "dispatchId");
-    const prior = record.snapshot.dispatchMap[dispatchId];
-    const digest = fingerprint(dispatchInput);
-    if (!prior && (this.#closedTasks.has(record.snapshot.taskId) || this.#fleetStore?.isTaskSealed(record.snapshot.taskId))) {
-      throw new Error("Agent runtime task is sealed");
-    }
-    if (prior) {
-      if (prior.fingerprint !== digest) throw new Error("Agent runtime dispatch ID was reused with different input");
-      return dispatchSnapshot(prior) as AgentRunState;
-    }
-    if (record.snapshot.activeDispatchId !== null) throw new Error("OMP session already has an active dispatch");
-    if (!record.worker) throw new Error("Agent runtime worker is not available");
-    if (dispatchInput.kind === "prompt" && typeof dispatchInput.text !== "string") throw new Error("Prompt text is required");
-    if (dispatchInput.kind === "goal" && !dispatchInput.goal) throw new Error("Goal operation is required");
     const dispatch: StoredDispatch = {
       dispatchId,
       kind: dispatchInput.kind,
@@ -1366,8 +1397,34 @@ export class AgentRuntimeServer {
     record.snapshot.activeDispatchId = dispatchId;
     record.snapshot.stage = "active";
     record.snapshot.dispatches = Object.values(record.snapshot.dispatchMap).map(dispatchSnapshot);
-    this.#persistLedger();
-    this.#persistFleetRun(record.snapshot);
+    try {
+      this.#persistLedger();
+      this.#persistFleetRun(record.snapshot);
+    } catch (error) {
+      delete record.snapshot.dispatchMap[dispatchId];
+      record.snapshot.activeDispatchId = null;
+      record.snapshot.stage = previousStage;
+      record.snapshot.dispatches = Object.values(record.snapshot.dispatchMap).map(dispatchSnapshot);
+      try {
+        this.#persistLedger();
+        this.#persistFleetRun(record.snapshot);
+      } catch {
+        dispatch.state = "unknown";
+        dispatch.error = "Agent runtime could not confirm dispatch rollback";
+        record.snapshot.dispatchMap[dispatchId] = dispatch;
+        record.snapshot.activeDispatchId = null;
+        record.snapshot.stage = "unknown";
+        record.snapshot.dispatches = Object.values(record.snapshot.dispatchMap).map(dispatchSnapshot);
+        try {
+          this.#persistLedger();
+          this.#persistFleetRun(record.snapshot);
+        } catch {
+          // The current snapshot remains unknown; persisted active intent is also recovered as unknown.
+        }
+        throw new Error("Agent runtime could not confirm dispatch rollback");
+      }
+      throw rejectBeforeDispatch(error);
+    }
     void this.#executeDispatch(record, dispatch, dispatchInput);
     return dispatchSnapshot(dispatch) as AgentRunState;
   }
@@ -1945,10 +2002,18 @@ export class AgentRuntimeClient {
             this.#connection.pending.delete(id);
             pending.abort?.();
             if (message.ok === true) pending.resolve(message.value);
-            else if (message.startupFailure && typeof message.startupFailure === "object") {
-              const failure = message.startupFailure as { code: TaskStartupCode; diagnostic?: string };
-              pending.reject(new TaskStartupError(failure.code, String(message.error), failure.diagnostic));
-            } else pending.reject(errorFromText(String(message.error ?? "Agent runtime operation failed")));
+            else {
+              let error: Error;
+              if (message.startupFailure && typeof message.startupFailure === "object") {
+                const failure = message.startupFailure as { code: TaskStartupCode; diagnostic?: string };
+                error = new TaskStartupError(failure.code, String(message.error), failure.diagnostic);
+              } else {
+                error = errorFromText(String(message.error ?? "Agent runtime operation failed"));
+              }
+              pending.reject(pending.operation === "dispatch" && message.dispatchRejected === true
+                ? new AgentRuntimeDispatchRejectedError(error.message, error)
+                : error);
+            }
             continue;
           }
           if (message.kind === "event" && message.epoch === this.#connection.epoch) {
@@ -2189,6 +2254,7 @@ export class AgentRuntimeClient {
       signal.addEventListener("abort", abort, { once: true });
     }
     this.#connection.pending.set(id, {
+      operation,
       resolve: pending.resolve,
       reject: pending.reject,
       abort: () => signal?.removeEventListener("abort", abort!),

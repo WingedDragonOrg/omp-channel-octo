@@ -2,7 +2,12 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, test } from "bun:test";
-import { agentRuntimeDomainPaths, ensureAgentRuntime, type EnsureAgentRuntimeResult } from "../src/runtime/agent-runtime.ts";
+import {
+  AgentRuntimeDispatchRejectedError,
+  agentRuntimeDomainPaths,
+  ensureAgentRuntime,
+  type EnsureAgentRuntimeResult,
+} from "../src/runtime/agent-runtime.ts";
 import {
   AGENT_RUNTIME_SESSION_BUSY_CODE,
   AGENT_RUNTIME_SUPERSEDED_CODE,
@@ -14,6 +19,13 @@ import { AgentRuntimeFleetStore, AgentRuntimeSessionBusyError } from "../src/run
 import { queryProcess } from "../src/omp/process.ts";
 import type { AgentRuntimeWorkerSnapshot } from "../src/runtime/agent-runtime-protocol.ts";
 import { getAgentRuntimeBuildIdentity } from "../src/runtime/aot-runtime.ts";
+import { openChannelStore, type ChannelStore } from "../src/store";
+import {
+  closeCoreHarness,
+  createCoreHarness,
+  inbound,
+  type CoreHarness,
+} from "./fixtures/core-fakes";
 
 const fixturePath = resolve(import.meta.dir, "fixtures/omp-rpc-worker.ts");
 const timezoneFixturePath = resolve(import.meta.dir, "fixtures/agent-runtime-timezone.ts");
@@ -70,7 +82,8 @@ async function settledReceiptForTask(
     };
   });
   const witness = runs.flatMap(run => run.dispatches.map(dispatch => ({ run, dispatch })))
-    .find(({ dispatch }) => dispatch.state === "completed" || dispatch.state === "failed");
+    .find(({ dispatch }) => dispatch.state === "completed"
+      || (terminalState !== "completed" && dispatch.state === "failed"));
   return {
     taskId,
     terminalState,
@@ -347,6 +360,351 @@ test("settles historical runs across a persisted runtime alias without crossing 
     await rm(tempDir, { recursive: true, force: true });
   }
 });
+
+test("completed task receipts require a completed RPC dispatch", async () => {
+  const tempDir = await realpath(await mkdtemp(join(tmpdir(), "agent-runtime-completed-receipt-test-")));
+  const buildIdentity = "source:completed-receipt-test";
+  const taskId = "task-completed-with-failed-dispatch";
+  const sessionFile = join(tempDir, "shared-session.jsonl");
+  const store = new AgentRuntimeFleetStore(join(tempDir, "fleet.sqlite"));
+  const failedSnapshot: AgentRuntimeWorkerSnapshot = {
+    botUid,
+    taskId,
+    runId: "failed-run",
+    runtimeId: "runtime-completed-receipt-test",
+    sessionId: "shared-session",
+    sessionFile,
+    process: null,
+    stage: "exited-confirmed",
+    activeDispatchId: null,
+    dispatches: [{
+      dispatchId: taskId,
+      kind: "prompt",
+      state: "failed",
+      nextSeq: 1,
+    }],
+  };
+  const receipt = (terminalState: AgentRuntimeSettledTaskReceipt["terminalState"]): AgentRuntimeSettledTaskReceipt => ({
+    taskId,
+    terminalState,
+    resultHash: "c".repeat(64),
+    settledBy: {
+      runtimeId: failedSnapshot.runtimeId,
+      runId: failedSnapshot.runId,
+      dispatchId: taskId,
+    },
+    ...emptySettlementEvidence(),
+    runs: [{
+      runtimeId: failedSnapshot.runtimeId,
+      runId: failedSnapshot.runId,
+      stage: "exited-confirmed",
+      process: null,
+      dispatches: [{ dispatchId: taskId, state: "failed" }],
+    }],
+  });
+  try {
+    store.registerDomain({
+      buildIdentity,
+      runtimeDir: tempDir,
+      manifestPath: join(tempDir, "runtime.json"),
+      ledgerPath: join(tempDir, "workers.json"),
+      legacy: false,
+    });
+    store.importWorkerSnapshot(buildIdentity, failedSnapshot);
+
+    const completedReceipt = receipt("completed");
+    expect(() => store.reconcileSettledTaskHistory(
+      [completedReceipt],
+      [{ buildIdentity, snapshot: failedSnapshot }],
+    )).toThrow("Agent runtime task settlement evidence is incomplete");
+    expect(store.hasSettledTaskReceipt(completedReceipt)).toBe(false);
+    expect(() => store.importWorkerSnapshot(buildIdentity, {
+      ...failedSnapshot,
+      taskId: "next-task",
+      runId: "next-run",
+      stage: "active",
+      dispatches: [],
+    })).toThrow(AgentRuntimeSessionBusyError);
+
+    const failedReceipt = receipt("failed");
+    store.reconcileSettledTaskHistory([failedReceipt], [{ buildIdentity, snapshot: failedSnapshot }]);
+    expect(store.hasSettledTaskReceipt(failedReceipt)).toBe(true);
+    expect(() => store.importWorkerSnapshot(buildIdentity, {
+      ...failedSnapshot,
+      taskId: "next-task",
+      runId: "next-run",
+      stage: "active",
+      dispatches: [],
+    })).not.toThrow();
+  } finally {
+    store.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("explicit dispatch refusal settles failure and releases the shared session", async () => {
+  const tempDir = await realpath(await mkdtemp(join(tmpdir(), "agent-runtime-rejected-dispatch-test-")));
+  const stateDir = join(tempDir, "state");
+  const fixtureLog = join(tempDir, "omp-fixture.jsonl");
+  const taskId = "task-explicit-dispatch-refusal";
+  const runId = "run-explicit-dispatch-refusal";
+  const sessionId = "shared-refusal-session";
+  const sessionFile = join(tempDir, "shared-session.jsonl");
+  let fleet: AgentRuntimeFleet | undefined;
+  try {
+    fleet = await ensureAgentRuntimeFleet(launchOptions(stateDir, fixtureLog));
+    await fleet.claimSession({ taskId, runId, sessionId, sessionFile });
+    const worker = await fleet.current.client.createWorker({
+      taskId,
+      runId,
+      workerOptions: workerOptions(tempDir, sessionFile),
+    });
+
+    const refusal = await worker.dispatch({
+      dispatchId: "",
+      kind: "prompt",
+      text: "must not be dispatched",
+    }).catch(error => error);
+    expect(refusal).toBeInstanceOf(AgentRuntimeDispatchRejectedError);
+    expect((await fleet.current.client.listWorkers())
+      .find(snapshot => snapshot.taskId === taskId)?.dispatches).toEqual([]);
+    expect(await readFile(fixtureLog, "utf8").catch(() => ""))
+      .not.toContain("must not be dispatched");
+
+    expect(await worker.stop()).toBe(true);
+    const failedReceipt = await settledReceiptForTask(fleet, taskId, "failed");
+    expect(failedReceipt.terminalState).toBe("failed");
+    expect(failedReceipt.settledBy).toBeNull();
+    expect(await fleet.releaseSession({
+      runtimeId: fleet.current.handle.runtimeId,
+      taskId,
+      runId,
+      receipt: failedReceipt,
+    })).toBe(true);
+
+    const nextTaskId = "task-after-explicit-dispatch-refusal";
+    const nextRunId = "run-after-explicit-dispatch-refusal";
+    await fleet.claimSession({
+      taskId: nextTaskId,
+      runId: nextRunId,
+      sessionId,
+      sessionFile,
+    });
+    const nextWorker = await fleet.current.client.createWorker({
+      taskId: nextTaskId,
+      runId: nextRunId,
+      workerOptions: workerOptions(tempDir, sessionFile),
+    });
+    expect(nextWorker.sessionFile).toBe(sessionFile);
+    expect(await nextWorker.stop()).toBe(true);
+    expect(await fleet.releaseSession({
+      runtimeId: fleet.current.handle.runtimeId,
+      taskId: nextTaskId,
+      runId: nextRunId,
+      receipt: await settledReceiptForTask(fleet, nextTaskId, "cancelled"),
+    })).toBe(true);
+  } finally {
+    if (fleet) {
+      const runtimes = fleet.all();
+      await fleet.disconnect().catch(() => {});
+      for (const runtime of runtimes) {
+        await runtime.handle.shutdown().catch(() => {});
+        await waitForExit(runtime.handle.pid);
+      }
+    }
+    await rm(tempDir, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("service fails an explicit dispatch refusal and runs the same-session follow-up", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "agent-runtime-service-refusal-test-")));
+  const bot = { uid: "agent-runtime-service-refusal-test", name: "Fixture Bot" };
+  const target = { channelId: "dm-runtime-service-refusal", channelType: 1 as const };
+  const fixtureLog = join(root, "omp-fixture.jsonl");
+  let harness: CoreHarness | undefined;
+  let store: ChannelStore | undefined;
+  let refusedDispatches = 0;
+  try {
+    harness = await createCoreHarness({
+      root,
+      bot,
+      agentRuntime: {
+        ompCommand: process.execPath,
+        ompExtraArgs: [
+          fixturePath,
+          "--mode",
+          "interactive",
+          "--approval-mode",
+          "always-ask",
+          "--fixture-scenario",
+          "normal",
+          "--fixture-session-by-cwd",
+          "yes",
+          "--fixture-log",
+          fixtureLog,
+        ],
+        startupTimeoutMs: 5_000,
+        cancelTimeoutMs: 500,
+      },
+    });
+    store = await openChannelStore(harness.stateDir);
+    const taskStore = store;
+    const fleet = (harness.service as unknown as { agentRuntimeFleet: AgentRuntimeFleet }).agentRuntimeFleet;
+    const client = fleet.current.client;
+    const originalCreateWorker = client.createWorker.bind(client);
+    const mutableClient = client as unknown as { createWorker: typeof client.createWorker };
+    let refuseNextDispatch = true;
+    mutableClient.createWorker = async (...args) => {
+      const worker = await originalCreateWorker(...args);
+      if (refuseNextDispatch) {
+        refuseNextDispatch = false;
+        const mutableWorker = worker as unknown as { dispatch: typeof worker.dispatch };
+        mutableWorker.dispatch = async () => {
+          refusedDispatches += 1;
+          throw new AgentRuntimeDispatchRejectedError(
+            "fixture confirmed dispatch refusal",
+            new Error("explicit fixture rejection"),
+          );
+        };
+      }
+      return worker;
+    };
+
+    // This crosses a live OMP child and SQLite, so observe its durable task state on the real clock.
+    const waitForTaskState = async (messageId: string, expected: "failed" | "completed") => {
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline) {
+        const task = taskStore.getTaskByMessageId(bot.uid, target, messageId);
+        if (task?.state === expected) return task;
+        await Bun.sleep(10);
+      }
+      throw new Error(`task ${messageId} did not reach ${expected}`);
+    };
+    const firstMessageId = "explicit-dispatch-refusal-first";
+    await harness.service.submitInbound(inbound({
+      ...target,
+      messageId: firstMessageId,
+      text: "first turn",
+    }));
+    const failed = await waitForTaskState(firstMessageId, "failed");
+    expect(failed.state).toBe("failed");
+    expect(refusedDispatches).toBe(1);
+
+    const followupMessageId = "explicit-dispatch-refusal-followup";
+    await harness.service.submitInbound(inbound({
+      ...target,
+      messageId: followupMessageId,
+      text: "follow-up turn",
+    }));
+    const followup = await waitForTaskState(followupMessageId, "completed");
+    expect(followup.state).toBe("completed");
+  } finally {
+    if (harness) {
+      await closeCoreHarness(harness, { remove: false, shutdownRuntimes: true });
+    }
+    store?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("unconfirmed dispatch rollback stays unknown, blocks the session, and is not replayed", async () => {
+  const tempDir = await realpath(await mkdtemp(join(tmpdir(), "agent-runtime-unknown-dispatch-test-")));
+  const stateDir = join(tempDir, "state");
+  const fixtureLog = join(tempDir, "omp-fixture.jsonl");
+  const taskId = "task-unconfirmed-dispatch-rollback";
+  const runId = "run-unconfirmed-dispatch-rollback";
+  const sessionId = "shared-unknown-session";
+  const sessionFile = join(tempDir, "shared-session.jsonl");
+  const ledgerPath = agentRuntimeDomainPaths(stateDir, botUid, getAgentRuntimeBuildIdentity()).ledgerPath;
+  let fleet: AgentRuntimeFleet | undefined;
+  let ledgerPathBlocked = false;
+  const restoreLedgerPath = async (): Promise<void> => {
+    if (!ledgerPathBlocked) return;
+    await rm(ledgerPath, { recursive: true, force: true });
+    ledgerPathBlocked = false;
+  };
+  try {
+    fleet = await ensureAgentRuntimeFleet(launchOptions(stateDir, fixtureLog));
+    await fleet.claimSession({ taskId, runId, sessionId, sessionFile });
+    const worker = await fleet.current.client.createWorker({
+      taskId,
+      runId,
+      workerOptions: workerOptions(tempDir, sessionFile),
+    });
+
+    await rm(ledgerPath, { recursive: true, force: true });
+    await mkdir(ledgerPath);
+    ledgerPathBlocked = true;
+    const dispatch = { dispatchId: taskId, kind: "prompt" as const, text: "must not be dispatched" };
+    const rollbackError = await worker.dispatch(dispatch).catch(error => error);
+    expect(rollbackError).toBeInstanceOf(Error);
+    expect(rollbackError).not.toBeInstanceOf(AgentRuntimeDispatchRejectedError);
+    const unknownSnapshot = (await fleet.current.client.listWorkers())
+      .find(snapshot => snapshot.taskId === taskId);
+    expect(unknownSnapshot).toMatchObject({
+      stage: "unknown",
+      activeDispatchId: null,
+      dispatches: [{ dispatchId: taskId, state: "unknown" }],
+    });
+
+    await restoreLedgerPath();
+    const repeatError = await worker.dispatch(dispatch).catch(error => error);
+    expect(repeatError).toBeInstanceOf(Error);
+    expect(repeatError).not.toBeInstanceOf(AgentRuntimeDispatchRejectedError);
+    const afterRepeat = (await fleet.current.client.listWorkers())
+      .find(snapshot => snapshot.taskId === taskId);
+    expect(afterRepeat?.dispatches).toHaveLength(1);
+    expect(afterRepeat?.dispatches[0]?.state).toBe("unknown");
+    expect(await readFile(fixtureLog, "utf8").catch(() => ""))
+      .not.toContain("must not be dispatched");
+
+    if (!afterRepeat) throw new Error("Unknown dispatch worker disappeared");
+    const unprovenReceipt = {
+      taskId,
+      terminalState: "interrupted",
+      resultHash: "d".repeat(64),
+      settledBy: null,
+      ...emptySettlementEvidence(),
+      runs: [{
+        runtimeId: afterRepeat.runtimeId,
+        runId: afterRepeat.runId,
+        stage: afterRepeat.stage,
+        process: afterRepeat.process === null ? null : {
+          pid: afterRepeat.process.pid,
+          pgid: afterRepeat.process.pgid,
+          identity: afterRepeat.process.identity,
+        },
+        dispatches: afterRepeat.dispatches.map(dispatch => ({
+          dispatchId: dispatch.dispatchId,
+          state: dispatch.state,
+        })),
+      }],
+    } as unknown as AgentRuntimeSettledTaskReceipt;
+    expect(await fleet.releaseSession({
+      runtimeId: fleet.current.handle.runtimeId,
+      taskId,
+      runId,
+      receipt: unprovenReceipt,
+    })).toBe(false);
+    await expect(fleet.claimSession({
+      taskId: "task-after-unknown-dispatch",
+      runId: "run-after-unknown-dispatch",
+      sessionId,
+      sessionFile,
+    })).rejects.toBeInstanceOf(AgentRuntimeSessionBusyError);
+  } finally {
+    await restoreLedgerPath();
+    if (fleet) {
+      const runtimes = fleet.all();
+      await fleet.disconnect().catch(() => {});
+      for (const runtime of runtimes) {
+        await runtime.handle.shutdown().catch(() => {});
+        await waitForExit(runtime.handle.pid);
+      }
+    }
+    await rm(tempDir, { recursive: true, force: true });
+  }
+}, 60_000);
 
 test("terminal histories share a session claim until a complete receipt settles every run", async () => {
   const tempDir = await realpath(await mkdtemp(join(tmpdir(), "agent-runtime-claims-test-")));

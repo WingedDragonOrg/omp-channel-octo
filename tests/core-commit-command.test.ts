@@ -997,6 +997,30 @@ test("a goal request is durably queued behind a running commit in the same Git r
     await closeCoreHarness(harness);
   }
 });
+test("ordinary tasks start in non-Git workspaces under a Chinese locale", async () => {
+  const { harness } = await createCommitHarness();
+  const target = { channelType: 1 as const, channelId: "dm-localized-non-git-workspace" };
+  const originalLocale = process.env.LC_ALL;
+  try {
+    process.env.LC_ALL = "zh_CN.UTF-8";
+    const workspace = join(harness.root, "workspace");
+    await mkdir(join(workspace, "project-a"), { recursive: true });
+    await mkdir(join(workspace, "project-b"), { recursive: true });
+    await bindWithSession(harness, target, workspace, "localized-non-git-session");
+    await send(harness, target, "localized-non-git-task", "work in this workspace");
+    await waitForStatus(harness.service, target, (status) => status.state === "completed");
+    expect(harness.workers.prompts).toHaveLength(1);
+    await send(harness, target, "localized-non-git-retry", "/retry");
+    await waitUntil(() => harness.workers.prompts.length === 2, "retry prompt");
+    await waitForStatus(harness.service, target, (status) => status.state === "completed");
+    expect(harness.workers.prompts[1]?.text).toBe("/retry");
+  } finally {
+    if (originalLocale === undefined) delete process.env.LC_ALL;
+    else process.env.LC_ALL = originalLocale;
+    await closeCoreHarness(harness);
+  }
+});
+
 
 test("ordinary sessions sharing the same cwd still start in parallel", async () => {
   const bothEntered = Promise.withResolvers<void>();

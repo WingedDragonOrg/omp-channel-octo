@@ -62,7 +62,7 @@ import { ChatAuthorization } from "./inbound/chat-authorization.ts";
 import { createChatGrantDesk, type ChatGrantDesk } from "./inbound/chat-grants.ts";
 import { acquireBotLock, assertBotLockFree, type LockHandle } from "./runtime/bot-lock.ts";
 import { openTrackedCommit, openTrackedWorker, openTrackedAgentWorker, type TrackedAgentWorker, type TrackedCommit, type TrackedWorker, type WorkerSession } from "./runtime/worker-lease.ts";
-import { AgentRuntimeUpgradeRequiredError, type AgentRuntimeWorker } from "./runtime/agent-runtime.ts";
+import { AgentRuntimeDispatchRejectedError, AgentRuntimeUpgradeRequiredError, type AgentRuntimeWorker } from "./runtime/agent-runtime.ts";
 import { AGENT_RUNTIME_SUPERSEDED_CODE, AgentRuntimeSessionBusyError, ensureAgentRuntimeFleet, type AgentRuntimeFleet } from "./runtime/agent-runtime-fleet.ts";
 import { AGENT_RUNTIME_TASK_SEAL_PROTOCOL_VERSION, AGENT_RUNTIME_PROTOCOL_VERSION, type AgentRuntimeWorkerSnapshot } from "./runtime/agent-runtime-protocol.ts";
 import { LoopController, type LoopDeliveryOutcome } from "./loop/controller.ts";
@@ -1258,13 +1258,10 @@ class CoreService implements ChannelService {
           || task === null
           || task.botUid !== identity.uid
           || task.state !== persistedReceipt.terminalState
-          || this.store.hasUnconfirmedTaskPrompt(task.id)
+          || (persistedReceipt.settledBy === null && this.store.hasAcceptedTaskPrompt(task.id))
           || this.store.listTaskQuestions(task.id).some(question => question.settledAt === null)) continue;
-        const terminalResultText = task.state === "completed"
-          ? task.resultText ?? this.store.getTaskFinalResultText(task.id)
-          : task.errorText;
-        if (terminalResultText === null
-          || createHash("sha256").update(terminalResultText).digest("hex") !== persistedReceipt.resultHash) continue;
+        const resultHash = this.store.getTaskSettlementResultHash(task.id, persistedReceipt.terminalState);
+        if (resultHash === null || resultHash !== persistedReceipt.resultHash) continue;
 
         const candidates = fleet.unsettledRunsForTask(task.id);
         if (candidates.length === 0) {
@@ -1524,7 +1521,9 @@ class CoreService implements ChannelService {
             && snapshot.process.pgid === ledger.pgid
             && snapshot.process.identity === ledger.identity
             && snapshot.process.cwd === ledger.cwd;
-          const ledgerStopped = ledger === null || ledger.state === "stopped";
+          const ledgerExitSnapshot = ledger === null ? undefined : snapshots.find(snapshot =>
+            matchesLedger(snapshot) && snapshot.stage === "exited-confirmed");
+          const ledgerStopped = ledger === null || ledger.state === "stopped" || ledgerExitSnapshot !== undefined;
           const ledgerConfirmed = ledgerStopped || snapshots.some(matchesLedger);
           const emptySessionAttemptIsSafe = (snapshot: AgentRuntimeWorkerSnapshot): boolean => {
             const noSessionOrDispatch = snapshot.sessionId === ""
@@ -1553,7 +1552,8 @@ class CoreService implements ChannelService {
             && snapshot.stage === "exited-confirmed"
             && snapshot.dispatches.some(dispatch =>
               dispatch.dispatchId === task.id
-              && (dispatch.state === "completed" || dispatch.state === "failed")));
+              && (dispatch.state === "completed"
+                || (task.state !== "completed" && dispatch.state === "failed"))));
           const settledBy: TaskSettlementReceiptRecord["settledBy"] | undefined = task === null
             ? undefined
             : settledBySnapshot === undefined
@@ -1579,13 +1579,13 @@ class CoreService implements ChannelService {
           const terminalHistory = task !== null
             && task.botUid === identity.uid
             && task.state !== "running" && task.state !== "queued"
-            && uniqueRuns && ledgerStopped && !this.store.hasUnstoppedWorkerForTask(task.id)
+            && uniqueRuns && ledgerStopped
             && identityConfirmed && dispatchIdsConfirmed && dispatchHistorySettled
             && settledBy !== undefined
             && snapshots.every(snapshot =>
               snapshot.stage === "exited-confirmed" || snapshot.stage === "not-spawned");
           if (terminalHistory && task !== null && settledBy !== undefined) {
-            const released = !this.store.hasUnconfirmedTaskPrompt(task.id) && await this.releaseSettledRuntimeTaskClaims(
+            const released = await this.releaseSettledRuntimeTaskClaims(
               identity.uid,
               task.id,
               snapshots.map(({ runtimeId, runId, process }) => ({ runtimeId, runId, process })),
@@ -1593,6 +1593,9 @@ class CoreService implements ChannelService {
               settledBy,
             );
             if (released) {
+              if (ledger !== null && ledger.state !== "stopped" && ledgerExitSnapshot !== undefined) {
+                this.store.markWorkerStopped(ledger.id);
+              }
               // Clear retry-blocking scopes only after later history proves the unknown dispatch settled.
               this.unknownDispatchScopes.delete(task.id);
               confirmedTerminalHistories.add(task.id);
@@ -1603,16 +1606,23 @@ class CoreService implements ChannelService {
               snapshot.activeDispatchId === null
               && snapshot.dispatches.every(dispatch =>
                 dispatch.state === "completed" || dispatch.state === "failed"));
-            const legacyHistoryCanRelease = (!this.store.hasUnconfirmedTaskPrompt(task.id)
-              || snapshots.some(snapshot => snapshot.dispatches.some(dispatch =>
-                dispatch.dispatchId === task.id && dispatch.state === "completed")))
+            const legacyDispatchSettled = snapshots.some(snapshot => snapshot.dispatches.some(dispatch =>
+              dispatch.dispatchId === task.id
+              && (dispatch.state === "completed"
+                || (task.state !== "completed" && dispatch.state === "failed"))));
+            const legacyDispatchCompatible = task.state !== "completed"
+              || snapshots.every(snapshot => snapshot.dispatches.every(dispatch =>
+                dispatch.dispatchId !== task.id || dispatch.state === "completed"));
+            const legacyHistoryCanRelease = ((!this.store.hasUnconfirmedTaskPrompt(task.id)
+              && !this.store.hasAcceptedTaskPrompt(task.id)) || legacyDispatchSettled)
               && this.store.getTaskSettlementReceipt(identity.uid, task.id) === null
               && evidence.hostCallTrackingStartedAt === null
               && evidence.hostCalls.length === 0
               && !this.store.listTaskQuestions(task.id).some(question => question.settledAt === null)
-              && legacyDispatchesTerminal;
+              && legacyDispatchesTerminal
+              && legacyDispatchCompatible;
             const fleet = this.agentRuntimeFleet;
-            // Preserve terminal dispatch outcomes, including failures; release is not success or a retry.
+            // A completed task requires a completed RPC witness; release never retries dispatch.
             // Legacy call identities/results are unavailable and are never reconstructed or replayed.
             if (legacyHistoryCanRelease && fleet !== undefined
               && await fleet.releaseLegacyTerminalTask(task.id)) {
@@ -5723,6 +5733,7 @@ class CoreService implements ChannelService {
   /** Returns a worktree's own top-level checkout, not the shared Git common directory. */
   private async repositoryRoot(cwd: string): Promise<string | null> {
     const child = Bun.spawn(["git", "-C", cwd, "rev-parse", "--show-toplevel"], {
+      env: { ...process.env, LC_ALL: "C" },
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
@@ -13632,7 +13643,6 @@ class CoreService implements ChannelService {
         || task.botUid !== botUid
         || (task.state !== "completed" && task.state !== "failed"
           && task.state !== "cancelled" && task.state !== "interrupted")
-        || this.store.hasUnconfirmedTaskPrompt(taskId)
         || this.store.listTaskQuestions(taskId).some(question => question.settledAt === null)) continue;
       const ledger = this.store.getWorkerLedgerForTask(taskId);
       if (ledger === null || ledger.state !== "running") continue;
@@ -13674,6 +13684,7 @@ class CoreService implements ChannelService {
         || !runtimeMatches
         || snapshot.dispatches.some(candidate =>
           candidate.state !== "completed" && candidate.state !== "failed")
+        || (snapshot.dispatches.length === 0 && this.store.hasAcceptedTaskPrompt(taskId))
         || (snapshot.dispatches.length > 0 && dispatch === undefined)) continue;
 
       const priorReceipt = this.store.getTaskSettlementReceipt(botUid, taskId);
@@ -13736,16 +13747,12 @@ class CoreService implements ChannelService {
     const fleet = this.agentRuntimeFleet;
     const task = this.store.getTask(taskId);
     if (fleet === undefined || expectedRuns.length === 0 || task === null || task.botUid !== botUid
-      || this.store.hasUnconfirmedTaskPrompt(taskId)
       || this.store.listTaskQuestions(taskId).some(question => question.settledAt === null)) return false;
     const terminalState = task.state;
     if (terminalState !== "completed" && terminalState !== "failed"
       && terminalState !== "cancelled" && terminalState !== "interrupted") return false;
-    const resultText = terminalState === "completed"
-      ? task.resultText ?? this.store.getTaskFinalResultText(taskId)
-      : task.errorText;
-    if (resultText === null) return false;
-    const resultHash = createHash("sha256").update(resultText).digest("hex");
+    const resultHash = this.store.getTaskSettlementResultHash(taskId, terminalState);
+    if (resultHash === null) return false;
     const priorReceipt = this.store.getTaskSettlementReceipt(botUid, taskId);
     if (priorReceipt !== null
       && (priorReceipt.terminalState !== terminalState || priorReceipt.resultHash !== resultHash)) return false;
@@ -13836,8 +13843,9 @@ class CoreService implements ChannelService {
         const snapshot = taskRuns.find(run => matchesExpectedRun(expected, run));
         const dispatch = snapshot?.dispatches.find(candidate =>
           candidate.dispatchId === taskId
-          && (candidate.state === "completed" || candidate.state === "failed"));
-        if (snapshot?.stage === "exited-confirmed" && dispatch !== undefined) {
+          && (candidate.state === "completed"
+            || (terminalState !== "completed" && candidate.state === "failed")));
+        if (snapshot !== undefined && snapshot.stage === "exited-confirmed" && dispatch !== undefined) {
           settledByEvidence = {
             runtimeId: expected.runtimeId,
             runId: snapshot.runId,
@@ -13885,8 +13893,11 @@ class CoreService implements ChannelService {
     }
     let observedSettledByRun: AgentRuntimeWorkerSnapshot | undefined;
     if (settledByEvidence === undefined) return false;
+    // prompt_accepted records agent_start only; local-only RPC completions intentionally omit it.
+    // A null settledBy is valid only when no prompt was accepted and runtime history has no dispatch.
     if (settledByEvidence === null) {
-      if (taskRuns.some(snapshot => snapshot.dispatches.length > 0)) return false;
+      if (this.store.hasAcceptedTaskPrompt(taskId)
+        || taskRuns.some(snapshot => snapshot.dispatches.length > 0)) return false;
     } else {
       const settledBy = settledByEvidence;
       const priorSettledByRun = priorReceiptRun(settledBy);
@@ -13904,7 +13915,8 @@ class CoreService implements ChannelService {
       if (settledByRun?.stage !== "exited-confirmed"
         || !settledByRun.dispatches.some(dispatch =>
           dispatch.dispatchId === settledBy.dispatchId
-          && (dispatch.state === "completed" || dispatch.state === "failed"))) return false;
+          && (dispatch.state === "completed"
+            || (terminalState !== "completed" && dispatch.state === "failed")))) return false;
       for (const snapshot of taskRuns) {
         for (const dispatch of snapshot.dispatches) {
           if (dispatch.state !== "unknown") continue;
@@ -15212,7 +15224,14 @@ class CoreService implements ChannelService {
           try {
             await runtimeWorker.dispatch({ ...input, dispatchId });
           } catch (error) {
-            runtimeOutcomeUnknown = true;
+            if (error instanceof AgentRuntimeDispatchRejectedError) {
+              // An explicit RPC refusal is evidence that OMP never received this dispatch.
+              runtimeDispatchId = undefined;
+              delete runtime.runtimeDispatchId;
+              runtimeTerminalFailure = true;
+            } else {
+              runtimeOutcomeUnknown = true;
+            }
             throw error;
           }
         }

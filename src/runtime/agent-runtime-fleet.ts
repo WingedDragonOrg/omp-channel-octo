@@ -456,7 +456,8 @@ function receiptCoversDispatchHistory(
     || settledByRun.stage !== "exited-confirmed"
     || !settledByRun.dispatches.some(dispatch =>
       dispatch.dispatchId === settledBy.dispatchId
-      && (dispatch.state === "completed" || dispatch.state === "failed")
+      && (dispatch.state === "completed"
+        || (receipt.terminalState !== "completed" && dispatch.state === "failed"))
     )
   ) return false;
   const isSettledByRun = (snapshot: AgentRuntimeWorkerSnapshot): boolean =>
@@ -562,9 +563,10 @@ function isValidSettlementReceipt(receipt: AgentRuntimeSettledTaskReceipt): bool
         && run.runtimeId === receipt.settledBy.runtimeId
         && run.runId === receipt.settledBy.runId
         && dispatch.dispatchId === receipt.settledBy.dispatchId
-        && (dispatch.state === "completed" || dispatch.state === "failed")
+        && (dispatch.state === "completed"
+          || (receipt.terminalState !== "completed" && dispatch.state === "failed"))
       ) settledByFound = true;
-    }
+  }
   }
   return settledByFound;
 }

@@ -315,6 +315,18 @@ export function isCompleteAgentRuntimeSettlementEvidence(
     if (runtimeCallIds.has(key)) return false;
     runtimeCallIds.add(key);
   }
+  const settledBy = receipt.settledBy;
+  if (settledBy === null) {
+    if (receipt.runs.some(run => run.dispatches.length > 0)) return false;
+  } else {
+    const run = runsByKey.get(JSON.stringify([settledBy.runtimeId, settledBy.runId]));
+    const dispatch = run?.dispatches.find(candidate => candidate.dispatchId === settledBy.dispatchId);
+    if (!run
+      || run.stage !== "exited-confirmed"
+      || !dispatch
+      || (dispatch.state !== "completed" && dispatch.state !== "failed")
+      || (receipt.terminalState === "completed" && dispatch.state !== "completed")) return false;
+  }
   return true;
 }
 
@@ -979,8 +991,8 @@ export class AgentRuntimeFleetStore {
         && run.runId === receipt.settledBy?.runId
         && run.dispatches.some(dispatch =>
           dispatch.dispatchId === receipt.settledBy?.dispatchId
-          && (dispatch.state === "completed" || dispatch.state === "failed")
-        )
+          && (dispatch.state === "completed"
+            || (receipt.terminalState !== "completed" && dispatch.state === "failed")))
       );
       const noDispatchReceipt = receipt.settledBy === null
         && evidence.every(run => run.dispatches.length === 0);
@@ -1294,8 +1306,8 @@ export class AgentRuntimeFleetStore {
         && run.runId === receipt.settledBy?.runId
         && run.dispatches.some((dispatch: AgentRuntimeSettledRunEvidence["dispatches"][number]) =>
           dispatch.dispatchId === receipt.settledBy?.dispatchId
-          && (dispatch.state === "completed" || dispatch.state === "failed")
-        )
+          && (dispatch.state === "completed"
+            || (receipt.terminalState !== "completed" && dispatch.state === "failed")))
       );
     if (!hasSettledBy) return false;
     const saved = this.#db.query<{

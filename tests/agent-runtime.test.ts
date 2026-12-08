@@ -1483,4 +1483,28 @@ describe("agent runtime channel recovery", () => {
       expect(requestCounts.createWorker).toBe(1);
     });
   });
+  test("cannot confirm a dispatch after reconnect loss and never resends it", async () => {
+    await withFakeRuntime(async (client, requestCounts, controls) => {
+      const worker = await client.attachWorker({
+        taskId: "task-fake-runtime",
+        runId: "run-fake-runtime",
+        sessionId: "session-run-fake-runtime",
+      });
+      controls.rejectConnections(true);
+      const dispatching = worker.dispatch({
+        dispatchId: "dispatch-connection-outcome-unknown",
+        kind: "prompt",
+        text: "dispatch exactly once",
+      });
+      await waitUntil(() => requestCounts.dispatch === 1 && controls.rejectedConnectionCount() > 0);
+      await client.disconnect();
+      const outcome = await dispatching.then(
+        () => new Error("Dispatch unexpectedly resolved without a reconnect"),
+        error => error instanceof Error ? error : new Error(String(error)),
+      );
+
+      expect(outcome.message).toMatch(/dispatch outcome is unknown; refusing to resend/i);
+      expect(requestCounts.dispatch).toBe(1);
+    });
+  });
 });

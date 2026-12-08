@@ -73,6 +73,7 @@ OMP 在 channel 重连前接受取消结果时，运行时仍保留该结果确�
 - channel 正常退出或 SIGKILL：运行时和 OMP 不因 channel 退出被杀，输出和 host 请求继续保留；新 channel 恢复事件、交互和队列。
 - 本地连接意外中断时，channel 核对原运行时进程身份并自动接回同一代 daemon；活动事件从已处理位置续接，工具调用沿用原身份。运行时身份不明或已换代时保持未知状态，不因重连重放有副作用的操作。
 - worker 已确认退出：先消费已有事件和结果，再按真实终态结算；未确认业务结果不推断成功。
+- OMP local-only RPC prompt (例如 `prompt_result.agentInvoked === false`) 可正常完成，但不会产生 `prompt_accepted`；不得合成 `agent_start`。若任务已终态且精确持久化的 runtime dispatch 可作为结算证据，且 worker 退出、进程身份、输出、ask、host-call 证据均完整，则即使没有 assistant result text 也可结算：已完成任务必须由 completed dispatch 支持；failed dispatch 只支持 failed/cancelled/interrupted 等相应失败或取消终态。对缺失正文使用任务与终态域分离的结果哈希，不伪造 `result_text`，以便部署重启后恢复已完成的 local-only/空输出任务。显式 dispatch refusal 仅在 runtime 明确证明没有 dispatch 记录时才能按失败结算；`settledBy=null` 还要求没有 `prompt_accepted` 且全部运行历史无派发记录。活动/unknown dispatch、无法验证进程或运行身份、未决 ask/host call 或不完整输出仍 fail-closed。
 - worker 启动失败且该运行的进程已确认退出、没有任何 prompt 派发记录时，按启动失败结算并释放队列；身份或派发结果不明时仍保持阻塞，并向聊天报告进程状态无法确认及后续任务等待。OMP 启动诊断以有界字段保存在私有运行时台账中。
 - 运行时已确认退出：核对 PID、进程组和启动身份；身份一致的旧进程组先终止并确认退出，再执行同 session 冷恢复。旧 PID 不存在且进程组已退出时也视为退出；不存在的旧工作目录不能单独当作进程仍存活。已接受的任务通过原 session 的原生续接恢复，不重发原 prompt；后续队列保持顺序。旧身份仍可能存在或不可验证时阻塞，不启动同 session 的新写者。
 - 已终态任务的历史运行，若每个进程均已确认退出或未创建，且没有未确认的活动写者，不得仅因无派发的旧启动记录缺失 session ID 而阻塞后续任务。旧派发结果未知时，只有同一任务后续运行的已确认终态能证明结算，才解除该历史记录的阻塞。保留原始记录，不以清理历史作为恢复前提。
