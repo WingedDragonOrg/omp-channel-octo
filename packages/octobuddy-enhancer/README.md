@@ -4,7 +4,7 @@ macOS 上的 OctoBuddy 本地插件宿主。增强器启动已安装的 OctoBudd
 
 ## 安装与启动
 
-打开 `OctoBuddy Enhancer.app`，也可以将它移到其他目录或加入 Dock。App 包含运行时和内置插件，无需保留源码目录或单独安装 Bun；仍需安装 OctoBuddy。普通 OctoBuddy 已运行时，先退出它，再打开增强入口。
+打开 `OctoBuddy Enhancer.app`，也可以将它移到其他目录或加入 Dock。App 包含运行时和内置插件，无需保留源码目录或单独安装 Bun；仍需安装 OctoBuddy。安装了 OctoBuddy Preview 时默认使用 Preview，否则使用 OctoBuddy。启动前请先退出所选的 OctoBuddy。
 
 从源码构建：
 
