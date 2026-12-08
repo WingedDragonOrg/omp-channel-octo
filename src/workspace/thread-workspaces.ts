@@ -320,7 +320,78 @@ function normalizedTaskSlug(name: string): string {
   return slug;
 }
 
+const GIT_REPOSITORY_LOCATION_ENV = [
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_COMMON_DIR",
+  "GIT_CEILING_DIRECTORIES",
+  "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+] as const;
+
+function rejectRedirectedGitEnvironment(): void {
+  const configured = GIT_REPOSITORY_LOCATION_ENV.filter(name => process.env[name] !== undefined);
+  if (configured.length > 0) {
+    throw new Error(
+      `Git 仓库定位环境变量已设置（${configured.join("、")}），拒绝创建工作区；请清除后重试`,
+    );
+  }
+}
+
+function gitProbeEnvironment(): Record<string, string> {
+  const environment: Record<string, string> = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (value !== undefined) environment[name] = value;
+  }
+  environment.LC_ALL = "C";
+  return environment;
+}
+function gitProbeLaunchFailure(operation: string): Error {
+  return new Error(`无法启动 Git 来${operation}；请确认 Git 已安装且宿主服务 PATH 可用`);
+}
+
+function gitProbeExitFailure(operation: string, exitCode: number): Error {
+  return new Error(`无法${operation}（Git 退出码 ${exitCode}）；请检查 Git 仓库状态后重试`);
+}
+
+const NO_GIT_REPOSITORY_DIAGNOSTIC =
+  /^fatal: not a git repository \(or any of the parent directories\): \.git$/u;
+const BARE_REPOSITORY_WORKTREE_DIAGNOSTIC =
+  /^fatal: this operation must be run in a work tree$/u;
+
+
+async function hasGitWorktreeMarker(path: string): Promise<boolean> {
+  let current = path;
+  while (true) {
+    try {
+      await lstat(join(current, ".git"));
+      return true;
+    } catch (error) {
+      if (errorCode(error) !== "ENOENT") {
+        throw new Error("无法确认 Git 元数据，拒绝继续工作区操作");
+      }
+    }
+    const parent = dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
+}
+
+async function hasBareGitRepositoryMetadata(path: string): Promise<boolean> {
+  try {
+    const [head, config, objects] = await Promise.all([
+      stat(join(path, "HEAD")),
+      stat(join(path, "config")),
+      stat(join(path, "objects")),
+    ]);
+    return head.isFile() && config.isFile() && objects.isDirectory();
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false;
+    throw new Error("无法确认 Git 元数据，拒绝继续工作区操作");
+  }
+}
+
 async function canonicalRepository(path: string, signal?: AbortSignal): Promise<string> {
+  rejectRedirectedGitEnvironment();
   if (!isAbsolute(path)) throw new Error("projects[].repo must be an absolute path");
   const canonicalInput = await realpath(path);
   if (!(await stat(canonicalInput)).isDirectory()) {
@@ -328,18 +399,32 @@ async function canonicalRepository(path: string, signal?: AbortSignal): Promise<
   }
   const result = await runCommand(
     ["git", "-C", canonicalInput, "rev-parse", "--show-toplevel"],
-    { timeoutMs: INPUT_CHECK_TIMEOUT_MS, ...(signal === undefined ? {} : { signal }) },
+    {
+      env: gitProbeEnvironment(),
+      timeoutMs: INPUT_CHECK_TIMEOUT_MS,
+      ...(signal === undefined ? {} : { signal }),
+      maxOutputBytes: { stdout: 4_096, stderr: 4_096 },
+    },
   );
-  if (!result) throw new Error("无法执行 git 验证 projects[].repo");
-  if (result.timedOut) throw new Error("projects[].repo Git 验证超时");
+  if (!result) throw gitProbeLaunchFailure("验证 projects[].repo");
+  if (result.timedOut) throw new Error("projects[].repo Git 验证超时；请检查仓库状态后重试");
   if (result.aborted) throw new Error("projects[].repo Git 验证已取消");
-  if (result.exitCode !== 0 || result.stdout.trim().length === 0) {
-    throw new Error("projects[].repo 必须属于 Git 仓库");
+  if (result.outputExceeded) {
+    throw new Error("projects[].repo Git 验证输出超出安全上限；请检查仓库状态后重试");
   }
-  return realpath(result.stdout.trim());
+  if (result.exitCode !== 0) {
+    throw gitProbeExitFailure("验证 projects[].repo", result.exitCode);
+  }
+  const repositoryRoot = result.stdout.trim();
+  if (repositoryRoot.length === 0) {
+    throw new Error("Git 未返回 projects[].repo 的仓库根目录（退出码 0）；请检查仓库状态后重试");
+  }
+  try {
+    return await realpath(repositoryRoot);
+  } catch {
+    throw new Error("Git 返回的 projects[].repo 根目录不可访问；请检查仓库元数据后重试");
+  }
 }
-
-const NOT_GIT_WORKTREE = /not a git repository|must be run in a work tree/iu;
 
 async function resolveSharedScopeName(
   host: ThreadWorkspaceHost,
@@ -347,6 +432,7 @@ async function resolveSharedScopeName(
   signal: AbortSignal,
   expectedScope?: ThreadWorkspaceScope,
 ): Promise<ThreadWorkspaceScope> {
+  rejectRedirectedGitEnvironment();
   const binding = host.store.getBinding(host.botUid, { channelId: groupId, channelType: 2 });
   if (!binding) {
     throw new Error("主群尚无持久工作目录绑定，拒绝创建共享工作区");
@@ -372,40 +458,55 @@ async function resolveSharedScopeName(
   const result = await runCommand(
     ["git", "-C", bindingCwd, "worktree", "list", "--porcelain", "-z"],
     {
+      env: gitProbeEnvironment(),
       timeoutMs: INPUT_CHECK_TIMEOUT_MS,
       signal,
       maxOutputBytes: { stdout: MAX_SHARED_SCOPE_OUTPUT_BYTES, stderr: 4_096 },
     },
   );
-  if (!result) throw new Error("无法确认主群 Git 作用域，拒绝创建共享工作区");
-  if (result.timedOut) throw new Error("主群 Git 作用域解析超时");
+  if (!result) throw gitProbeLaunchFailure("确认主群 Git 作用域");
+  if (result.timedOut) throw new Error("主群 Git 作用域解析超时；请检查仓库状态后重试");
   if (result.aborted) throw new Error("主群 Git 作用域解析已取消");
-  if (result.outputExceeded) throw new Error("主群 Git 作用域信息过大，拒绝创建共享工作区");
+  if (result.outputExceeded) {
+    throw new Error(
+      `主群 Git 作用域信息超出安全上限（Git 退出码 ${result.exitCode}），拒绝创建共享工作区；请检查工作树状态后重试`,
+    );
+  }
 
   let scopeRoot = bindingCwd;
   if (result.exitCode === 0) {
     const fields = result.stdout.split("\0");
     const firstWorktreeField = fields.findIndex((field) => field.startsWith("worktree "));
     if (firstWorktreeField < 0) {
-      throw new Error("无法确认主群 Git 主检出根目录，拒绝创建共享工作区");
+      throw new Error("无法确认主群 Git 主检出根目录（Git 退出码 0），拒绝创建共享工作区；请检查仓库元数据后重试");
     }
     const primaryPath = fields[firstWorktreeField]!.slice("worktree ".length);
     if (!isAbsolute(primaryPath)) {
-      throw new Error("无法确认主群 Git 主检出根目录，拒绝创建共享工作区");
+      throw new Error("无法确认主群 Git 主检出根目录（Git 退出码 0），拒绝创建共享工作区；请检查仓库元数据后重试");
     }
     try {
       scopeRoot = await realpath(primaryPath);
       if (!(await stat(scopeRoot)).isDirectory()) throw new Error("not a directory");
     } catch {
-      throw new Error("主群 Git 主检出根目录不可用，拒绝创建共享工作区");
+      throw new Error("主群 Git 主检出根目录不可用（Git 退出码 0），拒绝创建共享工作区；请检查仓库元数据后重试");
     }
-  } else if (!NOT_GIT_WORKTREE.test(result.stderr)) {
-    throw new Error("无法确认主群 Git 作用域，拒绝创建共享工作区");
+  } else {
+    let repositoryMetadataFound: boolean;
+    try {
+      repositoryMetadataFound = await hasGitWorktreeMarker(bindingCwd)
+        || await hasBareGitRepositoryMetadata(bindingCwd);
+    } catch {
+      throw gitProbeExitFailure("确认主群 Git 作用域", result.exitCode);
+    }
+    if (repositoryMetadataFound || !NO_GIT_REPOSITORY_DIAGNOSTIC.test(result.stderr.trim())) {
+      throw gitProbeExitFailure("确认主群 Git 作用域", result.exitCode);
+    }
   }
 
   const scopeName = basename(scopeRoot).toLowerCase() || "unknown";
   return { bindingCwd, name: scopeName };
 }
+
 
 export async function prepareThreadWorkspaceScope(
   host: ThreadWorkspaceHost,
@@ -423,6 +524,7 @@ async function validateWorkspaceParent(
   signal: AbortSignal,
   purpose = "共享工作区入口",
 ): Promise<void> {
+  rejectRedirectedGitEnvironment();
   let candidate = stateDir;
   const parent = join(stateDir, "thread-workspaces");
   let parentExists = true;
@@ -451,16 +553,44 @@ async function validateWorkspaceParent(
 
   const result = await runCommand(
     ["git", "-C", candidate, "rev-parse", "--show-toplevel"],
-    { timeoutMs: INPUT_CHECK_TIMEOUT_MS, signal },
+    {
+      env: gitProbeEnvironment(),
+      timeoutMs: INPUT_CHECK_TIMEOUT_MS,
+      signal,
+      maxOutputBytes: { stdout: 4_096, stderr: 4_096 },
+    },
   );
-  if (!result) throw new Error(`无法验证${purpose}是否位于 Git worktree 内`);
-  if (result.timedOut) throw new Error(`${purpose} Git 验证超时`);
+  if (!result) throw gitProbeLaunchFailure(`验证${purpose}是否位于 Git worktree 外`);
+  if (result.timedOut) throw new Error(`${purpose} Git 验证超时；请检查目录后重试`);
   if (result.aborted) throw new Error(`${purpose} Git 验证已取消`);
+  if (result.outputExceeded) {
+    throw new Error(
+      `${purpose} Git 验证输出超出安全上限（Git 退出码 ${result.exitCode}），拒绝创建；请检查 Git 元数据后重试`,
+    );
+  }
   if (result.exitCode === 0) {
     if (result.stdout.trim().length === 0) {
-      throw new Error(`无法验证${purpose}是否位于 Git worktree 内`);
+      throw new Error(`无法验证${purpose}是否位于 Git worktree 内（Git 退出码 0），拒绝创建`);
     }
     throw new Error(`${purpose}位于 Git worktree 内，拒绝创建`);
+  }
+  let worktreeMarkerFound: boolean;
+  let bareRepositoryFound: boolean;
+  try {
+    worktreeMarkerFound = await hasGitWorktreeMarker(candidate);
+    bareRepositoryFound = await hasBareGitRepositoryMetadata(candidate);
+  } catch {
+    throw gitProbeExitFailure(`确认${purpose}不在 Git worktree 内`, result.exitCode);
+  }
+  if (worktreeMarkerFound) {
+    throw gitProbeExitFailure(`确认${purpose}不在 Git worktree 内`, result.exitCode);
+  }
+  if (bareRepositoryFound) {
+    if (BARE_REPOSITORY_WORKTREE_DIAGNOSTIC.test(result.stderr.trim())) return;
+    throw gitProbeExitFailure(`确认${purpose}不在 Git worktree 内`, result.exitCode);
+  }
+  if (!NO_GIT_REPOSITORY_DIAGNOSTIC.test(result.stderr.trim())) {
+    throw gitProbeExitFailure(`确认${purpose}不在 Git worktree 内`, result.exitCode);
   }
 }
 
@@ -469,18 +599,30 @@ async function validateBase(
   base: string,
   signal?: AbortSignal,
 ): Promise<void> {
+  rejectRedirectedGitEnvironment();
   if (base.length === 0 || base.length > 255 || /\s/u.test(base)) {
     throw new Error("projects[].base must be a non-empty Git ref without whitespace");
   }
   const result = await runCommand(
     ["git", "-C", repo, "rev-parse", "--verify", "--end-of-options", `${base}^{commit}`],
-    { timeoutMs: INPUT_CHECK_TIMEOUT_MS, ...(signal === undefined ? {} : { signal }) },
+    {
+      env: gitProbeEnvironment(),
+      timeoutMs: INPUT_CHECK_TIMEOUT_MS,
+      ...(signal === undefined ? {} : { signal }),
+      maxOutputBytes: { stdout: 4_096, stderr: 4_096 },
+    },
   );
-  if (!result) throw new Error("无法执行 git 验证 projects[].base");
-  if (result.timedOut) throw new Error("projects[].base Git 验证超时");
+  if (!result) throw gitProbeLaunchFailure("验证 projects[].base");
+  if (result.timedOut) throw new Error("projects[].base Git 验证超时；请检查仓库状态后重试");
   if (result.aborted) throw new Error("projects[].base Git 验证已取消");
-  if (result.exitCode !== 0 || result.stdout.trim().length === 0) {
-    throw new Error("projects[].base 必须解析为仓库中的 commit");
+  if (result.outputExceeded) {
+    throw new Error("projects[].base Git 验证输出超出安全上限；请检查仓库状态后重试");
+  }
+  if (result.exitCode !== 0) {
+    throw gitProbeExitFailure("验证 projects[].base", result.exitCode);
+  }
+  if (result.stdout.trim().length === 0) {
+    throw new Error("projects[].base 未解析为仓库中的 commit（Git 退出码 0）；请检查 ref 后重试");
   }
 }
 
@@ -491,6 +633,7 @@ export async function validateThreadCreation(
   legacyWorktreeName: string | undefined,
   signal?: AbortSignal,
 ): Promise<ValidatedThreadCreation> {
+  rejectRedirectedGitEnvironment();
   for (const key of Object.keys(args)) {
     if (!["action", "name", "worktree_name", "projects", "layout", "background", "listen"].includes(key)) {
       throw new Error(`create-thread contains unsupported field: ${key}`);
@@ -974,6 +1117,7 @@ export async function runThreadWorkspaceOperation(
     }
     assertWorkspaceOperationSnapshot(host, operation);
     if (!host.worktrees) throw new Error("本部署未配置隔离工作区能力");
+    rejectRedirectedGitEnvironment();
     if (operation.phase === "project-process-exited") {
       const reconciled = await reconcileExitedProject(host, operation);
       if (reconciled === "unknown") {
@@ -1325,6 +1469,7 @@ async function createExpansionProjects(
       lifecycle,
     };
     try {
+      rejectRedirectedGitEnvironment();
       const created = await host.worktrees!.create(request, signal);
       const canonical = await realpath(created.cwd);
       const plannedProject = operation.candidateWorkspace.projects.find(item => item.name === requested.name);
@@ -1417,6 +1562,7 @@ async function verifyOwnedProject(
   project: ThreadWorkspaceProjectRecord,
   signal: AbortSignal,
 ): Promise<void> {
+  rejectRedirectedGitEnvironment();
   if (project.path === null || project.branch === null || !isAbsolute(project.path)) {
     throw new Error("project lacks a durable worktree path or branch");
   }
@@ -1424,30 +1570,55 @@ async function verifyOwnedProject(
   if (path !== project.path || !(await stat(path)).isDirectory()) {
     throw new Error("project worktree path was replaced or removed");
   }
-  const top = await runCommand(
-    ["git", "-C", path, "rev-parse", "--show-toplevel"],
-    { timeoutMs: INPUT_CHECK_TIMEOUT_MS, signal },
-  );
-  if (!top || top.exitCode !== 0 || top.timedOut || top.aborted || top.stdout.trim() !== path) {
+  const options = {
+    env: gitProbeEnvironment(),
+    timeoutMs: INPUT_CHECK_TIMEOUT_MS,
+    signal,
+    maxOutputBytes: { stdout: 4_096, stderr: 4_096 },
+  };
+  const top = await runCommand(["git", "-C", path, "rev-parse", "--show-toplevel"], options);
+  if (!top) throw gitProbeLaunchFailure("验证项目 worktree");
+  if (top.timedOut) throw new Error("项目 worktree Git 验证超时；请检查工作区后重试");
+  if (top.aborted) throw new Error("项目 worktree Git 验证已取消");
+  if (top.outputExceeded) {
+    throw new Error(`项目 worktree Git 验证输出超出安全上限（Git 退出码 ${top.exitCode}）；请检查工作区元数据后重试`);
+  }
+  if (top.exitCode !== 0) throw gitProbeExitFailure("验证项目 worktree", top.exitCode);
+  if (top.stdout.trim() !== path) {
     throw new Error("project path is not the recorded Git worktree");
   }
-  const branch = await runCommand(
-    ["git", "-C", path, "branch", "--show-current"],
-    { timeoutMs: INPUT_CHECK_TIMEOUT_MS, signal },
-  );
-  if (!branch || branch.exitCode !== 0 || branch.timedOut || branch.aborted
-    || branch.stdout.trim() !== project.branch) {
+
+  const branch = await runCommand(["git", "-C", path, "branch", "--show-current"], options);
+  if (!branch) throw gitProbeLaunchFailure("验证项目分支");
+  if (branch.timedOut) throw new Error("项目分支 Git 验证超时；请检查工作区后重试");
+  if (branch.aborted) throw new Error("项目分支 Git 验证已取消");
+  if (branch.outputExceeded) {
+    throw new Error(`项目分支 Git 验证输出超出安全上限（Git 退出码 ${branch.exitCode}）；请检查工作区后重试`);
+  }
+  if (branch.exitCode !== 0) throw gitProbeExitFailure("验证项目分支", branch.exitCode);
+  if (branch.stdout.trim() !== project.branch) {
     throw new Error("project branch differs from its recorded ownership");
   }
+
   const commonDir = async (cwd: string): Promise<string> => {
     const result = await runCommand(
       ["git", "-C", cwd, "rev-parse", "--git-common-dir"],
-      { timeoutMs: INPUT_CHECK_TIMEOUT_MS, signal },
+      options,
     );
-    if (!result || result.exitCode !== 0 || result.timedOut || result.aborted) {
-      throw new Error("unable to verify project Git common directory");
+    if (!result) throw gitProbeLaunchFailure("验证项目 Git common-dir");
+    if (result.timedOut) throw new Error("项目 Git common-dir 验证超时；请检查工作区后重试");
+    if (result.aborted) throw new Error("项目 Git common-dir 验证已取消");
+    if (result.outputExceeded) {
+      throw new Error(`项目 Git common-dir 输出超出安全上限（Git 退出码 ${result.exitCode}）；请检查仓库元数据后重试`);
     }
-    return realpath(resolve(cwd, result.stdout.trim()));
+    if (result.exitCode !== 0) {
+      throw gitProbeExitFailure("验证项目 Git common-dir", result.exitCode);
+    }
+    try {
+      return await realpath(resolve(cwd, result.stdout.trim()));
+    } catch {
+      throw new Error("项目 Git common-dir 路径不可访问；请检查仓库元数据后重试");
+    }
   };
   if (await commonDir(path) !== await commonDir(project.repo)) {
     throw new Error("project worktree belongs to a different repository");
@@ -1880,6 +2051,7 @@ export async function createThreadWorkspaceBatch(
   creator: ChatTarget = { channelType: 2, channelId: groupId },
   beforeRemoteCreate?: () => Promise<void>,
 ): Promise<ThreadWorkspaceBatchResult> {
+  rejectRedirectedGitEnvironment();
   if (plan.layout === "shared" && plan.projects.length === 0) {
     throw new Error("shared workspace requires at least one project");
   }
@@ -2251,6 +2423,7 @@ export async function createThreadWorkspaceBatch(
           },
         };
         try {
+          rejectRedirectedGitEnvironment();
           const workspace = await host.worktrees.create(request, signal);
           const canonicalPath = await realpath(workspace.cwd);
           const details = await stat(canonicalPath);

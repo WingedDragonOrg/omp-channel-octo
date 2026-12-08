@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, relative, sep } from "node:path";
+import { basename, delimiter, dirname, join, relative, sep } from "node:path";
 import type {
   ChatTarget,
   HostTool,
@@ -353,7 +353,12 @@ async function assertScopedSharedWorkspace(
   return dirname(result.cwd);
 }
 
-function promptCompletionLatch(): { completion: Promise<void>; complete: () => void } {
+interface PromptCompletionLatch {
+  completion: Promise<void>;
+  complete: () => void;
+}
+
+function promptCompletionLatch(): PromptCompletionLatch {
   const { promise, resolve } = Promise.withResolvers<void>();
   return { completion: promise, complete: resolve };
 }
@@ -3360,5 +3365,382 @@ test("ready real workspace dispatches after restart while another remote creatio
     if (restarted) await closeCoreHarness(restarted, { remove: false });
     if (!closed) await closeCoreHarness(harness, { remove: false });
     await rm(harness.root, { recursive: true, force: true });
+  }
+});
+async function withProcessEnvironment<T>(
+  environment: Readonly<Record<string, string | undefined>>,
+  run: () => Promise<T>,
+): Promise<T> {
+  const previous = new Map<string, string | undefined>();
+  for (const [key, value] of Object.entries(environment)) {
+    previous.set(key, process.env[key]);
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  try {
+    return await run();
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+async function findGitExecutable(): Promise<string> {
+  for (const directory of (process.env.PATH ?? "").split(delimiter)) {
+    if (directory.length === 0) continue;
+    try {
+      const executable = await realpath(join(directory, "git"));
+      const metadata = await stat(executable);
+      if (metadata.isFile() && (metadata.mode & 0o111) !== 0) return executable;
+    } catch {
+      // Continue through PATH until the real Git executable is found.
+    }
+  }
+  throw new Error("test environment has no executable git on PATH");
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/gu, "'\\''")}'`;
+}
+
+async function createGitShim(root: string, name: string, script: string): Promise<string> {
+  const directory = join(root, `git-shim-${name}`);
+  const command = join(directory, "git");
+  await mkdir(directory, { recursive: true });
+  await writeFile(command, `#!/bin/sh\n${script}\n`, "utf8");
+  await chmod(command, 0o755);
+  return directory;
+}
+
+async function expectNoWorkspaceCreationArtifacts(
+  harness: CoreHarness,
+  transport: WorkspaceTransport,
+): Promise<void> {
+  expect(transport.managementCalls.filter(({ action }) => action === "create-thread")).toHaveLength(0);
+  const store = await ChannelStore.open(join(harness.stateDir, "channel.sqlite"));
+  try {
+    expect(store.listThreadWorkspaceIntents(harness.bot.uid, GROUP_ID)).toHaveLength(0);
+    expect(store.listThreadWorkspaceOperations(harness.bot.uid)).toHaveLength(0);
+    expect(store.listThreadWorkspaces(harness.bot.uid)).toHaveLength(0);
+  } finally {
+    store.close();
+  }
+  expect(await pathExists(join(harness.stateDir, "thread-workspaces"))).toBe(false);
+}
+
+test("shared workspace derives its scope from the ordinary primary checkout", async () => {
+  let result: SharedOutcome | undefined;
+  let failure: string | undefined;
+  const completed = promptCompletionLatch();
+  const { harness } = await createWorkspaceHarness(async ({ promptContext, text }) => {
+    if (text !== "create shared workspace from primary checkout") return;
+    try {
+      result = JSON.parse(await createThread(managementTool(promptContext), {
+        name: "Primary Checkout Scope",
+        layout: "shared",
+        worktree_name: "primary-checkout-scope",
+        projects: [{ name: "service", repo: projectRepo }],
+      })) as SharedOutcome;
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error);
+    } finally {
+      completed.complete();
+    }
+  });
+  let projectRepo = "";
+  try {
+    const primaryRepo = await createRepo(harness.root, "ordinary-primary-checkout", "primary\n");
+    projectRepo = await createRepo(harness.root, "ordinary-project-source", "project\n");
+    await bindGroupCwd(harness, "bind-ordinary-primary-checkout", primaryRepo);
+    await sendGroupTask(harness, "create-from-primary-checkout", "create shared workspace from primary checkout");
+    await finishGroupTask(harness, completed.completion);
+
+    expect(failure).toBeUndefined();
+    if (!result) throw new Error("shared workspace was not created from the primary checkout");
+    expect(result.projects[0]?.repo).toBe(projectRepo);
+    await assertScopedSharedWorkspace(harness, result, basename(primaryRepo));
+  } finally {
+    await closeCoreHarness(harness);
+  }
+});
+
+test("shared-workspace Git probes force C locale for non-Git fallback", async () => {
+  let result: SharedOutcome | undefined;
+  let failure: string | undefined;
+  let projectRepo = "";
+  const transport = new WorkspaceTransport();
+  const completed = promptCompletionLatch();
+  let gitShim = "";
+  const { harness } = await createWorkspaceHarness(async ({ promptContext, text }) => {
+    if (text !== "create shared workspace from plain non-Git scope") return;
+    try {
+      result = JSON.parse(await withProcessEnvironment(
+        { PATH: gitShim, LC_ALL: "zh_CN.UTF-8" },
+        () => createThread(managementTool(promptContext), {
+          name: "Plain Non-Git Scope",
+          layout: "shared",
+          worktree_name: "plain-non-git-scope",
+          projects: [{ name: "service", repo: projectRepo }],
+        }),
+      )) as SharedOutcome;
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error);
+    } finally {
+      completed.complete();
+    }
+  }, { transport });
+  try {
+    let localeLog = "";
+    const plainScope = join(harness.root, "plain-main-scope");
+    await mkdir(plainScope);
+    projectRepo = await createRepo(harness.root, "plain-project-source", "project\n");
+    await bindGroupCwd(harness, "bind-plain-non-git-scope", plainScope);
+    const realGit = await findGitExecutable();
+    const nonGitDiagnostic = "fatal: not a git repository (or any of the parent directories): .git";
+    localeLog = join(harness.root, "git-locale-probes.log");
+    gitShim = await createGitShim(harness.root, "localized-not-git", [
+      `if [ "$1" = "-C" ] && [ "$2" = ${shellQuote(plainScope)} ] && [ "$3" = "worktree" ] && [ "$4" = "list" ]; then`,
+      `  printf '%s\\t%s\\n' "$2" "$LC_ALL" >> ${shellQuote(localeLog)}`,
+      `  printf '%s\\n' ${shellQuote(nonGitDiagnostic)} >&2`,
+      "  exit 128",
+      "fi",
+      `if [ "$1" = "-C" ] && [ "$2" = ${shellQuote(harness.stateDir)} ] && [ "$3" = "rev-parse" ]; then`,
+      `  printf '%s\\t%s\\n' "$2" "$LC_ALL" >> ${shellQuote(localeLog)}`,
+      `  printf '%s\\n' ${shellQuote(nonGitDiagnostic)} >&2`,
+      "  exit 128",
+      "fi",
+      `exec ${shellQuote(realGit)} "$@"`,
+    ].join("\n"));
+
+    await sendGroupTask(harness, "create-from-plain-non-git-scope", "create shared workspace from plain non-Git scope");
+    await finishGroupTask(harness, completed.completion);
+
+    expect(failure).toBeUndefined();
+    if (!result) throw new Error("non-Git shared workspace was not created");
+    const localeProbes = (await readFile(localeLog, "utf8")).trim().split("\n");
+    expect(localeProbes).toContain(`${plainScope}\tC`);
+    expect(localeProbes).toContain(`${harness.stateDir}\tC`);
+    await assertScopedSharedWorkspace(harness, result, basename(plainScope));
+  } finally {
+    await closeCoreHarness(harness);
+  }
+});
+
+test("inherited GIT_DIR cannot redirect shared scope or project validation to another repository", async () => {
+  let result: SharedOutcome | undefined;
+  let failure: string | undefined;
+  let projectRepo = "";
+  let redirectedRepo = "";
+  const transport = new WorkspaceTransport();
+  const completed = promptCompletionLatch();
+  const { harness } = await createWorkspaceHarness(async ({ promptContext, text }) => {
+    if (text !== "create shared workspace with inherited GIT_DIR") return;
+    try {
+      result = JSON.parse(await withProcessEnvironment(
+        { GIT_DIR: join(redirectedRepo, ".git") },
+        () => createThread(managementTool(promptContext), {
+          name: "Inherited Git Directory",
+          layout: "shared",
+          worktree_name: "inherited-git-directory",
+          projects: [{ name: "service", repo: projectRepo }],
+        }),
+      )) as SharedOutcome;
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error);
+    } finally {
+      completed.complete();
+    }
+  }, { transport });
+  try {
+    const primaryRepo = await createRepo(harness.root, "actual-primary-checkout", "primary\n");
+    projectRepo = await createRepo(harness.root, "actual-project-source", "project\n");
+    redirectedRepo = await createRepo(harness.root, "redirected-git-directory", "wrong repo\n");
+    await bindGroupCwd(harness, "bind-actual-primary-checkout", primaryRepo);
+
+    await sendGroupTask(harness, "create-with-inherited-git-dir", "create shared workspace with inherited GIT_DIR");
+    await finishGroupTask(harness, completed.completion);
+
+    if (failure !== undefined) {
+      expect(failure).toMatch(/GIT_DIR|重定向|环境/u);
+      await expectNoWorkspaceCreationArtifacts(harness, transport);
+    } else {
+      if (!result) throw new Error("GIT_DIR probe neither rejected nor created a workspace");
+      expect(result.projects[0]?.repo).toBe(projectRepo);
+      expect(transport.managementCalls.filter(({ action }) => action === "create-thread")).toHaveLength(1);
+      await assertScopedSharedWorkspace(harness, result, basename(primaryRepo));
+    }
+  } finally {
+    await closeCoreHarness(harness);
+  }
+});
+
+interface GitProbeAttempt {
+  environment: Record<string, string | undefined>;
+  completed: PromptCompletionLatch;
+  error?: string;
+}
+
+test("unexpected shared Git probe failures stay safe, pre-allocation, and are not replayed", async () => {
+  const attempts = new Map<string, GitProbeAttempt>();
+  let projectRepo = "";
+  const transport = new WorkspaceTransport();
+  const { harness } = await createWorkspaceHarness(async ({ promptContext, text }) => {
+    const attempt = attempts.get(text);
+    if (!attempt) return;
+    try {
+      await withProcessEnvironment(attempt.environment, () => createThread(managementTool(promptContext), {
+        name: "Rejected Git Scope Probe",
+        layout: "shared",
+        worktree_name: `rejected-scope-probe-${attempts.size}`,
+        projects: [{ name: "service", repo: projectRepo }],
+      }));
+    } catch (error) {
+      attempt.error = error instanceof Error ? error.message : String(error);
+    } finally {
+      attempt.completed.complete();
+    }
+  }, { transport });
+  const root = harness.root;
+  let originalClosed = false;
+  let restarted: CoreHarness | undefined;
+  try {
+    const primaryRepo = await createRepo(root, "probe-primary-checkout", "primary\n");
+    projectRepo = await createRepo(root, "probe-project-source", "project\n");
+    await bindGroupCwd(harness, "bind-probe-primary-checkout", primaryRepo);
+    const realGit = await findGitExecutable();
+    const sensitiveDiagnostic = "fixture-token=do-not-disclose /Users/private/fixture";
+
+    const startupShim = await createGitShim(root, "startup-failure", [
+      `${shellQuote(realGit)} "$@"`,
+      "status=$?",
+      '/bin/rm "$0"',
+      "exit \"$status\"",
+    ].join("\n"));
+    const unexpectedScopeShim = await createGitShim(root, "scope-stderr", [
+      `if [ "$1" = "-C" ] && [ "$2" = ${shellQuote(primaryRepo)} ] && [ "$3" = "worktree" ] && [ "$4" = "list" ]; then`,
+      `  printf '%s\\n' ${shellQuote(`fatal: ${sensitiveDiagnostic}`)} >&2`,
+      "  exit 73",
+      "fi",
+      `exec ${shellQuote(realGit)} "$@"`,
+    ].join("\n"));
+    const unexpectedStateShim = await createGitShim(root, "state-stderr", [
+      `if [ "$1" = "-C" ] && [ "$2" = ${shellQuote(harness.stateDir)} ] && [ "$3" = "rev-parse" ]; then`,
+      `  printf '%s\\n' ${shellQuote(`fatal: ${sensitiveDiagnostic}`)} >&2`,
+      "  exit 74",
+      "fi",
+      `exec ${shellQuote(realGit)} "$@"`,
+    ].join("\n"));
+
+    let attemptNumber = 0;
+    const runRejectedAttempt = async (
+      text: string,
+      environment: Record<string, string | undefined>,
+    ): Promise<string> => {
+      const attempt: GitProbeAttempt = {
+        environment,
+        completed: promptCompletionLatch(),
+      };
+      attempts.set(text, attempt);
+      attemptNumber += 1;
+      await sendGroupTask(harness, `git-probe-${attemptNumber}`, text);
+      await finishGroupTask(harness, attempt.completed.completion);
+      await expectNoWorkspaceCreationArtifacts(harness, transport);
+      if (attempt.error === undefined) throw new Error(`Git probe unexpectedly accepted: ${text}`);
+      return attempt.error;
+    };
+
+    const startupError = await runRejectedAttempt(
+      "reject shared workspace when Git cannot start",
+      { PATH: startupShim },
+    );
+    expect(startupError).toMatch(/Git/u);
+    expect(startupError).toMatch(/启动/u);
+    expect(startupError).toMatch(/建议|请检查|请确认/u);
+    expect(startupError).not.toContain(primaryRepo);
+
+    const scopeError = await runRejectedAttempt(
+      "reject shared workspace on unexpected scope stderr",
+      { PATH: unexpectedScopeShim },
+    );
+    expect(scopeError).not.toMatch(/启动/u);
+    expect(scopeError).toMatch(/Git|主群/u);
+    expect(scopeError).toMatch(/建议|请检查|请确认/u);
+    expect(scopeError).not.toContain(sensitiveDiagnostic);
+    expect(scopeError).toContain("73");
+    expect(scopeError).not.toContain(primaryRepo);
+
+    const stateDirError = await runRejectedAttempt(
+      "reject shared workspace on unexpected stateDir stderr",
+      { PATH: unexpectedStateShim },
+    );
+    expect(stateDirError).toMatch(/Git|共享工作区入口/u);
+    expect(stateDirError).not.toContain(sensitiveDiagnostic);
+    expect(stateDirError).not.toContain(harness.stateDir);
+    expect(stateDirError).toMatch(/建议|请检查|请确认/u);
+
+    const createCallsBeforeRestart = transport.managementCalls
+      .filter(({ action }) => action === "create-thread").length;
+    expect(createCallsBeforeRestart).toBe(0);
+    await closeCoreHarness(harness, { remove: false });
+    originalClosed = true;
+    restarted = await createCoreHarness({
+      root,
+      bot: harness.bot,
+      allowedGroupIds: [GROUP_ID],
+      transport,
+    });
+    await expectNoWorkspaceCreationArtifacts(restarted, transport);
+    expect(
+      transport.managementCalls.filter(({ action }) => action === "create-thread"),
+    ).toHaveLength(createCallsBeforeRestart);
+  } finally {
+    if (restarted) await closeCoreHarness(restarted, { remove: false });
+    else if (!originalClosed) await closeCoreHarness(harness, { remove: false });
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a .git file pointing at a missing worktree is not accepted as an ordinary non-Git directory", async () => {
+  let createError: string | undefined;
+  const completed = promptCompletionLatch();
+  const transport = new WorkspaceTransport();
+  let projectRepo = "";
+  let missingGitDirectory = "";
+  let brokenBinding = "";
+  const { harness } = await createWorkspaceHarness(async ({ promptContext, text }) => {
+    if (text !== "reject a broken Git directory pointer") return;
+    try {
+      await writeFile(join(brokenBinding, ".git"), `gitdir: ${missingGitDirectory}\n`, "utf8");
+      await createThread(managementTool(promptContext), {
+        name: "Broken Git Pointer",
+        layout: "shared",
+        worktree_name: "broken-git-pointer",
+        projects: [{ name: "service", repo: projectRepo }],
+      });
+    } catch (error) {
+      createError = error instanceof Error ? error.message : String(error);
+    } finally {
+      completed.complete();
+    }
+  }, { transport });
+  try {
+    missingGitDirectory = join(harness.root, "missing-worktree-metadata");
+    brokenBinding = join(harness.root, "broken-worktree-pointer");
+    await mkdir(brokenBinding);
+    projectRepo = await createRepo(harness.root, "broken-pointer-project-source", "project\n");
+    await bindGroupCwd(harness, "bind-broken-worktree-pointer", brokenBinding);
+    await sendGroupTask(harness, "create-with-broken-git-pointer", "reject a broken Git directory pointer");
+    await finishGroupTask(harness, completed.completion);
+
+    expect(createError).toMatch(/Git|主群/u);
+    expect(createError).toContain("128");
+    expect(createError).toMatch(/建议|请检查|请确认/u);
+    expect(createError).not.toContain(brokenBinding);
+    expect(createError).not.toContain(missingGitDirectory);
+    await expectNoWorkspaceCreationArtifacts(harness, transport);
+  } finally {
+    await closeCoreHarness(harness);
   }
 });
