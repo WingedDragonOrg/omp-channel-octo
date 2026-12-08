@@ -169,6 +169,55 @@ test("preparing and failed ownership plus planned/created outcomes survive datab
   }
 });
 
+test("initial worktree process updates require the current full workspace snapshot", async () => {
+  await withStore(async (store) => {
+    const repo = "/repos/project";
+    const preparing = sharedWorkspace("group-create-cas____thread", null, "preparing", [
+      {
+        name: "project",
+        repo,
+        path: "/repo.task",
+        branch: "task",
+        created: false,
+        syncState: "pending",
+        createProcess: { state: "intent", cwd: repo, identity: null },
+      },
+    ]);
+    store.saveThreadWorkspace(preparing);
+    const expected = store.getThreadWorkspace(botUid, {
+      channelType: 5,
+      channelId: preparing.channelId,
+    });
+    if (expected === null) throw new Error("preparing workspace snapshot was not stored");
+    const identity = { pid: 94123, pgid: 94123, identity: "fixture-process-start", cwd: repo };
+
+    const running = store.updateThreadWorkspaceProjectIfMatches(expected, "project", {
+      createProcess: { state: "running", cwd: repo, identity },
+    });
+    expect(running?.projects[0]?.createProcess).toEqual({
+      state: "running",
+      cwd: repo,
+      identity,
+    });
+    expect(store.updateThreadWorkspaceProjectIfMatches(expected, "project", {
+      createProcess: { state: "exited", cwd: repo, identity },
+    })).toBeNull();
+
+    const exited = store.updateThreadWorkspaceProjectIfMatches(running!, "project", {
+      createProcess: { state: "exited", cwd: repo, identity },
+    });
+    expect(exited?.projects[0]?.createProcess).toEqual({
+      state: "exited",
+      cwd: repo,
+      identity,
+    });
+    expect(store.getThreadWorkspace(botUid, {
+      channelType: 5,
+      channelId: preparing.channelId,
+    })).toEqual(exited);
+  });
+});
+
 test("opening a legacy database adds nullable workspace ownership without changing existing records", async () => {
   const root = await mkdtemp(join(tmpdir(), "omp-channel-octo-workspace-ownership-legacy-"));
   const stateDir = join(root, "state");

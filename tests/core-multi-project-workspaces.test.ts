@@ -1180,7 +1180,9 @@ test("a failed planned worktree creation notifies the creator to inspect the can
     if (!created) throw new Error("missing result");
     expect(created.ready).toBe(false);
     expect(transport.sent.some(message =>
-      message.text.includes("同步结果未确认") && message.text.includes("uncertain-project")
+      message.text.includes("同步结果未确认")
+      && message.text.includes("uncertain-project")
+      && message.text.includes("creation result unknown")
     )).toBe(true);
   } finally {
     await closeCoreHarness(harness);
@@ -1412,6 +1414,8 @@ test("single explicit project uses and recovers its centralized task-directory w
   } | undefined;
   let restarted: CoreHarness | undefined;
   let firstHarnessClosed = false;
+  let observedRunningProcess: unknown;
+  let observedSpawnCount = 0;
   const parentPrompt = promptCompletionLatch();
   let harness!: CoreHarness;
   const setup = await createWorkspaceHarness(async ({ promptContext, text }) => {
@@ -1431,8 +1435,29 @@ test("single explicit project uses and recovers its centralized task-directory w
     instrument: (port) => ({
       create: async (request, signal) => {
         const originalOnPlanned = request.onPlanned;
+        const originalLifecycle = request.lifecycle;
         return port.create({
           ...request,
+        ...(originalLifecycle === undefined ? {} : {
+          lifecycle: {
+            ...originalLifecycle,
+            onSpawn: (identity) => {
+              originalLifecycle.onSpawn(identity);
+              observedSpawnCount += 1;
+              const database = new Database(join(harness.stateDir, "channel.sqlite"));
+              try {
+                const row = database.query(
+                  "SELECT projects FROM thread_workspaces WHERE bot_uid = ? AND channel_id = ?",
+                ).get(harness.bot.uid, `${GROUP_ID}____${request.threadId}`) as { projects: string } | null;
+                if (!row) throw new Error("running worktree process identity was not persisted");
+                const [project] = JSON.parse(row.projects) as Array<{ createProcess?: unknown }>;
+                observedRunningProcess = project?.createProcess;
+              } finally {
+                database.close();
+              }
+            },
+          },
+        }),
           onPlanned: (candidate) => {
             originalOnPlanned?.(candidate);
             const database = new Database(join(harness.stateDir, "channel.sqlite"));
@@ -1501,6 +1526,18 @@ test("single explicit project uses and recovers its centralized task-directory w
     expect(persisted?.workspaceRoot).toBe(dirname(path));
     expect(persisted?.projects[0]?.path).toBe(path);
     expect(persisted?.projects[0]?.branch).toBe(taskSlug);
+    expect(observedRunningProcess).toMatchObject({
+      state: "running",
+      cwd: repo,
+      identity: { pid: expect.any(Number), pgid: expect.any(Number), identity: expect.any(String), cwd: repo },
+    });
+    expect(observedSpawnCount).toBe(1);
+    const createProcess = persisted?.projects[0]?.createProcess;
+    expect(createProcess).toMatchObject({
+      state: "exited",
+      cwd: repo,
+      identity: { pid: expect.any(Number), pgid: expect.any(Number), identity: expect.any(String), cwd: repo },
+    });
     const context = await setup.transport.getGroupContext({ channelId: created.channel_id, channelType: 5 });
     expect(context?.content).toContain(path);
 
@@ -1527,6 +1564,7 @@ test("single explicit project uses and recovers its centralized task-directory w
       entryPath: null,
       projects: [{ repo, path, branch: taskSlug, created: true }],
     });
+    expect(recovered?.projects[0]?.createProcess).toEqual(createProcess);
   } finally {
     if (restarted) await closeCoreHarness(restarted, { remove: false });
     if (!firstHarnessClosed) await closeCoreHarness(harness, { remove: false });
@@ -2710,6 +2748,7 @@ test("a partial shared workspace batch stays unready and refuses thread dispatch
   let callbackError: string | undefined;
   let dispatchError: string | undefined;
   const parentPrompt = promptCompletionLatch();
+  const actualFailure = `fixture second project worktree creation failed: ${"detail ".repeat(100)}`;
   const { harness, transport } = await createWorkspaceHarness(async ({ promptContext, text }) => {
     if (text !== "create partial workspace") return;
     try {
@@ -2765,7 +2804,7 @@ test("a partial shared workspace batch stays unready and refuses thread dispatch
     instrument: (port) => ({
       create: (request, signal) =>
         request.baseDir === secondRepo
-          ? Promise.reject(new Error("fixture second project worktree creation failed"))
+          ? Promise.reject(new Error(actualFailure))
           : port.create(request, signal),
       merge: (request, signal) => port.merge(request, signal),
       planMerge: (request, signal) => port.planMerge(request, signal),
@@ -2800,7 +2839,13 @@ test("a partial shared workspace batch stays unready and refuses thread dispatch
     expect(failedProject.path).toBe(join(created.cwd, "project-two"));
     expect(await pathExists(failedProject.path)).toBe(false);
     expect(created.projects[1]?.error).toContain("fixture second project worktree creation failed");
+    expect(created.projects[1]?.error?.length).toBeLessThanOrEqual(200);
     expect(typeof created.projects[1]?.error).toBe("string");
+    const persisted = await storedThreadWorkspace(harness, created.channel_id);
+    expect(persisted?.projects[1]?.error).toContain("fixture second project worktree creation failed");
+    expect(persisted?.error).toContain("fixture second project worktree creation failed");
+    expect(persisted?.projects[1]?.error?.length).toBeLessThanOrEqual(200);
+    expect(persisted?.projects[1]?.createProcess).toBeUndefined();
     expect(created.projects[1]?.error?.length).toBeGreaterThan(0);
     expect(typeof dispatchError).toBe("string");
     expect(dispatchError?.length).toBeGreaterThan(0);

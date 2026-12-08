@@ -613,6 +613,16 @@ export interface ChatGrantOperationRecord extends ChatGrantOperationInput {
 
 export type ThreadWorkspaceLayout = "single" | "shared" | "separate";
 export type ThreadWorkspaceStatus = "preparing" | "ready" | "failed";
+export type ThreadWorkspaceCreateProcessState = "intent" | "running" | "exited" | "not-spawned" | "unknown";
+
+/** Exact last worktree-creation child observed by the durable lifecycle. */
+export interface ThreadWorkspaceCreateProcessRecord {
+  /** `exited` confirms the process group and pipes drained, not that a worktree was created. */
+  state: ThreadWorkspaceCreateProcessState;
+  cwd: string;
+  identity: WorkerProcess | null;
+}
+
 
 export interface ThreadWorkspaceProjectRecord {
   name: string;
@@ -625,6 +635,10 @@ export interface ThreadWorkspaceProjectRecord {
   sync?: ThreadWorkspace["sync"];
   /** Persisted creation-stage guard: a ready record must never conceal an unknown sync result. */
   syncState?: "pending" | "settled" | "unknown";
+  /** Durable process state for initial worktree creation; absent on legacy rows. */
+  createProcess?: ThreadWorkspaceCreateProcessRecord;
+  /** Bounded project-specific creation failure reason, when known. */
+  error?: string;
   /** Managed shared-entry symlink for an existing project, never the worktree ownership path. */
   accessPath?: string;
   /** Persisted original worktree destination used to verify an accessPath after project.path is cleared. */

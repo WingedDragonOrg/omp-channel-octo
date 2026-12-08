@@ -63,6 +63,7 @@ import {
 } from "./threads/thread-workspace-cleanup.ts";
 import { LOOP_INPUT_MESSAGE_PREFIX, LoopThreadBindings } from "./loop/thread-bindings.ts";
 import type { LoopTaskKey, LoopTaskRoute, LoopThreadCreation } from "./loop/types.ts";
+import { reconcileLoopThreadCreation, type LoopThreadCreationReconciliationRequest } from "./threads/loop-thread-creation-reconciliation.ts";
 /** The small chat-scoped watch surface consumed by host tools. */
 type HostWatchRecord = WatchRecord | SourceWatchRecord;
 type HostWatchListItem = WatchListItem | SourceWatchListItem;
@@ -122,6 +123,7 @@ export interface HostToolHost {
     | "getThreadForkByTarget"
     | "getHostMergeLeaseBySourceId"
     | "saveThreadWorkspace"
+    | "updateThreadWorkspaceProjectIfMatches"
     | "saveThreadWorkspaceWithOutbox"
     | "commitThreadWorkspaceBatch"
     | "saveThreadWorkspaceIntent"
@@ -159,6 +161,25 @@ export interface HostToolHost {
     | "completeLoopThreadCreation"
     | "markLoopThreadCreationUnknown"
     | "releaseLoopThreadCreation"
+    | "getThreadWorkspaceCleanup"
+    | "listThreadWorkspaceCleanups"
+    | "listTaskQuestions"
+    | "createLoopThreadReconciliation"
+    | "getLoopThreadReconciliation"
+    | "listLoopThreadReconciliations"
+    | "isLoopThreadReconciliationActive"
+    | "attachLoopThreadReconciliationQuestion"
+    | "authorizeLoopThreadReconciliation"
+    | "claimLoopThreadReconciliation"
+    | "recordLoopThreadReconciliationCleanupId"
+    | "markLoopThreadReconciliationRemoteDeleteIntent"
+    | "confirmLoopThreadReconciliationRemoteDeleted"
+    | "markLoopThreadReconciliationRemoteDeleteUnknown"
+    | "recordLoopThreadReconciliationCleanupState"
+    | "recordLoopThreadReconciliationProcess"
+    | "blockLoopThreadReconciliation"
+    | "markLoopThreadReconciliationUnknown"
+    | "settleLoopThreadReconciliation"
   >;
   tryAcquireDestructiveResources(
     cwds: readonly string[],
@@ -259,6 +280,7 @@ const MANAGEMENT_BASE_ACTIONS = [
 
 ] as const;
 const MANAGEMENT_DISPATCH_ACTION = "thread-dispatch";
+const MANAGEMENT_RECONCILE_ACTION = "thread-create-reconcile";
 /** Synthetic inbound id prefix: a dispatched task must not dispatch further. */
 const DISPATCH_MESSAGE_PREFIX = "dispatch:";
 const WATCH_WAKE_MESSAGE_PREFIX = "watch:";
@@ -1304,9 +1326,11 @@ export function createHostTools(host: HostToolHost, task: TaskRecord): HostTool[
   const dispatchable =
     !task.messageId.startsWith(DISPATCH_MESSAGE_PREFIX)
     && !task.messageId.startsWith(WATCH_WAKE_MESSAGE_PREFIX);
-  const actions = dispatchable
-    ? [...MANAGEMENT_BASE_ACTIONS, MANAGEMENT_DISPATCH_ACTION]
-    : [...MANAGEMENT_BASE_ACTIONS];
+  const actions = [
+    ...MANAGEMENT_BASE_ACTIONS,
+    ...(target.channelType === 2 ? [MANAGEMENT_RECONCILE_ACTION] : []),
+    ...(dispatchable ? [MANAGEMENT_DISPATCH_ACTION] : []),
+  ];
   const descriptionState: { snapshot: GroupContext | undefined } = { snapshot: undefined };
   let descriptionTail: Promise<void> = Promise.resolve();
   const managementTool: HostTool = {
@@ -1316,7 +1340,7 @@ export function createHostTools(host: HostToolHost, task: TaskRecord): HostTool[
     parameters: {
       type: "object",
       properties: {
-        action: { type: "string", enum: actions, description: actions.join(" | ") },
+        action: { type: "string", enum: actions, description: `${actions.join(" | ")}. thread-create-reconcile 先 verify/preview，再由持久 owner 答复精确清单，最后用 plan_id execute；不接受 confirm 参数。` },
         short_id: {
           type: "string",
           description:
@@ -1327,7 +1351,20 @@ export function createHostTools(host: HostToolHost, task: TaskRecord): HostTool[
         content: { type: "string", description: "description-write 的共享说明正文；须先 description-read，说明变化后须重新读取。" },
         task_id: {
           type: "string",
-          description: "create-thread/thread-bind/thread-dispatch：当前群绑定的 Loop task ID；thread-bind 必填，dispatch 指定时必须与目标关联一致。",
+          description: "create-thread/thread-bind/thread-dispatch：当前群绑定的 Loop task ID；thread-create-reconcile 的 verify/preview 必填，必须是当前群当前绑定 workspace 中的 task。",
+        },
+        mode: {
+          type: "string",
+          enum: ["verify", "preview", "execute"],
+          description: "thread-create-reconcile：verify 只读核实；preview 生成精确清单并要求 owner 答复；execute 重新验证并执行已授权的 plan_id。",
+        },
+        operation_id: {
+          type: "string",
+          description: "thread-create-reconcile 的 verify/preview：精确 Loop creation operation_id；不得按 task 名称猜测。",
+        },
+        plan_id: {
+          type: "string",
+          description: "thread-create-reconcile 的 execute：由 preview 返回的唯一持久计划 id。",
         },
         text: {
           type: "string",
@@ -1481,7 +1518,7 @@ async function runManagementTool(
 ): Promise<string> {
   const action = args.action;
   const automaticLoopInput = task.messageId.startsWith(LOOP_INPUT_MESSAGE_PREFIX);
-  const known: readonly string[] = [...MANAGEMENT_BASE_ACTIONS, MANAGEMENT_DISPATCH_ACTION];
+  const known: readonly string[] = [...MANAGEMENT_BASE_ACTIONS, MANAGEMENT_DISPATCH_ACTION, MANAGEMENT_RECONCILE_ACTION];
   if (typeof action !== "string" || !known.includes(action)) {
     throw new Error(`unknown action: ${typeof action === "string" ? action : String(action)}`);
   }
@@ -1763,6 +1800,47 @@ async function runManagementTool(
       const shortId = threadId();
       await transport.leaveThread(groupId, shortId, signal);
       return `已退出线程 ${shortId}`;
+    }
+    case MANAGEMENT_RECONCILE_ACTION: {
+      if (target.channelType !== 2 || target.channelId !== groupId) {
+        throw new Error("thread-create-reconcile 只能从当前主群调用");
+      }
+      const allowed = new Set(["action", "mode", "task_id", "operation_id", "plan_id"]);
+      for (const key of Object.keys(args)) {
+        if (!allowed.has(key)) throw new Error(`thread-create-reconcile 不接受参数 ${key}`);
+      }
+      const mode = optionalText("mode");
+      if (mode !== "verify" && mode !== "preview" && mode !== "execute") {
+        throw new Error("thread-create-reconcile mode must be verify, preview, or execute");
+      }
+      let request: LoopThreadCreationReconciliationRequest;
+      if (mode === "execute") {
+        if (args.task_id !== undefined || args.operation_id !== undefined) {
+          throw new Error("execute accepts only plan_id, not task_id or operation_id");
+        }
+        const planId = namedText("plan_id", 200);
+        request = { mode, planId };
+      } else {
+        if (args.plan_id !== undefined) throw new Error(`${mode} does not accept plan_id`);
+        const taskId = namedText("task_id", MAX_MANAGEMENT_NAME_CHARS);
+        const operationId = optionalText("operation_id")?.trim();
+        if (operationId !== undefined && operationId.length === 0) throw new Error("operation_id must not be empty");
+        if (mode === "preview" && operationId === undefined) throw new Error("preview requires operation_id");
+        request = mode === "preview"
+          ? { mode, taskId, operationId: operationId!, ...(toolCallId === undefined ? {} : { toolCallId }) }
+          : { mode, taskId, ...(operationId === undefined ? {} : { operationId }) };
+      }
+      const loop = requireLoopBindings(host);
+      return reconcileLoopThreadCreation({
+        botUid: host.botUid,
+        loop,
+        transport: host.transport,
+        worktrees: host.worktrees,
+        store: host.store,
+        tryAcquireDestructiveResources: (cwds, currentTask) => host.tryAcquireDestructiveResources(cwds, currentTask),
+        askQuestions: (currentTask, questionTarget, questionArgs, questionSignal, questionToolCallId) =>
+          host.askQuestions(currentTask, questionTarget, questionArgs, questionSignal, questionToolCallId),
+      }, task, groupId, request, signal);
     }
     case "thread-delete": {
       const shortId = threadId();

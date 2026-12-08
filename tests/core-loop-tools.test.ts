@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
-import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatTarget, HostTool, InboundMessage, ThreadSummary } from "../src/contracts.ts";
@@ -9,7 +8,7 @@ import { LoopThreadBindings } from "../src/loop/thread-bindings.ts";
 import type { LoopReadPort, LoopTask, LoopTaskKey, LoopWorkspace } from "../src/loop/types.ts";
 import { ChannelStore } from "../src/store/index.ts";
 import type { TaskRecord } from "../src/store/store-records.ts";
-import { FakeTransport, FakeWorktrees, GitBackedTestWorktrees } from "./fixtures/core-fakes.ts";
+import { FakeTransport, FakeWorktrees, GitBackedTestWorktrees, prepareGitFixtureRepository } from "./fixtures/core-fakes.ts";
 
 const BOT_UID = "bot-loop-tools";
 const OWNER_UID = "owner-loop-tools";
@@ -98,6 +97,7 @@ class DescriptionFailureTransport extends FakeTransport {
 
 interface LoopToolsFixture {
   root: string;
+  stateDir: string;
   store: ChannelStore;
   transport: FakeTransport;
   worktrees: FakeWorktrees | undefined;
@@ -120,11 +120,16 @@ async function createFixture(options: {
   groupId?: string;
   worktrees?: boolean | ((root: string) => FakeWorktrees);
   root?: string;
+  stateDir?: string;
   removeRootOnClose?: boolean;
 } = {}): Promise<LoopToolsFixture> {
   const root = options.root === undefined
     ? await realpath(await mkdtemp(join(tmpdir(), "omp-loop-thread-tools-")))
     : await realpath(options.root);
+  const stateDir = options.stateDir === undefined
+    ? await realpath(await mkdtemp(join(tmpdir(), "omp-loop-thread-tools-state-")))
+    : await realpath(options.stateDir);
+  await prepareGitFixtureRepository(root);
   const groupId = options.groupId ?? GROUP_ID;
   const worktrees = typeof options.worktrees === "function"
     ? options.worktrees(root)
@@ -152,7 +157,7 @@ async function createFixture(options: {
       return entry.task;
     },
   };
-  const store = await ChannelStore.open(join(root, "channel.sqlite"));
+  const store = await ChannelStore.open(join(stateDir, "channel.sqlite"));
   store.setBotUid(BOT_UID);
   store.setOwnerId(BOT_UID, OWNER_UID);
   store.bindLoopWorkspace(BOT_UID, groupId, MAIN_WORKSPACE, []);
@@ -190,7 +195,7 @@ async function createFixture(options: {
       relaySuppressed: false,
     };
     const host = {
-      stateDir: root,
+      stateDir,
       transport,
       worktrees,
       store,
@@ -269,6 +274,7 @@ async function createFixture(options: {
   };
   return {
     root,
+    stateDir,
     store,
     transport,
     worktrees,
@@ -288,7 +294,10 @@ async function createFixture(options: {
     }),
     async close() {
       store.close();
-      if (options.removeRootOnClose !== false) await rm(root, { recursive: true, force: true });
+      if (options.removeRootOnClose !== false) {
+        await rm(root, { recursive: true, force: true });
+        await rm(stateDir, { recursive: true, force: true });
+      }
     },
   };
 }
@@ -506,7 +515,6 @@ test("automatic Loop creation rechecks status immediately before remote allocati
 test("workspace-backed automatic creation rechecks status immediately before remote allocation", async () => {
   const fixture = await createFixture({ worktrees: true });
   try {
-    execFileSync("git", ["init", "--quiet", fixture.root]);
     const messageId = fixture.automaticMessageId();
     let reads = 0;
     fixture.controls.beforeTaskRead = async (taskId) => {
@@ -802,6 +810,7 @@ test("unknown creation history survives restart and a same-call retry routes the
   const transport = new LostCreateResponseTransport(1);
   const firstFixture = await createFixture({ transport, removeRootOnClose: false, worktrees: true });
   const root = firstFixture.root;
+  const stateDir = firstFixture.stateDir;
   let firstFixtureClosed = false;
   let reopenedFixture: LoopToolsFixture | undefined;
   try {
@@ -815,7 +824,7 @@ test("unknown creation history survives restart and a same-call retry routes the
 
     await firstFixture.close();
     firstFixtureClosed = true;
-    reopenedFixture = await createFixture({ transport, root, worktrees: true });
+    reopenedFixture = await createFixture({ transport, root, stateDir, worktrees: true });
     const result = JSON.parse(
       await execute(reopenedFixture.management(), args, "native-create-after-restart"),
     ) as {
@@ -892,7 +901,6 @@ test("worktree-backed creation retries an unknown remote result without losing i
   const transport = new LostCreateResponseTransport(1);
   const fixture = await createFixture({ transport, worktrees: true });
   try {
-    execFileSync("git", ["init", "--quiet", fixture.root]);
     const args = {
       action: "create-thread", name: "Task 17", task_id: LOOP_TASK_ID,
       worktree_name: "task-seventeen",
@@ -919,7 +927,6 @@ test("worktree-backed creation retries an unknown remote result without losing i
 test("worktree-backed task creation is routed only after its workspace and description are ready", async () => {
   const fixture = await createFixture({ worktrees: true });
   try {
-    execFileSync("git", ["init", "--quiet", fixture.root]);
     const created = JSON.parse(await execute(fixture.management(), {
       action: "create-thread",
       name: "Task 17",
@@ -946,7 +953,6 @@ test("worktree-backed task creation is routed only after its workspace and descr
 test("worktree preparation failure retains the allocated thread and never re-creates it", async () => {
   const fixture = await createFixture({ worktrees: true });
   try {
-    execFileSync("git", ["init", "--quiet", fixture.root]);
     fixture.worktrees!.failure = new Error("fixture worktree creation failed");
     const args = {
       action: "create-thread",

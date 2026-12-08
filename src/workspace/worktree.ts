@@ -508,8 +508,8 @@ function trackedCreateLifecycle(
   return {
     lifecycle: {
       beforeSpawn(cwd) {
-        state = "started";
         lifecycle?.beforeSpawn(cwd);
+        state = "started";
       },
       onSpawn(process) {
         lifecycle?.onSpawn(process);
@@ -1690,7 +1690,6 @@ export function createWorktreePort(options: WorktreePortOptions): WorktreePort {
             request.base !== undefined,
             createTimeoutMs,
             signal,
-            createLifecycle,
           )
           : undefined;
         const startBase = request.base === undefined ? syncPlan?.originalHead : request.base;
@@ -1734,6 +1733,7 @@ export function createWorktreePort(options: WorktreePortOptions): WorktreePort {
               "-q",
             ],
             {
+              cwd: repoRoot,
               timeoutMs: createTimeoutMs,
               ...(signal === undefined ? {} : { signal }),
               ...(createLifecycle === undefined
@@ -1782,30 +1782,21 @@ export function createWorktreePort(options: WorktreePortOptions): WorktreePort {
               syncPlan.fetchRef,
               createTimeoutMs,
               isAborted(signal) ? undefined : signal,
-              createLifecycle,
             );
           }
           throw error;
         }
         if (syncPlan === undefined) return { cwd: actualPath, branch: candidate.branch };
         let sync: ThreadWorkspaceSync;
-        try {
-          sync = await completeThreadWorkspaceSync(
-            repoRoot,
-            commonDir,
-            actualPath,
-            candidate.branch,
-            syncPlan,
-            createTimeoutMs,
-            signal,
-            createLifecycle,
-          );
-        } catch (error) {
-          if (!isAborted(signal) && syncLifecycle?.outcome() !== "unknown") {
-            syncLifecycle?.lifecycle.onUnknown();
-          }
-          throw error;
-        }
+        sync = await completeThreadWorkspaceSync(
+          repoRoot,
+          commonDir,
+          actualPath,
+          candidate.branch,
+          syncPlan,
+          createTimeoutMs,
+          signal,
+        );
         return { cwd: actualPath, branch: candidate.branch, sync };
       });
     },
@@ -1893,18 +1884,27 @@ export function createWorktreePort(options: WorktreePortOptions): WorktreePort {
       if (isAborted(signal)) {
         throw new Error(`删除隔离工作区已取消：${request.path}`);
       }
-      const run = { timeoutMs: removeTimeoutMs, ...(signal === undefined ? {} : { signal }) };
+      const worktreeOnly = request.deleteBranch === false;
+      const lifecycle = worktreeOnly ? request.lifecycle?.("worktree") : undefined;
+      const run = {
+        timeoutMs: removeTimeoutMs,
+        ...(worktreeOnly ? { managed: true } : {}),
+        ...(signal === undefined ? {} : { signal }),
+      };
       if (available.available) {
         return worktrunkRemove({
           command: available.command,
           path: current.path,
           force: request.force === true,
+          ...(worktreeOnly ? { keepBranch: true } : {}),
+          ...(lifecycle === undefined ? {} : { lifecycle }),
           ...run,
         });
       }
       return gitWorktreeRemove({
         path: current.path,
         force: request.force === true,
+        ...(lifecycle === undefined ? {} : { lifecycle }),
         ...run,
       });
     },

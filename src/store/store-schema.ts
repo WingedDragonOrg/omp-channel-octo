@@ -1203,6 +1203,45 @@ function migrateLoopStorage(db: Database): void {
       );
       CREATE INDEX IF NOT EXISTS loop_thread_creation_attempts_key
         ON loop_thread_creation_attempts(bot_uid, group_id, workspace_id, task_id, sequence);
+      CREATE TABLE IF NOT EXISTS loop_thread_reconciliations (
+        id TEXT PRIMARY KEY,
+        bot_uid TEXT NOT NULL,
+        group_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        approval_task_id TEXT NOT NULL,
+        operation_id TEXT NOT NULL,
+        thread_channel_id TEXT NOT NULL,
+        creation_binding_version INTEGER NOT NULL CHECK(creation_binding_version >= 1),
+        creation_route_version INTEGER NOT NULL CHECK(creation_route_version >= 0),
+        binding_version INTEGER NOT NULL CHECK(binding_version >= 1),
+        route_version INTEGER NOT NULL CHECK(route_version >= 0),
+        route_thread_channel_id TEXT,
+        plan_json TEXT NOT NULL,
+        plan_hash TEXT NOT NULL,
+        approval_source_id TEXT NOT NULL,
+        approval_question TEXT NOT NULL,
+        question_id TEXT,
+        state TEXT NOT NULL CHECK(state IN ('previewed', 'authorized', 'executing', 'unknown', 'blocked', 'stale', 'denied', 'settled')),
+        authorized_by TEXT,
+        cleanup_id TEXT,
+        remote_delete_state TEXT NOT NULL CHECK(remote_delete_state IN ('pending', 'intent', 'confirmed', 'unknown')),
+        cleanup_state TEXT NOT NULL CHECK(cleanup_state IN ('pending', 'running', 'complete', 'blocked', 'unknown')),
+        cleanup_processes_json TEXT NOT NULL DEFAULT '{}',
+        error TEXT,
+        result_json TEXT,
+        version INTEGER NOT NULL CHECK(version >= 1),
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(bot_uid, approval_source_id)
+      );
+      CREATE INDEX IF NOT EXISTS loop_thread_reconciliations_key
+        ON loop_thread_reconciliations(bot_uid, group_id, workspace_id, task_id, operation_id, created_at);
+      CREATE INDEX IF NOT EXISTS loop_thread_reconciliations_thread
+        ON loop_thread_reconciliations(bot_uid, group_id, thread_channel_id, created_at);
+      CREATE UNIQUE INDEX IF NOT EXISTS loop_thread_reconciliations_active
+        ON loop_thread_reconciliations(bot_uid, group_id, workspace_id, task_id, operation_id)
+        WHERE state IN ('executing', 'unknown');
     `);
   });
 }

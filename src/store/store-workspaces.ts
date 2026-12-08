@@ -153,6 +153,72 @@ export function getThreadWorkspace(
   )[0];
   return row ? threadWorkspaceFromRow(row) : null;
 }
+export function updateThreadWorkspaceProjectIfMatches(
+  db: Database,
+  expected: ThreadWorkspaceRecord,
+  projectName: string,
+  changes: Partial<Pick<ThreadWorkspaceProjectRecord, "createProcess" | "error" | "syncState">>,
+): ThreadWorkspaceRecord | null {
+  if (expected.channelType !== 5 || expected.status !== "preparing") return null;
+  return transaction(db, () => {
+    const row = query(
+      db,
+      `SELECT bot_uid, channel_type, channel_id, layout, status, entry_path, workspace_root,
+              projects, legacy_worktree_name, error, updated_at
+       FROM thread_workspaces
+       WHERE bot_uid = ? AND channel_type = 5 AND channel_id = ?`,
+      [expected.botUid, expected.channelId],
+    )[0];
+    if (!row) return null;
+    const current = threadWorkspaceFromRow(row);
+    if (!sameThreadWorkspaceSnapshot(current, expected)) return null;
+    const projectMatches = current.projects.filter(project => project.name === projectName);
+    if (projectMatches.length !== 1) return null;
+    const projects = current.projects.map(project => project.name === projectName
+      ? { ...project, ...changes }
+      : project);
+    const updatedProject = projects.find(project => project.name === projectName)!;
+    if (!isWorkspaceProject(updatedProject)) {
+      throw new Error("invalid thread workspace project update");
+    }
+    const updated = run(
+      db,
+      `UPDATE thread_workspaces SET projects = ?, updated_at = ?
+       WHERE bot_uid = ? AND channel_type = 5 AND channel_id = ?
+         AND layout IS ? AND status IS ? AND entry_path IS ? AND workspace_root IS ?
+         AND projects IS ? AND legacy_worktree_name IS ? AND error IS ? AND updated_at IS ?`,
+      [
+        JSON.stringify(projects),
+        Date.now(),
+        current.botUid,
+        current.channelId,
+        asString(row.layout),
+        asString(row.status),
+        asNullableString(row.entry_path),
+        asNullableString(row.workspace_root),
+        asString(row.projects),
+        asNullableString(row.legacy_worktree_name),
+        asNullableString(row.error),
+        asNumber(row.updated_at),
+      ],
+    );
+    return updated.changes === 1 ? { ...current, projects } : null;
+  });
+}
+
+function sameThreadWorkspaceSnapshot(left: ThreadWorkspaceRecord, right: ThreadWorkspaceRecord): boolean {
+  return left.botUid === right.botUid
+    && left.channelType === right.channelType
+    && left.channelId === right.channelId
+    && left.layout === right.layout
+    && left.status === right.status
+    && left.entryPath === right.entryPath
+    && (left.workspaceRoot ?? null) === (right.workspaceRoot ?? null)
+    && (left.legacyWorktreeName ?? null) === (right.legacyWorktreeName ?? null)
+    && left.error === right.error
+    && JSON.stringify(left.projects) === JSON.stringify(right.projects);
+}
+
 
 export function listThreadWorkspaces(db: Database, botUid: string): ThreadWorkspaceRecord[] {
   return query(
@@ -717,6 +783,34 @@ function threadWorkspaceFromRow(row: Record<string, unknown>): ThreadWorkspaceRe
   };
 }
 
+function isWorkspaceCreateProcess(value: unknown): boolean {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const process = value as Record<string, unknown>;
+  const state = process.state;
+  const identity = process.identity;
+  const identityRecord = identity as Record<string, unknown> | null;
+  const identityValid = identity === null || (
+    typeof identity === "object"
+    && !Array.isArray(identity)
+    && Number.isSafeInteger(identityRecord?.pid)
+    && (identityRecord?.pid as number) > 0
+    && Number.isSafeInteger(identityRecord?.pgid)
+    && identityRecord?.pgid === identityRecord?.pid
+    && typeof identityRecord?.identity === "string"
+    && identityRecord.identity.length > 0
+    && typeof identityRecord.cwd === "string"
+    && identityRecord.cwd === process.cwd
+  );
+  return (
+    (state === "intent" || state === "running" || state === "exited" || state === "not-spawned" || state === "unknown")
+    && typeof process.cwd === "string"
+    && isAbsolute(process.cwd)
+    && identityValid
+    && (state !== "intent" || identity === null)
+    && (state !== "running" && state !== "exited" || identity !== null)
+  );
+}
+
 function isWorkspaceProject(value: unknown): value is ThreadWorkspaceProjectRecord {
   if (value === null || typeof value !== "object") return false;
   const project = value as Record<string, unknown>;
@@ -735,6 +829,8 @@ function isWorkspaceProject(value: unknown): value is ThreadWorkspaceProjectReco
       || project.syncState === "unknown"
     )
     && (project.syncState !== "settled" || project.sync !== undefined)
+    && (project.createProcess === undefined || isWorkspaceCreateProcess(project.createProcess))
+    && (project.error === undefined || typeof project.error === "string")
     && (project.accessPath === undefined || typeof project.accessPath === "string")
     && (project.accessTarget === undefined || typeof project.accessTarget === "string")
     && (project.priorWorkspaceRoot === undefined || typeof project.priorWorkspaceRoot === "string")

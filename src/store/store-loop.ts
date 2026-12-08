@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { Database } from "bun:sqlite";
-import type { ChatTarget } from "../contracts.ts";
+import type { ChatTarget, WorkerProcess } from "../contracts.ts";
 import type { LoopBinding, LoopInput, LoopTask, LoopTaskKey, LoopTaskRoute, LoopThreadCreation, LoopThreadCreationAttempt, LoopWorkspace } from "../loop/types.ts";
 import { isLoopTaskAutomaticallyStartable } from "../loop/task-status.ts";
 import { getOwnerId } from "./store-chats.ts";
+import { getQuestion } from "./store-questions.ts";
 import { getLoopTaskRouteEnding as readLoopTaskRouteEnding } from "./store-loop-endings.ts";
 import { asNullableString, asNumber, asString, query, run, transaction, type SqlRow, type SqlValue } from "./store-schema.ts";
 
@@ -19,6 +20,115 @@ type StoredLoopInput = {
   tasks: readonly LoopTask[];
   previous: LoopTask | null;
 };
+export type LoopThreadReconciliationState =
+  | "previewed"
+  | "authorized"
+  | "executing"
+  | "unknown"
+  | "blocked"
+  | "stale"
+  | "denied"
+  | "settled";
+
+export type LoopThreadReconciliationRemoteDeleteState = "pending" | "intent" | "confirmed" | "unknown";
+export type LoopThreadReconciliationCleanupState = "pending" | "running" | "complete" | "blocked" | "unknown";
+
+export interface LoopThreadReconciliationProcessEvidence {
+  readonly state: "intent" | "running" | "exited" | "not-spawned" | "unknown";
+  readonly cwd: string;
+  readonly identity: WorkerProcess | null;
+}
+
+export interface LoopThreadReconciliationRecord extends LoopTaskKey {
+  readonly id: string;
+  readonly operationId: string;
+  readonly threadChannelId: string;
+  readonly approvalTaskId: string;
+  readonly creationBindingVersion: number;
+  readonly creationRouteVersion: number;
+  readonly bindingVersion: number;
+  readonly routeVersion: number;
+  readonly routeThreadChannelId: string | null;
+  readonly planJson: string;
+  readonly planHash: string;
+  readonly approvalSourceId: string;
+  readonly approvalQuestion: string;
+  readonly questionId: string | null;
+  readonly state: LoopThreadReconciliationState;
+  readonly authorizedBy: string | null;
+  readonly cleanupId: string | null;
+  readonly remoteDeleteState: LoopThreadReconciliationRemoteDeleteState;
+  readonly cleanupState: LoopThreadReconciliationCleanupState;
+  readonly cleanupProcesses: Readonly<Record<string, LoopThreadReconciliationProcessEvidence>>;
+  readonly error: string | null;
+  readonly resultJson: string | null;
+  readonly version: number;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface LoopThreadReconciliationInput {
+  readonly id: string;
+  readonly key: LoopTaskKey;
+  readonly operationId: string;
+  readonly threadChannelId: string;
+  readonly approvalTaskId: string;
+  readonly bindingVersion: number;
+  readonly routeVersion: number;
+  readonly routeThreadChannelId: string | null;
+  readonly planJson: string;
+  readonly planHash: string;
+  readonly approvalSourceId: string;
+  readonly approvalQuestion: string;
+  readonly remoteDeleteState: "pending" | "confirmed";
+  readonly cleanupId?: string;
+}
+
+export const LOOP_THREAD_RECONCILIATION_APPROVE_LABEL = "批准按此清单删除";
+export const LOOP_THREAD_RECONCILIATION_REJECT_LABEL = "拒绝";
+
+const TERMINAL_RECONCILIATION_PROCESS_STATES: Readonly<Record<string, true>> = {
+  exited: true,
+  "not-spawned": true,
+};
+
+function loopThreadReconciliationFromRow(row: SqlRow): LoopThreadReconciliationRecord {
+  const processes = JSON.parse(asString(row.cleanup_processes_json)) as unknown;
+  if (processes === null || typeof processes !== "object" || Array.isArray(processes)) {
+    throw new Error("invalid Loop thread reconciliation process evidence in store");
+  }
+  return {
+    id: asString(row.id),
+    botUid: asString(row.bot_uid),
+    groupId: asString(row.group_id),
+    workspaceId: asString(row.workspace_id),
+    taskId: asString(row.task_id),
+    operationId: asString(row.operation_id),
+    threadChannelId: asString(row.thread_channel_id),
+    approvalTaskId: asString(row.approval_task_id),
+    creationBindingVersion: asNumber(row.creation_binding_version),
+    creationRouteVersion: asNumber(row.creation_route_version),
+    bindingVersion: asNumber(row.binding_version),
+    routeVersion: asNumber(row.route_version),
+    routeThreadChannelId: asNullableString(row.route_thread_channel_id),
+    planJson: asString(row.plan_json),
+    planHash: asString(row.plan_hash),
+    approvalSourceId: asString(row.approval_source_id),
+    approvalQuestion: asString(row.approval_question),
+    questionId: asNullableString(row.question_id),
+    state: asString(row.state) as LoopThreadReconciliationState,
+    authorizedBy: asNullableString(row.authorized_by),
+    cleanupId: asNullableString(row.cleanup_id),
+    remoteDeleteState: asString(row.remote_delete_state) as LoopThreadReconciliationRemoteDeleteState,
+    cleanupState: asString(row.cleanup_state) as LoopThreadReconciliationCleanupState,
+    cleanupProcesses: processes as Record<string, LoopThreadReconciliationProcessEvidence>,
+    error: asNullableString(row.error),
+    resultJson: asNullableString(row.result_json),
+    version: asNumber(row.version),
+    createdAt: asNumber(row.created_at),
+    updatedAt: asNumber(row.updated_at),
+  };
+}
 
 function loopBindingFromRow(row: SqlRow): LoopBinding {
   return {
@@ -118,8 +228,18 @@ function loopThreadCreationRow(db: Database, key: LoopTaskKey): SqlRow | undefin
     loopTaskKeyValues(key),
   )[0];
 }
+function loopThreadReconciliationRow(db: Database, botUid: string, id: string): SqlRow | undefined {
+  return query(db,
+    "SELECT * FROM loop_thread_reconciliations WHERE bot_uid = ? AND id = ?",
+    [botUid, id],
+  )[0];
+}
 
-function archiveLoopThreadCreation(db: Database, row: SqlRow): void {
+function archiveLoopThreadCreation(
+  db: Database,
+  row: SqlRow,
+  override: { state?: LoopThreadCreation["state"]; error?: string | null; updatedAt?: number } = {},
+): void {
   run(db,
     `INSERT INTO loop_thread_creation_attempts(
        bot_uid, group_id, workspace_id, task_id, operation_id, binding_version, route_version,
@@ -133,10 +253,10 @@ function archiveLoopThreadCreation(db: Database, row: SqlRow): void {
       asString(row.operation_id),
       asNumber(row.binding_version),
       asNumber(row.route_version),
-      asString(row.state),
+      override.state ?? asString(row.state),
       asNullableString(row.thread_channel_id),
-      asNullableString(row.error),
-      asNumber(row.updated_at),
+      override.error === undefined ? asNullableString(row.error) : override.error,
+      override.updatedAt ?? asNumber(row.updated_at),
     ],
   );
 }
@@ -158,6 +278,667 @@ function uniqueLoopThreadOperationId(db: Database, botUid: string, operationId: 
   }
   return candidate;
 }
+function activeLoopThreadReconciliationExists(db: Database, key: LoopTaskKey): boolean {
+  return query(db,
+    `SELECT 1 FROM loop_thread_reconciliations
+     WHERE bot_uid = ? AND group_id = ? AND workspace_id = ? AND task_id = ?
+       AND state IN ('executing', 'unknown') LIMIT 1`,
+    loopTaskKeyValues(key),
+  ).length > 0;
+}
+
+function activeLoopThreadReconciliationForGroupExists(db: Database, botUid: string, groupId: string): boolean {
+  return query(db,
+    `SELECT 1 FROM loop_thread_reconciliations
+     WHERE bot_uid = ? AND group_id = ? AND state IN ('executing', 'unknown') LIMIT 1`,
+    [botUid, groupId],
+  ).length > 0;
+}
+
+function activeLoopThreadReconciliationForThreadExists(
+  db: Database,
+  botUid: string,
+  groupId: string,
+  threadChannelId: string,
+): boolean {
+  return query(db,
+    `SELECT 1 FROM loop_thread_reconciliations
+     WHERE bot_uid = ? AND group_id = ? AND thread_channel_id = ?
+       AND state IN ('executing', 'unknown') LIMIT 1`,
+    [botUid, groupId, threadChannelId],
+  ).length > 0;
+}
+
+function reconciliationSnapshotMatches(db: Database, record: LoopThreadReconciliationRecord): boolean {
+  const binding = loopBindingRow(db, record.botUid, record.groupId);
+  if (
+    binding === undefined
+    || asString(binding.workspace_id) !== record.workspaceId
+    || asNumber(binding.version) !== record.bindingVersion
+  ) return false;
+  const routeRow = loopTaskRouteRow(db, record);
+  const route = routeRow === undefined ? null : loopTaskRouteFromRow(routeRow);
+  if (
+    (route?.version ?? 0) !== record.routeVersion
+    || (route?.threadChannelId ?? null) !== record.routeThreadChannelId
+  ) return false;
+  const creationRow = loopThreadCreationRow(db, record);
+  if (creationRow === undefined) return false;
+  const creation = loopThreadCreationFromRow(creationRow);
+  if (
+    query(db,
+      `SELECT 1 FROM loop_task_routes
+       WHERE bot_uid = ? AND group_id = ? AND thread_channel_id = ? LIMIT 1`,
+      [record.botUid, record.groupId, record.threadChannelId],
+    ).length > 0
+  ) return false;
+  return creation.operationId === record.operationId
+    && creation.state === "allocated"
+    && creation.threadChannelId === record.threadChannelId
+    && creation.bindingVersion === record.creationBindingVersion
+    && creation.routeVersion === record.creationRouteVersion;
+}
+
+
+function cleanupOwnershipIsEmpty(db: Database, record: LoopThreadReconciliationRecord): boolean {
+  if (record.cleanupId === null) return false;
+  const cleanup = query(db,
+    `SELECT channel_id, phase, ownership_json FROM thread_workspace_cleanups
+     WHERE bot_uid = ? AND id = ?`,
+    [record.botUid, record.cleanupId],
+  )[0];
+  if (
+    cleanup === undefined
+    || asString(cleanup.channel_id) !== record.threadChannelId
+    || asString(cleanup.phase) !== "settled"
+  ) return false;
+  const workspace = query(db,
+    `SELECT entry_path, workspace_root, projects
+     FROM thread_workspaces WHERE bot_uid = ? AND channel_type = 5 AND channel_id = ?`,
+    [record.botUid, record.threadChannelId],
+  )[0];
+  if (workspace === undefined) return cleanup.ownership_json === null;
+  if (workspace.entry_path !== null || workspace.workspace_root !== null) return false;
+  let projects: unknown;
+  try {
+    projects = JSON.parse(asString(workspace.projects));
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(projects)) return false;
+  return projects.every((value) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+    const project = value as Record<string, unknown>;
+    return project.created === false
+      && project.path === null
+      && project.branch === null
+      && project.removal === undefined
+      && project.accessPath == null
+      && project.accessTarget == null
+      && project.priorWorkspaceRoot === undefined;
+  });
+}
+
+function reconciliationProcessesSettled(record: LoopThreadReconciliationRecord): boolean {
+  return Object.values(record.cleanupProcesses).every((process) =>
+    TERMINAL_RECONCILIATION_PROCESS_STATES[process.state] === true
+  );
+}
+
+function assertReconciliationProcessTransition(
+  previous: LoopThreadReconciliationProcessEvidence | undefined,
+  next: LoopThreadReconciliationProcessEvidence,
+): void {
+  if (previous === undefined) {
+    if (next.state !== "intent" && next.state !== "not-spawned") {
+      throw new Error("cleanup process evidence must begin with a durable intent");
+    }
+    return;
+  }
+  if (JSON.stringify(previous) === JSON.stringify(next)) return;
+  const allowed: Readonly<Record<LoopThreadReconciliationProcessEvidence["state"], readonly string[]>> = {
+    intent: ["running", "exited", "not-spawned", "unknown"],
+    running: ["exited", "unknown"],
+    exited: [],
+    "not-spawned": [],
+    unknown: [],
+  };
+  if (!allowed[previous.state].includes(next.state)) {
+    throw new Error("cleanup process evidence cannot move backward or leave an unknown state");
+  }
+}
+
+export function getLoopThreadReconciliation(
+  db: Database,
+  botUid: string,
+  id: string,
+): LoopThreadReconciliationRecord | null {
+  if (!botUid || !id) return null;
+  const row = loopThreadReconciliationRow(db, botUid, id);
+  return row === undefined ? null : loopThreadReconciliationFromRow(row);
+}
+
+export function listLoopThreadReconciliations(
+  db: Database,
+  key: LoopTaskKey,
+): LoopThreadReconciliationRecord[] {
+  assertLoopTaskKey(key);
+  return query(db,
+    `SELECT * FROM loop_thread_reconciliations
+     WHERE bot_uid = ? AND group_id = ? AND workspace_id = ? AND task_id = ?
+     ORDER BY created_at, id`,
+    loopTaskKeyValues(key),
+  ).map(loopThreadReconciliationFromRow);
+}
+
+export function isLoopThreadReconciliationActive(db: Database, key: LoopTaskKey): boolean {
+  assertLoopTaskKey(key);
+  return activeLoopThreadReconciliationExists(db, key);
+}
+
+export function isLoopThreadReconciliationActiveForThread(
+  db: Database,
+  botUid: string,
+  groupId: string,
+  threadChannelId: string,
+): boolean {
+  return activeLoopThreadReconciliationForThreadExists(db, botUid, groupId, threadChannelId);
+}
+
+export function createLoopThreadReconciliation(
+  db: Database,
+  input: LoopThreadReconciliationInput,
+): LoopThreadReconciliationRecord {
+  const { id, key } = input;
+  assertLoopTaskKey(key);
+  if (!id || !input.operationId || !input.threadChannelId || !input.approvalTaskId
+    || !input.planJson || !input.planHash || !input.approvalSourceId || !input.approvalQuestion) {
+    throw new Error("Loop thread reconciliation identity is incomplete");
+  }
+  return transaction(db, () => {
+    const existing = loopThreadReconciliationRow(db, key.botUid, id);
+    if (existing !== undefined) {
+      const record = loopThreadReconciliationFromRow(existing);
+      if (
+        record.groupId !== key.groupId
+        || record.workspaceId !== key.workspaceId
+        || record.taskId !== key.taskId
+        || record.operationId !== input.operationId
+        || record.threadChannelId !== input.threadChannelId
+        || record.planHash !== input.planHash
+        || record.approvalTaskId !== input.approvalTaskId
+        || record.cleanupId !== (input.cleanupId ?? null)
+      ) throw new Error("Loop thread reconciliation ID was reused for a different plan");
+      return record;
+    }
+    if (activeLoopThreadReconciliationForGroupExists(db, key.botUid, key.groupId)) {
+      throw new Error("another Loop thread reconciliation is still active in this group");
+    }
+    const binding = loopBindingRow(db, key.botUid, key.groupId);
+    const routeRow = loopTaskRouteRow(db, key);
+    const route = routeRow === undefined ? null : loopTaskRouteFromRow(routeRow);
+    const creationRow = loopThreadCreationRow(db, key);
+    if (
+      binding === undefined
+      || asString(binding.workspace_id) !== key.workspaceId
+      || asNumber(binding.version) !== input.bindingVersion
+      || (route?.version ?? 0) !== input.routeVersion
+      || (route?.threadChannelId ?? null) !== input.routeThreadChannelId
+      || creationRow === undefined
+    ) throw new Error("Loop task binding or route changed before reconciliation preview");
+    const creation = loopThreadCreationFromRow(creationRow);
+    if (
+      creation.operationId !== input.operationId
+      || creation.state !== "allocated"
+      || creation.threadChannelId !== input.threadChannelId
+    ) throw new Error("only the exact allocated Loop thread attempt can be reconciled");
+    if (query(db,
+      `SELECT 1 FROM loop_task_routes
+       WHERE bot_uid = ? AND group_id = ? AND thread_channel_id = ? LIMIT 1`,
+      [key.botUid, key.groupId, input.threadChannelId],
+    ).length > 0) {
+      throw new Error("Loop thread target acquired a task route before reconciliation preview");
+    }
+    if (input.remoteDeleteState === "confirmed") {
+      if (input.cleanupId === undefined) {
+        throw new Error("confirmed remote deletion requires an exact cleanup record");
+      }
+      const cleanup = query(db,
+        "SELECT channel_id, phase FROM thread_workspace_cleanups WHERE bot_uid = ? AND id = ?",
+        [key.botUid, input.cleanupId],
+      )[0];
+      if (
+        cleanup === undefined
+        || asString(cleanup.channel_id) !== input.threadChannelId
+        || !["cleaning", "settled"].includes(asString(cleanup.phase))
+      ) throw new Error("remote deletion has no exact persisted cleanup evidence");
+    }
+    const now = Date.now();
+    run(db,
+      `INSERT INTO loop_thread_reconciliations(
+         id, bot_uid, group_id, workspace_id, task_id, approval_task_id,
+         operation_id, thread_channel_id, creation_binding_version, creation_route_version,
+         binding_version, route_version, route_thread_channel_id, plan_json, plan_hash,
+         approval_source_id, approval_question, cleanup_id, state, remote_delete_state, cleanup_state,
+         version, created_at, updated_at
+       ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'previewed', ?, 'pending', 1, ?, ?)`,
+      [
+        id,
+        key.botUid,
+        key.groupId,
+        key.workspaceId,
+        key.taskId,
+        input.approvalTaskId,
+        input.operationId,
+        input.threadChannelId,
+        creation.bindingVersion,
+        creation.routeVersion,
+        input.bindingVersion,
+        input.routeVersion,
+        input.routeThreadChannelId,
+        input.planJson,
+        input.planHash,
+        input.approvalSourceId,
+        input.approvalQuestion,
+        input.cleanupId ?? null,
+        input.remoteDeleteState,
+        now,
+        now,
+      ],
+    );
+    const row = loopThreadReconciliationRow(db, key.botUid, id);
+    if (row === undefined) throw new Error("Loop thread reconciliation disappeared after preview");
+    return loopThreadReconciliationFromRow(row);
+  });
+}
+
+export function attachLoopThreadReconciliationQuestion(
+  db: Database,
+  botUid: string,
+  id: string,
+  questionId: string,
+): boolean {
+  if (!botUid || !id || !questionId) return false;
+  return transaction(db, () => run(db,
+    `UPDATE loop_thread_reconciliations
+     SET question_id = ?, version = version + 1, updated_at = ?
+     WHERE bot_uid = ? AND id = ? AND state = 'previewed'
+       AND question_id IS NULL`,
+    [questionId, Date.now(), botUid, id],
+  ).changes === 1);
+}
+
+export function authorizeLoopThreadReconciliation(
+  db: Database,
+  botUid: string,
+  id: string,
+  questionId: string,
+): LoopThreadReconciliationRecord | null {
+  if (!botUid || !id || !questionId) return null;
+  return transaction(db, () => {
+    const row = loopThreadReconciliationRow(db, botUid, id);
+    if (row === undefined) return null;
+    const record = loopThreadReconciliationFromRow(row);
+    if (record.state === "authorized" && record.questionId === questionId) return record;
+    if (record.state !== "previewed" || record.questionId !== questionId) return null;
+    const question = getQuestion(db, questionId);
+    const ownerId = reconciliationAnsweredByOwner(db, record, questionId);
+    if (question === null || ownerId === null) return null;
+    if (!reconciliationSnapshotMatches(db, record)) {
+      run(db,
+        `UPDATE loop_thread_reconciliations SET state = 'stale', error = ?,
+           version = version + 1, updated_at = ?
+         WHERE bot_uid = ? AND id = ? AND state = 'previewed' AND version = ?`,
+        ["binding, route, or allocated operation changed before approval", Date.now(), botUid, id, record.version],
+      );
+      return null;
+    }
+    if (question.answer === "2") {
+      run(db,
+        `UPDATE loop_thread_reconciliations SET state = 'denied', authorized_by = ?,
+           version = version + 1, updated_at = ?
+         WHERE bot_uid = ? AND id = ? AND state = 'previewed' AND version = ?`,
+        [ownerId, Date.now(), botUid, id, record.version],
+      );
+      return null;
+    }
+    if (question.answer !== "1") return null;
+    const updated = run(db,
+      `UPDATE loop_thread_reconciliations SET state = 'authorized', authorized_by = ?,
+         version = version + 1, updated_at = ?
+       WHERE bot_uid = ? AND id = ? AND state = 'previewed' AND question_id = ? AND version = ?`,
+      [ownerId, Date.now(), botUid, id, questionId, record.version],
+    );
+    if (updated.changes !== 1) return null;
+    const saved = loopThreadReconciliationRow(db, botUid, id);
+    return saved === undefined ? null : loopThreadReconciliationFromRow(saved);
+  });
+}
+
+function reconciliationAnsweredByOwner(
+  db: Database,
+  record: LoopThreadReconciliationRecord,
+  questionId: string,
+): string | null {
+  if (record.questionId !== questionId) return null;
+  const question = getQuestion(db, questionId);
+  const ownerId = getOwnerId(db, record.botUid);
+  if (
+    question === null
+    || ownerId === null
+    || question.state !== "answered"
+    || question.botUid !== record.botUid
+    || question.taskId !== record.approvalTaskId
+    || question.channelType !== 2
+    || question.channelId !== record.groupId
+    || question.answeredBy !== ownerId
+    || (question.answer !== "1" && question.answer !== "2")
+  ) return null;
+  let payload: Record<string, unknown>;
+  try {
+    payload = JSON.parse(question.payload) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  const options = payload.options;
+  if (
+    payload.sourceId !== record.approvalSourceId
+    || payload.question !== record.approvalQuestion
+    || payload.multi !== false
+    || payload.allowFreeText !== false
+    || !Array.isArray(options)
+    || options.length !== 2
+    || !options.every((option) => option !== null && typeof option === "object" && !Array.isArray(option))
+    || (options[0] as Record<string, unknown>).id !== "1"
+    || (options[0] as Record<string, unknown>).label !== LOOP_THREAD_RECONCILIATION_APPROVE_LABEL
+    || (options[1] as Record<string, unknown>).id !== "2"
+    || (options[1] as Record<string, unknown>).label !== LOOP_THREAD_RECONCILIATION_REJECT_LABEL
+  ) return null;
+  return ownerId;
+}
+
+export function claimLoopThreadReconciliation(
+  db: Database,
+  botUid: string,
+  id: string,
+  questionId: string,
+): LoopThreadReconciliationRecord | null {
+  if (!botUid || !id || !questionId) return null;
+  return transaction(db, () => {
+    const row = loopThreadReconciliationRow(db, botUid, id);
+    if (row === undefined) return null;
+    const record = loopThreadReconciliationFromRow(row);
+    if (record.state !== "authorized" || record.questionId !== questionId) return null;
+    const ownerId = reconciliationAnsweredByOwner(db, record, questionId);
+    if (ownerId === null || record.authorizedBy !== ownerId) return null;
+    if (!reconciliationSnapshotMatches(db, record)) {
+      run(db,
+        `UPDATE loop_thread_reconciliations SET state = 'stale', error = ?,
+           version = version + 1, updated_at = ?
+         WHERE bot_uid = ? AND id = ? AND state = 'authorized' AND version = ?`,
+        ["binding, route, or allocated operation changed before execution", Date.now(), botUid, id, record.version],
+      );
+      return null;
+    }
+    if (activeLoopThreadReconciliationForGroupExists(db, record.botUid, record.groupId)) return null;
+    const updated = run(db,
+      `UPDATE loop_thread_reconciliations SET state = 'executing',
+         version = version + 1, updated_at = ?
+       WHERE bot_uid = ? AND id = ? AND state = 'authorized' AND question_id = ?
+         AND authorized_by = ? AND version = ?`,
+      [Date.now(), botUid, id, questionId, ownerId, record.version],
+    );
+    if (updated.changes !== 1) return null;
+    const saved = loopThreadReconciliationRow(db, botUid, id);
+    return saved === undefined ? null : loopThreadReconciliationFromRow(saved);
+  });
+}
+
+export function recordLoopThreadReconciliationCleanupId(
+  db: Database,
+  botUid: string,
+  id: string,
+  cleanupId: string,
+): boolean {
+  if (!botUid || !id || !cleanupId) return false;
+  return transaction(db, () => {
+    const row = loopThreadReconciliationRow(db, botUid, id);
+    if (row === undefined) return false;
+    const record = loopThreadReconciliationFromRow(row);
+    if (record.state !== "executing") return false;
+    if (record.cleanupId !== null) return record.cleanupId === cleanupId;
+    return run(db,
+      `UPDATE loop_thread_reconciliations SET cleanup_id = ?, version = version + 1, updated_at = ?
+       WHERE bot_uid = ? AND id = ? AND state = 'executing' AND cleanup_id IS NULL AND version = ?`,
+      [cleanupId, Date.now(), botUid, id, record.version],
+    ).changes === 1;
+  });
+}
+
+export function markLoopThreadReconciliationRemoteDeleteIntent(
+  db: Database,
+  botUid: string,
+  id: string,
+): boolean {
+  return transaction(db, () => {
+    const row = loopThreadReconciliationRow(db, botUid, id);
+    if (row === undefined) return false;
+    const record = loopThreadReconciliationFromRow(row);
+    if (record.state !== "executing") return false;
+    if (record.remoteDeleteState === "intent") return true;
+    if (record.remoteDeleteState !== "pending") return false;
+    return run(db,
+      `UPDATE loop_thread_reconciliations SET remote_delete_state = 'intent',
+         version = version + 1, updated_at = ?
+       WHERE bot_uid = ? AND id = ? AND state = 'executing'
+         AND remote_delete_state = 'pending' AND version = ?`,
+      [Date.now(), botUid, id, record.version],
+    ).changes === 1;
+  });
+}
+
+export function confirmLoopThreadReconciliationRemoteDeleted(
+  db: Database,
+  botUid: string,
+  id: string,
+  cleanupId: string,
+): boolean {
+  return transaction(db, () => {
+    const row = loopThreadReconciliationRow(db, botUid, id);
+    if (row === undefined) return false;
+    const record = loopThreadReconciliationFromRow(row);
+    if (record.state !== "executing" || record.cleanupId !== cleanupId) return false;
+    if (record.remoteDeleteState === "confirmed") return true;
+    if (record.remoteDeleteState !== "intent") return false;
+    const cleanup = query(db,
+      `SELECT channel_id, phase FROM thread_workspace_cleanups WHERE bot_uid = ? AND id = ?`,
+      [botUid, cleanupId],
+    )[0];
+    if (
+      cleanup === undefined
+      || asString(cleanup.channel_id) !== record.threadChannelId
+    ) return false;
+    return run(db,
+      `UPDATE loop_thread_reconciliations SET remote_delete_state = 'confirmed',
+         version = version + 1, updated_at = ?
+       WHERE bot_uid = ? AND id = ? AND state = 'executing' AND remote_delete_state = 'intent'
+         AND cleanup_id = ? AND version = ?`,
+      [Date.now(), botUid, id, cleanupId, record.version],
+    ).changes === 1;
+  });
+}
+
+export function markLoopThreadReconciliationRemoteDeleteUnknown(
+  db: Database,
+  botUid: string,
+  id: string,
+  error: string,
+): boolean {
+  return transaction(db, () => {
+    const row = loopThreadReconciliationRow(db, botUid, id);
+    if (row === undefined) return false;
+    const record = loopThreadReconciliationFromRow(row);
+    if (record.state !== "executing") return false;
+    return run(db,
+      `UPDATE loop_thread_reconciliations SET state = 'unknown', remote_delete_state = 'unknown',
+         error = ?, version = version + 1, updated_at = ?
+       WHERE bot_uid = ? AND id = ? AND state = 'executing' AND version = ?`,
+      [error, Date.now(), botUid, id, record.version],
+    ).changes === 1;
+  });
+}
+
+export function recordLoopThreadReconciliationCleanupState(
+  db: Database,
+  botUid: string,
+  id: string,
+  state: LoopThreadReconciliationCleanupState,
+  error: string | null = null,
+): boolean {
+  return transaction(db, () => {
+    const row = loopThreadReconciliationRow(db, botUid, id);
+    if (row === undefined) return false;
+    const record = loopThreadReconciliationFromRow(row);
+    if (record.state !== "executing") return false;
+    const allowed: Readonly<Record<LoopThreadReconciliationCleanupState, readonly string[]>> = {
+      pending: ["running", "blocked", "unknown"],
+      running: ["complete", "blocked", "unknown"],
+      complete: [],
+      blocked: [],
+      unknown: [],
+    };
+    if (record.cleanupState === state) return record.error === error;
+    if (!allowed[record.cleanupState].includes(state)) return false;
+    const nextReconciliationState = state === "unknown" ? "unknown" : "executing";
+    return run(db,
+      `UPDATE loop_thread_reconciliations SET cleanup_state = ?, state = ?, error = ?,
+         version = version + 1, updated_at = ?
+       WHERE bot_uid = ? AND id = ? AND state = 'executing' AND version = ?`,
+      [state, nextReconciliationState, error, Date.now(), botUid, id, record.version],
+    ).changes === 1;
+  });
+}
+
+export function recordLoopThreadReconciliationProcess(
+  db: Database,
+  botUid: string,
+  id: string,
+  processKey: string,
+  evidence: LoopThreadReconciliationProcessEvidence,
+): boolean {
+  if (!processKey) return false;
+  return transaction(db, () => {
+    const row = loopThreadReconciliationRow(db, botUid, id);
+    if (row === undefined) return false;
+    const record = loopThreadReconciliationFromRow(row);
+    if (record.state !== "executing" || record.cleanupState !== "running") return false;
+    const previous = record.cleanupProcesses[processKey];
+    assertReconciliationProcessTransition(previous, evidence);
+    if (previous !== undefined && JSON.stringify(previous) === JSON.stringify(evidence)) return true;
+    const processes = { ...record.cleanupProcesses, [processKey]: evidence };
+    return run(db,
+      `UPDATE loop_thread_reconciliations SET cleanup_processes_json = ?,
+         version = version + 1, updated_at = ?
+       WHERE bot_uid = ? AND id = ? AND state = 'executing' AND cleanup_state = 'running'
+         AND version = ?`,
+      [JSON.stringify(processes), Date.now(), botUid, id, record.version],
+    ).changes === 1;
+  });
+}
+
+export function blockLoopThreadReconciliation(
+  db: Database,
+  botUid: string,
+  id: string,
+  error: string,
+): boolean {
+  return transaction(db, () => {
+    const row = loopThreadReconciliationRow(db, botUid, id);
+    if (row === undefined) return false;
+    const record = loopThreadReconciliationFromRow(row);
+    if (record.state !== "executing") return false;
+    return run(db,
+      `UPDATE loop_thread_reconciliations SET state = 'blocked', cleanup_state = 'blocked',
+         error = ?, version = version + 1, updated_at = ?
+       WHERE bot_uid = ? AND id = ? AND state = 'executing' AND version = ?`,
+      [error, Date.now(), botUid, id, record.version],
+    ).changes === 1;
+  });
+}
+
+export function markLoopThreadReconciliationUnknown(
+  db: Database,
+  botUid: string,
+  id: string,
+  error: string,
+): boolean {
+  return transaction(db, () => {
+    const row = loopThreadReconciliationRow(db, botUid, id);
+    if (row === undefined) return false;
+    const record = loopThreadReconciliationFromRow(row);
+    if (record.state === "unknown") return true;
+    if (record.state !== "executing") return false;
+    return run(db,
+      `UPDATE loop_thread_reconciliations SET state = 'unknown', cleanup_state = 'unknown',
+         error = ?, version = version + 1, updated_at = ?
+       WHERE bot_uid = ? AND id = ? AND state = 'executing' AND version = ?`,
+      [error, Date.now(), botUid, id, record.version],
+    ).changes === 1;
+  });
+}
+
+export function settleLoopThreadReconciliation(
+  db: Database,
+  botUid: string,
+  id: string,
+): boolean {
+  return transaction(db, () => {
+    const row = loopThreadReconciliationRow(db, botUid, id);
+    if (row === undefined) return false;
+    const record = loopThreadReconciliationFromRow(row);
+    if (record.state === "settled") return true;
+    if (
+      record.state !== "executing"
+      || record.remoteDeleteState !== "confirmed"
+      || record.cleanupState !== "complete"
+      || !reconciliationProcessesSettled(record)
+      || !cleanupOwnershipIsEmpty(db, record)
+      || !reconciliationSnapshotMatches(db, record)
+    ) return false;
+    const creationRow = loopThreadCreationRow(db, record);
+    if (creationRow === undefined) return false;
+    const creation = loopThreadCreationFromRow(creationRow);
+    if (creation.operationId !== record.operationId || creation.state !== "allocated") return false;
+    archiveLoopThreadCreation(db, creationRow, { state: "superseded" });
+    const retired = run(db,
+      `DELETE FROM loop_thread_creations
+       WHERE bot_uid = ? AND group_id = ? AND workspace_id = ? AND task_id = ?
+         AND operation_id = ? AND binding_version = ? AND route_version = ?
+         AND state = 'allocated' AND thread_channel_id = ?`,
+      [
+        record.botUid, record.groupId, record.workspaceId, record.taskId,
+        record.operationId, record.creationBindingVersion, record.creationRouteVersion,
+        record.threadChannelId,
+      ],
+    );
+    if (retired.changes !== 1) throw new Error("Loop thread creation changed before reconciliation retirement");
+    const settled = run(db,
+      `UPDATE loop_thread_reconciliations SET state = 'settled', result_json = ?,
+         version = version + 1, updated_at = ?
+       WHERE bot_uid = ? AND id = ? AND state = 'executing' AND version = ?`,
+      [
+        JSON.stringify({ operationId: record.operationId, threadChannelId: record.threadChannelId, retired: true }),
+        Date.now(),
+        botUid,
+        id,
+        record.version,
+      ],
+    );
+    if (settled.changes !== 1) throw new Error("Loop thread reconciliation changed before settlement");
+    return true;
+  });
+}
+
 
 function assertLoopTaskKey(key: LoopTaskKey): void {
   if (!key.botUid || !key.groupId || !key.workspaceId || !key.taskId) {
@@ -292,6 +1073,9 @@ export function bindLoopWorkspace(
   if (!botUid || !groupId || !workspace.workspaceId) throw new Error("Loop workspace binding identity is invalid");
   const uniqueTasks = deduplicateTasks(tasks);
   return transaction(db, () => {
+    if (activeLoopThreadReconciliationForGroupExists(db, botUid, groupId)) {
+      throw new Error("Loop workspace binding is locked by an active thread reconciliation");
+    }
     run(db,
       `INSERT INTO loop_workspace_slugs(bot_uid, group_id, workspace_id, workspace_slug) VALUES(?, ?, ?, ?)
        ON CONFLICT(bot_uid, group_id, workspace_id) DO UPDATE SET workspace_slug = excluded.workspace_slug`,
@@ -714,6 +1498,12 @@ export function bindLoopTask(db: Database, key: LoopTaskKey, threadChannelId: st
   assertLoopTaskKey(key);
   if (!threadChannelId) throw new Error("Loop thread target is required");
   return transaction(db, () => {
+    if (activeLoopThreadReconciliationExists(db, key)) {
+      throw new Error("Loop task route is locked by an active thread reconciliation");
+    }
+    if (activeLoopThreadReconciliationForThreadExists(db, key.botUid, key.groupId, threadChannelId)) {
+      throw new Error("Loop task target is locked by an active thread reconciliation");
+    }
     const binding = loopBindingRow(db, key.botUid, key.groupId);
     if (!binding || asString(binding.workspace_id) !== key.workspaceId) {
       throw new Error("Loop task workspace is not the current group binding");
@@ -759,6 +1549,9 @@ export function reserveLoopThreadCreation(db: Database, key: LoopTaskKey, operat
   assertLoopTaskKey(key);
   if (!operationId) throw new Error("Loop thread creation operation ID is required");
   return transaction(db, () => {
+    if (activeLoopThreadReconciliationExists(db, key)) {
+      throw new Error("Loop thread creation is locked by an active reconciliation");
+    }
     const existingRow = loopThreadCreationRow(db, key);
     const existing = existingRow ? loopThreadCreationFromRow(existingRow) : null;
     if (existing !== null && existing.state !== "unknown") return existing;
@@ -838,6 +1631,9 @@ export function recordLoopThreadAllocated(db: Database, key: LoopTaskKey, operat
   assertLoopTaskKey(key);
   if (!operationId || !threadChannelId) throw new Error("Loop thread allocation identity is invalid");
   transaction(db, () => {
+    if (activeLoopThreadReconciliationExists(db, key)) {
+      throw new Error("Loop thread allocation is locked by an active reconciliation");
+    }
     const row = loopThreadCreationRow(db, key);
     if (!row || asString(row.operation_id) !== operationId) {
       throw new Error("Loop thread creation reservation does not match allocation");
@@ -859,6 +1655,7 @@ export function completeLoopThreadCreation(db: Database, key: LoopTaskKey, opera
   assertLoopTaskKey(key);
   if (!operationId) return false;
   return transaction(db, () => {
+    if (activeLoopThreadReconciliationExists(db, key)) return false;
     const row = loopThreadCreationRow(db, key);
     if (!row || asString(row.operation_id) !== operationId) return false;
     const creation = loopThreadCreationFromRow(row);
@@ -921,6 +1718,7 @@ export function markLoopThreadCreationUnknown(db: Database, key: LoopTaskKey, op
   assertLoopTaskKey(key);
   if (!operationId) throw new Error("Loop thread creation operation ID is required");
   transaction(db, () => {
+    if (activeLoopThreadReconciliationExists(db, key)) return;
     const row = loopThreadCreationRow(db, key);
     if (!row || asString(row.operation_id) !== operationId) {
       throw new Error("Loop thread creation reservation does not match failure");
@@ -940,13 +1738,16 @@ export function releaseLoopThreadCreation(
 ): boolean {
   assertLoopTaskKey(key);
   if (!operationId) return false;
-  return transaction(db, () => run(
-    db,
-    `DELETE FROM loop_thread_creations
-     WHERE bot_uid = ? AND group_id = ? AND workspace_id = ? AND task_id = ?
-       AND operation_id = ? AND state = 'reserved' AND thread_channel_id IS NULL`,
-    [...loopTaskKeyValues(key), operationId],
-  ).changes === 1);
+  return transaction(db, () => {
+    if (activeLoopThreadReconciliationExists(db, key)) return false;
+    return run(
+      db,
+      `DELETE FROM loop_thread_creations
+       WHERE bot_uid = ? AND group_id = ? AND workspace_id = ? AND task_id = ?
+         AND operation_id = ? AND state = 'reserved' AND thread_channel_id IS NULL`,
+      [...loopTaskKeyValues(key), operationId],
+    ).changes === 1;
+  });
 }
 
 export function listLoopThreadCreations(db: Database, botUid: string): LoopThreadCreation[] {

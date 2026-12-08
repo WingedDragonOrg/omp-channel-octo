@@ -224,7 +224,7 @@ export async function cleanupOwnedThreadWorkspace(
         }
       };
       try {
-        const lifecycle = options.lifecycle === undefined || !deleteBranch
+        const lifecycle = options.lifecycle === undefined
           ? undefined
           : (step: WorktreeRemovalStep) => options.lifecycle!(project, step);
         const onPlanned = deleteBranch
@@ -252,8 +252,8 @@ export async function cleanupOwnedThreadWorkspace(
         const request = {
           path,
           repo: project.repo,
-          force,
           branch: registeredBranch,
+          force,
           ...(deleteBranch
             ? {
                 deleteBranch: true,
@@ -261,9 +261,9 @@ export async function cleanupOwnedThreadWorkspace(
                 ...(project.removal === undefined ? {} : { expectedPlan: project.removal }),
                 ...(onPlanned === undefined ? {} : { onPlanned }),
                 ...(onProgress === undefined ? {} : { onProgress }),
-                ...(lifecycle === undefined ? {} : { lifecycle }),
               }
-            : {}),
+            : { deleteBranch: false }),
+          ...(lifecycle === undefined ? {} : { lifecycle }),
         };
         const outcome = await worktrees.remove(request, signal);
         const planBeforeFinalize = reportedPlan;

@@ -14,6 +14,13 @@ import type { SessionContextSnapshotRecord, TanOperation, ReferenceHistoryEntry,
 export type { OutboxInsert, TanOperation, ReferenceHistoryEntry, ReferenceHistorySnapshot } from "./store-records.ts";
 export type { ThreadWorkspaceCleanupInput, ThreadWorkspaceCleanupPhase, ThreadWorkspaceCleanupRecord } from "./store-records.ts";
 export type { TaskSettlementEvidence, TaskSettlementHostCallReceiptRecord, TaskSettlementReceiptRecord, TaskSettlementReceiptSettledBy } from "./store-records.ts";
+import type { ThreadWorkspaceProjectRecord } from "./store-records.ts";
+import type {
+  LoopThreadReconciliationCleanupState,
+  LoopThreadReconciliationInput,
+  LoopThreadReconciliationProcessEvidence,
+  LoopThreadReconciliationRecord,
+} from "./store-loop.ts";
 import type {
   TaskSessionHoldRecord,
   TaskSettlementEvidence,
@@ -61,7 +68,7 @@ import { advanceHistoryLedger, clearContextLedger, commitContextInjection, commi
 import { acknowledgeTextOutbox, beginTextCreate, bindTextOutbox, commitTextStream, countPendingOutbox, countUnknownOutbox, enqueueOutbox, failTextOutbox, getBotEventCursor, getLatestFinalAssistantText, getOutbox, listPendingOutbox, listPendingOutboxTargets, listTextStream, markOutboxDead, markOutboxFailure, markOutboxSent, setBotEventCursor, updateTextOutbox } from "./store-outbox.ts";
 import { answerClosedQuestion, answerQuestion, answerQuestions, cancelQuestion, cancelQuestions, cancelTaskQuestions, createQuestion, getQuestion, listPendingQuestions, listQuestionsByCard, listTaskQuestions, markQuestionsSettled, pendingQuestionIds, reserveQuestionCardSeq, setQuestionCard, setQuestionsCard, updateQuestionPayloads } from "./store-questions.ts";
 import { acceptChatGrantOperation, getChatGrantOperation, getChatGrantOperationByEvent, listPendingChatGrantOperations, markChatGrantConfigMirror, markChatGrantResultDelivered, nextChatGrantCardEditSeq } from "./store-grants.ts";
-import { acceptThreadWorkspaceOperation, addThreadWorkspaceIntentChannel, commitThreadWorkspaceBatch, completeThreadCreatorIntent, completeThreadWorkspaceIntent, failThreadWorkspaceIntent, finishThreadWorkspaceCleanup, finishThreadWorkspaceOperation, getLatestThreadWorkspaceOperation, getThreadWorkspace, getThreadWorkspaceCleanup, getThreadWorkspaceIntent, getThreadWorkspaceOperation, isThreadWorkspaceCleanupBlocked, isThreadWorkspaceIntentBlocked, isThreadWorkspaceOperationBlocked, isWorkspaceDirectoryOwned, listThreadWorkspaceIntents, listThreadWorkspaceOperations, listThreadWorkspaces, listWorkspaceCwds, markThreadWorkspaceCleanupDeleted, markThreadWorkspaceCleanupUnknown, recoverThreadWorkspaceCleanups, releaseThreadWorkspaceCleanup, requestThreadWorkspaceOperationCancellation, reserveThreadWorkspaceCleanup, saveThreadWorkspace, saveThreadWorkspaceIntent, saveThreadWorkspaceWithOutbox, saveThreadWorkspaces, updateThreadWorkspaceOperation, workspaceDirectories } from "./store-workspaces.ts";
+import { acceptThreadWorkspaceOperation, addThreadWorkspaceIntentChannel, commitThreadWorkspaceBatch, completeThreadCreatorIntent, completeThreadWorkspaceIntent, failThreadWorkspaceIntent, finishThreadWorkspaceCleanup, finishThreadWorkspaceOperation, getLatestThreadWorkspaceOperation, getThreadWorkspace, getThreadWorkspaceCleanup, getThreadWorkspaceIntent, getThreadWorkspaceOperation, isThreadWorkspaceCleanupBlocked, isThreadWorkspaceIntentBlocked, isThreadWorkspaceOperationBlocked, isWorkspaceDirectoryOwned, listThreadWorkspaceCleanups, listThreadWorkspaceIntents, listThreadWorkspaceOperations, listThreadWorkspaces, listWorkspaceCwds, markThreadWorkspaceCleanupDeleted, markThreadWorkspaceCleanupUnknown, recoverThreadWorkspaceCleanups, releaseThreadWorkspaceCleanup, requestThreadWorkspaceOperationCancellation, reserveThreadWorkspaceCleanup, saveThreadWorkspace, saveThreadWorkspaceIntent, saveThreadWorkspaceWithOutbox, saveThreadWorkspaces, updateThreadWorkspaceOperation, updateThreadWorkspaceProjectIfMatches, workspaceDirectories } from "./store-workspaces.ts";
 import { completeThreadFork, getThreadFork, getThreadForkByTarget, listThreadForks, saveThreadFork } from "./store-forks.ts";
 import { advanceThreadArchiveGeneration, beginThreadMerge, claimThreadTaskDispatchIntent, claimThreadMergeDispatchIntent, ensureThreadListen, getThreadArchiveGeneration, getThreadListen, getThreadMergeEvent, getThreadTaskEvent, isThreadMergeEventPending, isThreadTaskEventPending, listPendingThreadMergeEvents, listPendingThreadTaskEvents, listThreadMergeEvents, listThreadTaskEvents, markThreadMergeEventDelivered, markThreadTaskEventDelivered, recordCreatedThreadListen, saveThreadMergeEvent, saveThreadTaskEvent, setThreadListen } from "./store-thread-listen.ts";
 import { addThreadReferences, captureReferenceHistorySnapshot as captureHistorySnapshot, deleteThreadReferences, getThreadReferences, isThreadReferencesDeleted, listReferenceHistory as readReferenceHistory } from "./store-references.ts";
@@ -93,7 +100,7 @@ import type {
   ScheduleStatus,
 } from "../scheduler/types.ts";
 import type { ThreadReference, ThreadReferences } from "../references/types.ts";
-import { bindLoopTask, bindLoopWorkspace, claimLoopInputIntent, commitLoopScan, completeLoopThreadCreation, getLoopBinding, getLoopInput, getLoopTaskRoute, getLoopTaskSummary as readLoopTaskSummary, getLoopThreadCreation, isLoopInputObserved, listLoopBindings, listLoopInputs, listLoopThreadCreationAttempts, listLoopThreadCreations, listLoopThreadTasks, markLoopInputDelivered, markLoopInputFault, markLoopInputPending, markLoopInputSuperseded, markLoopInputUnknown, markLoopThreadCreationUnknown, prepareLoopInput, recordLoopThreadAllocated, releaseLoopThreadCreation, reserveLoopThreadCreation } from "./store-loop.ts";
+import { attachLoopThreadReconciliationQuestion, authorizeLoopThreadReconciliation, bindLoopTask, bindLoopWorkspace, blockLoopThreadReconciliation, claimLoopInputIntent, claimLoopThreadReconciliation, commitLoopScan, completeLoopThreadCreation, confirmLoopThreadReconciliationRemoteDeleted, createLoopThreadReconciliation, getLoopBinding, getLoopInput, getLoopTaskRoute, getLoopTaskSummary as readLoopTaskSummary, getLoopThreadCreation, getLoopThreadReconciliation, isLoopInputObserved, isLoopThreadReconciliationActive, isLoopThreadReconciliationActiveForThread, listLoopBindings, listLoopInputs, listLoopThreadCreationAttempts, listLoopThreadCreations, listLoopThreadReconciliations, listLoopThreadTasks, markLoopInputDelivered, markLoopInputFault, markLoopInputPending, markLoopInputSuperseded, markLoopInputUnknown, markLoopThreadCreationUnknown, markLoopThreadReconciliationRemoteDeleteIntent, markLoopThreadReconciliationRemoteDeleteUnknown, markLoopThreadReconciliationUnknown, prepareLoopInput, recordLoopThreadAllocated, recordLoopThreadReconciliationCleanupId, recordLoopThreadReconciliationCleanupState, recordLoopThreadReconciliationProcess, releaseLoopThreadCreation, reserveLoopThreadCreation, settleLoopThreadReconciliation } from "./store-loop.ts";
 import { clearLoopTaskRouteEnding, clearPendingLoopThreadRoutesEnding, getLoopTaskRouteEnding, listLoopTaskRouteEndings, markLoopThreadRoutesEnding } from "./store-loop-endings.ts";
 import { acceptTanOperation, acceptTanTask, cancelTanOperation, finishTanOperation, finishTanOperationWithOutbox, getTanOperation, listCancelledTanOperations, listPendingTanOperations, reclaimTanCommand } from "./store-tan.ts";
 import { acceptReviewJob, bindReviewSession, getActiveReviewJob, getReviewJob, listRecoverableReviewJobs, listTerminalReviewJobs, markReviewCompleted, markReviewDispatchStarted, markReviewFailed, markReviewPromptAccepted, markReviewStarted, markReviewStopped, persistReviewRecoveryNotices, prepareReviewJobsForRestart, releaseOrphanedReviewClaims, requestReviewStop, requestReviewStopForClaim } from "./store-reviews.ts";
@@ -262,6 +269,14 @@ export class ChannelStore {
     saveThreadWorkspace(this.db, record);
   }
 
+  updateThreadWorkspaceProjectIfMatches(
+    expected: ThreadWorkspaceRecord,
+    projectName: string,
+    changes: Partial<Pick<ThreadWorkspaceProjectRecord, "createProcess" | "error" | "syncState">>,
+  ): ThreadWorkspaceRecord | null {
+    return updateThreadWorkspaceProjectIfMatches(this.db, expected, projectName, changes);
+  }
+
   saveThreadWorkspaces(records: readonly ThreadWorkspaceRecord[]): void {
     saveThreadWorkspaces(this.db, records);
   }
@@ -311,6 +326,10 @@ export class ChannelStore {
 
   getThreadWorkspaceCleanup(botUid: string, id: string): ThreadWorkspaceCleanupRecord | null {
     return getThreadWorkspaceCleanup(this.db, botUid, id);
+  }
+
+  listThreadWorkspaceCleanups(botUid: string): ThreadWorkspaceCleanupRecord[] {
+    return listThreadWorkspaceCleanups(this.db, botUid);
   }
 
   recoverThreadWorkspaceCleanups(botUid: string): ThreadWorkspaceCleanupRecord[] {
@@ -2064,6 +2083,92 @@ export class ChannelStore {
   }
   listLoopThreadCreationAttempts(key: LoopTaskKey): LoopThreadCreationAttempt[] {
     return listLoopThreadCreationAttempts(this.db, key);
+  }
+
+  getLoopThreadReconciliation(botUid: string, id: string): LoopThreadReconciliationRecord | null {
+    return getLoopThreadReconciliation(this.db, botUid, id);
+  }
+
+  listLoopThreadReconciliations(key: LoopTaskKey): LoopThreadReconciliationRecord[] {
+    return listLoopThreadReconciliations(this.db, key);
+  }
+
+  isLoopThreadReconciliationActive(key: LoopTaskKey): boolean {
+    return isLoopThreadReconciliationActive(this.db, key);
+  }
+
+  isLoopThreadReconciliationActiveForThread(botUid: string, groupId: string, threadChannelId: string): boolean {
+    return isLoopThreadReconciliationActiveForThread(this.db, botUid, groupId, threadChannelId);
+  }
+
+  createLoopThreadReconciliation(input: LoopThreadReconciliationInput): LoopThreadReconciliationRecord {
+    return createLoopThreadReconciliation(this.db, input);
+  }
+
+  attachLoopThreadReconciliationQuestion(botUid: string, id: string, questionId: string): boolean {
+    return attachLoopThreadReconciliationQuestion(this.db, botUid, id, questionId);
+  }
+
+  authorizeLoopThreadReconciliation(
+    botUid: string,
+    id: string,
+    questionId: string,
+  ): LoopThreadReconciliationRecord | null {
+    return authorizeLoopThreadReconciliation(this.db, botUid, id, questionId);
+  }
+
+  claimLoopThreadReconciliation(
+    botUid: string,
+    id: string,
+    questionId: string,
+  ): LoopThreadReconciliationRecord | null {
+    return claimLoopThreadReconciliation(this.db, botUid, id, questionId);
+  }
+
+  recordLoopThreadReconciliationCleanupId(botUid: string, id: string, cleanupId: string): boolean {
+    return recordLoopThreadReconciliationCleanupId(this.db, botUid, id, cleanupId);
+  }
+
+  markLoopThreadReconciliationRemoteDeleteIntent(botUid: string, id: string): boolean {
+    return markLoopThreadReconciliationRemoteDeleteIntent(this.db, botUid, id);
+  }
+
+  confirmLoopThreadReconciliationRemoteDeleted(botUid: string, id: string, cleanupId: string): boolean {
+    return confirmLoopThreadReconciliationRemoteDeleted(this.db, botUid, id, cleanupId);
+  }
+
+  markLoopThreadReconciliationRemoteDeleteUnknown(botUid: string, id: string, error: string): boolean {
+    return markLoopThreadReconciliationRemoteDeleteUnknown(this.db, botUid, id, error);
+  }
+
+  recordLoopThreadReconciliationCleanupState(
+    botUid: string,
+    id: string,
+    state: LoopThreadReconciliationCleanupState,
+    error: string | null = null,
+  ): boolean {
+    return recordLoopThreadReconciliationCleanupState(this.db, botUid, id, state, error);
+  }
+
+  recordLoopThreadReconciliationProcess(
+    botUid: string,
+    id: string,
+    processKey: string,
+    evidence: LoopThreadReconciliationProcessEvidence,
+  ): boolean {
+    return recordLoopThreadReconciliationProcess(this.db, botUid, id, processKey, evidence);
+  }
+
+  blockLoopThreadReconciliation(botUid: string, id: string, error: string): boolean {
+    return blockLoopThreadReconciliation(this.db, botUid, id, error);
+  }
+
+  markLoopThreadReconciliationUnknown(botUid: string, id: string, error: string): boolean {
+    return markLoopThreadReconciliationUnknown(this.db, botUid, id, error);
+  }
+
+  settleLoopThreadReconciliation(botUid: string, id: string): boolean {
+    return settleLoopThreadReconciliation(this.db, botUid, id);
   }
 
 

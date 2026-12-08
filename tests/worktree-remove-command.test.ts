@@ -277,6 +277,100 @@ test("default removal deletes a merged branch and worktree while preserving main
   });
 });
 
+test("worktree-only removal tracks its guarded process and keeps the branch", async () => {
+  await withRepository(async (root, repo) => {
+    const branch = "kept-feature";
+    const worktree = await addWorktree(repo, root, "kept-worktree", branch);
+    const wt = await writeStub(root, WT_REMOVE_STUB);
+    const port = createWorktreePort({
+      command: "/nonexistent/omp",
+      worktrunkCandidates: [wt],
+    });
+    const lifecycleEvents: string[] = [];
+    const processIdentities: WorktreeMergeProcessIdentity[] = [];
+    const lifecycle = (step: WorktreeRemovalStep): WorktreeRemovalLifecycle => {
+      lifecycleEvents.push(`factory:${step}`);
+      return {
+        beforeSpawn: () => lifecycleEvents.push(`beforeSpawn:${step}`),
+        onSpawn: (identity) => {
+          processIdentities.push(identity);
+          lifecycleEvents.push(`onSpawn:${step}`);
+        },
+        onConfirmedExit: () => lifecycleEvents.push(`onConfirmedExit:${step}`),
+        onNotSpawned: () => lifecycleEvents.push(`onNotSpawned:${step}`),
+        onUnknown: () => lifecycleEvents.push(`onUnknown:${step}`),
+      };
+    };
+
+    const outcome = await port.remove({
+      path: worktree,
+      repo,
+      branch,
+      deleteBranch: false,
+      lifecycle,
+    });
+
+    expect(outcome).toEqual({ kind: "removed", via: "wt", branchOutcome: "kept" });
+    expect(existsSync(worktree)).toBe(false);
+    expect(await hasBranch(repo, branch)).toBe(true);
+    expect(lifecycleEvents).toEqual([
+      "factory:worktree",
+      "beforeSpawn:worktree",
+      "onSpawn:worktree",
+      "onConfirmedExit:worktree",
+    ]);
+    expect(processIdentities).toHaveLength(1);
+    expect(processIdentities[0]).toMatchObject({
+      pid: expect.any(Number),
+      pgid: expect.any(Number),
+      identity: expect.any(String),
+      cwd: worktree,
+    });
+  });
+});
+
+test("worktree-only Git fallback removal tracks its guarded process and keeps the branch", async () => {
+  await withRepository(async (root, repo) => {
+    const branch = "kept-git-fallback-feature";
+    const worktree = await addWorktree(repo, root, "kept-git-fallback-worktree", branch);
+    const port = gitFallbackPort(root);
+    const lifecycleEvents: string[] = [];
+    const processIdentities: WorktreeMergeProcessIdentity[] = [];
+    const lifecycle = (step: WorktreeRemovalStep): WorktreeRemovalLifecycle => {
+      lifecycleEvents.push(`factory:${step}`);
+      return {
+        beforeSpawn: () => lifecycleEvents.push(`beforeSpawn:${step}`),
+        onSpawn: (identity) => {
+          processIdentities.push(identity);
+          lifecycleEvents.push(`onSpawn:${step}`);
+        },
+        onConfirmedExit: () => lifecycleEvents.push(`onConfirmedExit:${step}`),
+        onNotSpawned: () => lifecycleEvents.push(`onNotSpawned:${step}`),
+        onUnknown: () => lifecycleEvents.push(`onUnknown:${step}`),
+      };
+    };
+
+    const outcome = await port.remove({ path: worktree, repo, branch, deleteBranch: false, lifecycle });
+
+    expect(outcome).toEqual({ kind: "removed", via: "git", branchOutcome: null });
+    expect(existsSync(worktree)).toBe(false);
+    expect(await hasBranch(repo, branch)).toBe(true);
+    expect(lifecycleEvents).toEqual([
+      "factory:worktree",
+      "beforeSpawn:worktree",
+      "onSpawn:worktree",
+      "onConfirmedExit:worktree",
+    ]);
+    expect(processIdentities).toHaveLength(1);
+    expect(processIdentities[0]).toMatchObject({
+      pid: expect.any(Number),
+      pgid: expect.any(Number),
+      identity: expect.any(String),
+      cwd: worktree,
+    });
+  });
+});
+
 test("cached remote HEAD identifies the default branch without consulting the current checkout", async () => {
   await withRepository(async (root, repo) => {
     const branch = "remote-default-feature";

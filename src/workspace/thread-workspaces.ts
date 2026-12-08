@@ -6,6 +6,7 @@ import type {
   ChatTarget,
   ThreadListenLevel,
   ThreadSummary,
+  WorkerProcess,
   ThreadWorkspace,
   ThreadWorkspaceRequest,
   WorktreeCreateLifecycle,
@@ -61,7 +62,13 @@ export interface ThreadWorkspaceHost {
     | "saveThreadWorkspaceWithOutbox"
     | "commitThreadWorkspaceBatch"
     | "listThreadWorkspaces"
-  > & Partial<Pick<ChannelStore, "listThreadWorkspaceOperations">>;
+  > & {
+    updateThreadWorkspaceProjectIfMatches(
+      expected: ThreadWorkspaceRecord,
+      projectName: string,
+      changes: Partial<Pick<ThreadWorkspaceProjectRecord, "createProcess" | "error" | "syncState">>,
+    ): ThreadWorkspaceRecord | null;
+  } & Partial<Pick<ChannelStore, "listThreadWorkspaceOperations">>;
   readonly botUid: string;
   readonly flushTarget?: (target: ChatTarget) => Promise<void>;
 }
@@ -189,6 +196,7 @@ function syncNoticeOutbox(
     ? [
       `子区 ${oneLine(thread.shortId, 100)} 的项目 ${oneLine(project.name, 200)} 同步结果未确认。`,
       `候选路径：${oneLine(project.path, 1_000)}`,
+      `原因：${oneLine(project.error ?? "没有额外失败原因记录", 120)}`,
       "请先检查该路径是否为已创建工作区及其当前 Git 提交，再决定如何手动同步。",
     ].join("\n")
     : [
@@ -225,11 +233,22 @@ function syncNoticeOutbox(
   });
 }
 
-/** Recover an interrupted create without guessing whether its Git side effects completed. */
+/** Recover interrupted creates without inventing process identity or worktree outcome. */
 export function recoverPendingWorkspaceSync(store: ChannelStore, botUid: string): void {
   for (const workspace of store.listThreadWorkspaces(botUid)) {
     const pending = workspace.projects.filter((project) => project.syncState === "pending");
-    if (pending.length === 0) continue;
+    const interrupted = workspace.status === "preparing"
+      ? workspace.projects.filter((project) =>
+        project.error !== undefined
+        || project.createProcess?.state === "intent"
+        || project.createProcess?.state === "running"
+        || project.createProcess?.state === "unknown"
+        || project.createProcess?.state === "exited"
+        || project.createProcess?.state === "not-spawned"
+      )
+      : [];
+    const recoveryProjects = [...new Set([...pending, ...interrupted])];
+    if (recoveryProjects.length === 0) continue;
     const policy = store.getThreadListen(botUid, workspace);
     if (policy === null) continue;
     const shortId = threadShortId(workspace.channelId);
@@ -238,13 +257,45 @@ export function recoverPendingWorkspaceSync(store: ChannelStore, botUid: string)
       channelType: policy.creatorChannelType,
       channelId: policy.creatorChannelId,
     };
-    for (const project of pending) project.syncState = "unknown";
-    workspace.status = "failed";
-    workspace.error = "工作区同步结果未确认，创建批次保持未就绪状态";
-    const notices = pending.flatMap((project) =>
-      syncNoticeOutbox(botUid, creator, { channelId: workspace.channelId, shortId }, project)
+    let updatedWorkspace: ThreadWorkspaceRecord | null = workspace;
+    for (const project of recoveryProjects) {
+      if (updatedWorkspace === null) break;
+      const changes: Partial<Pick<ThreadWorkspaceProjectRecord, "createProcess" | "error" | "syncState">> = {};
+      if (project.syncState === "pending") changes.syncState = "unknown";
+      const process = project.createProcess;
+      if (process?.state === "intent" || process?.state === "running") {
+        changes.createProcess = { ...process, state: "unknown" };
+      }
+      if (project.error !== undefined) {
+        changes.error = project.error;
+      } else if (process?.state === "exited" || process?.state === "not-spawned") {
+        changes.error = "工作区创建进程已确认结束，但批次提交未完成；工作区结果未确认";
+      } else if (process?.state === "intent" || process?.state === "running" || process?.state === "unknown") {
+        changes.error = "工作区创建进程状态在重启后未确认；未推断工作区结果";
+      }
+      updatedWorkspace = store.updateThreadWorkspaceProjectIfMatches(
+        updatedWorkspace,
+        project.name,
+        changes,
+      );
+    }
+    if (updatedWorkspace === null) continue;
+    const recoveredWorkspace = updatedWorkspace;
+    recoveredWorkspace.status = "failed";
+    const recoveredNames = new Set(recoveryProjects.map((project) => project.name));
+    const recoveredProjects = recoveredWorkspace.projects.filter((project) => recoveredNames.has(project.name));
+    const recoveryStatus = recoveredProjects.some((project) => project.syncState === "unknown")
+      ? "同步结果未确认"
+      : "工作区创建结果未确认";
+    const recoveryReason = recoveredProjects.find((project) => project.error !== undefined)?.error
+      ?? recoveredWorkspace.error;
+    recoveredWorkspace.error = recoveryReason === null || recoveryReason === undefined
+      ? `${recoveryStatus}，创建批次保持未就绪状态`
+      : `${recoveryStatus}；原因：${oneLine(recoveryReason, MAX_ERROR_CHARS - recoveryStatus.length - 4)}`;
+    const notices = recoveredProjects.flatMap((project) =>
+      syncNoticeOutbox(botUid, creator, { channelId: recoveredWorkspace.channelId, shortId }, project)
     );
-    store.saveThreadWorkspaceWithOutbox(workspace, notices);
+    store.saveThreadWorkspaceWithOutbox(recoveredWorkspace, notices);
   }
 }
 
@@ -1785,6 +1836,40 @@ function addFailure(errors: string[], error: unknown, fallback: string): string 
   return detail;
 }
 
+function matchesWorkspaceProjectSnapshot(
+  workspace: ThreadWorkspaceRecord,
+  snapshot: ThreadWorkspaceRecord | null,
+  project: ThreadWorkspaceProjectRecord,
+  requirePending: boolean,
+): boolean {
+  if (
+    snapshot === null
+    || snapshot.botUid !== workspace.botUid
+    || snapshot.channelType !== 5
+    || snapshot.channelId !== workspace.channelId
+    || snapshot.layout !== workspace.layout
+    || snapshot.status !== "preparing"
+    || snapshot.entryPath !== workspace.entryPath
+    || (snapshot.workspaceRoot ?? null) !== (workspace.workspaceRoot ?? null)
+    || (snapshot.legacyWorktreeName ?? null) !== (workspace.legacyWorktreeName ?? null)
+    || snapshot.error !== workspace.error
+    || snapshot.projects.length !== workspace.projects.length
+    || snapshot.projects.some((candidate, index) =>
+      candidate.name !== workspace.projects[index]?.name
+      || candidate.repo !== workspace.projects[index]?.repo
+    )
+  ) return false;
+  const matches = snapshot.projects.filter(candidate =>
+    candidate.name === project.name && candidate.repo === project.repo
+  );
+  if (matches.length !== 1) return false;
+  const current = matches[0]!;
+  return current.path === project.path
+    && current.branch === project.branch
+    && (!requirePending || (!current.created && current.syncState === "pending"));
+}
+
+
 export async function createThreadWorkspaceBatch(
   host: ThreadWorkspaceHost,
   groupId: string,
@@ -1820,6 +1905,7 @@ export async function createThreadWorkspaceBatch(
   const remoteFailures: ThreadWorkspaceBatchResult["remoteFailures"] = [];
   const errors: string[] = [];
   const records: ThreadWorkspaceRecord[] = [];
+  const invalidWorkspaceSnapshots = new Set<ThreadWorkspaceRecord>();
   let entryAvailable = plan.layout !== "shared";
   const cannotCreateResources = new Set<ThreadWorkspaceRecord>();
   const intentIds: string[] = [];
@@ -2030,6 +2116,103 @@ export async function createThreadWorkspaceBatch(
           }
         }
         const label = plan.worktreeNameSeed;
+        let workspaceSnapshot = host.store.getThreadWorkspace(host.botUid, {
+          channelType: 5,
+          channelId: thread.channelId,
+        });
+        let snapshotInvalid = false;
+        let processCwd: string | undefined;
+        let processIdentity: WorkerProcess | null = null;
+        const snapshotFailure = "工作区创建持久快照已变化，拒绝继续子进程操作";
+        const invalidateSnapshot = (): void => {
+          if (snapshotInvalid) return;
+          snapshotInvalid = true;
+          invalidWorkspaceSnapshots.add(record);
+          errors.push(snapshotFailure);
+          outcome.projectErrors[index] ??= snapshotFailure;
+          outcome.error ??= snapshotFailure;
+        };
+        const persistProjectChanges = (
+          changes: Partial<Pick<ThreadWorkspaceProjectRecord, "createProcess" | "error" | "syncState">>,
+          requirePending: boolean,
+          stopRunnerOnFailure: boolean,
+        ): boolean => {
+          if (snapshotInvalid) {
+            if (stopRunnerOnFailure) throw new Error(snapshotFailure);
+            return false;
+          }
+          if (!matchesWorkspaceProjectSnapshot(record, workspaceSnapshot, project, requirePending)) {
+            invalidateSnapshot();
+            if (stopRunnerOnFailure) throw new Error(snapshotFailure);
+            return false;
+          }
+          let updated: ThreadWorkspaceRecord | null;
+          try {
+            updated = host.store.updateThreadWorkspaceProjectIfMatches(
+              workspaceSnapshot!,
+              project.name,
+              changes,
+            );
+          } catch (error) {
+            invalidateSnapshot();
+            if (stopRunnerOnFailure) throw error;
+            return false;
+          }
+          if (updated === null) {
+            invalidateSnapshot();
+            if (stopRunnerOnFailure) throw new Error(snapshotFailure);
+            return false;
+          }
+          workspaceSnapshot = updated;
+          Object.assign(project, changes);
+          return true;
+        };
+        const lifecycle: WorktreeCreateLifecycle = {
+          beforeSpawn: (cwd) => {
+            if (cwd !== project.repo) throw new Error("worktree create cwd differs from its validated repository");
+            processCwd = cwd;
+            processIdentity = null;
+            persistProjectChanges({
+              createProcess: { state: "intent", cwd, identity: null },
+            }, true, true);
+          },
+          onSpawn: (identity) => {
+            if (processCwd === undefined || identity.cwd !== processCwd || identity.cwd !== project.repo) {
+              throw new Error("worktree process identity differs from its validated repository");
+            }
+            processIdentity = identity;
+            persistProjectChanges({
+              createProcess: { state: "running", cwd: identity.cwd, identity },
+            }, true, true);
+          },
+          onConfirmedExit: () => {
+            if (processCwd === undefined || processIdentity === null) {
+              invalidateSnapshot();
+              throw new Error(snapshotFailure);
+            }
+            persistProjectChanges({
+              createProcess: { state: "exited", cwd: processCwd, identity: processIdentity },
+            }, true, true);
+          },
+          onNotSpawned: () => {
+            if (processCwd === undefined) {
+              invalidateSnapshot();
+              throw new Error(snapshotFailure);
+            }
+            persistProjectChanges({
+              createProcess: { state: "not-spawned", cwd: processCwd, identity: processIdentity },
+            }, true, true);
+          },
+          onUnknown: () => {
+            if (processCwd === undefined) {
+              invalidateSnapshot();
+              return;
+            }
+            persistProjectChanges({
+              createProcess: { state: "unknown", cwd: processCwd, identity: processIdentity },
+            }, true, false);
+          },
+        };
         const request: ThreadWorkspaceRequest = {
           baseDir: project.repo,
           label,
@@ -2037,6 +2220,7 @@ export async function createThreadWorkspaceBatch(
           sync: true,
           path: requestedPath,
           ...(project.base === undefined ? {} : { base: project.base }),
+          lifecycle,
           onPlanned: (planned) => {
             if (!isAbsolute(planned.cwd) || !isAbsolute(planned.repo) || planned.branch.length === 0) {
               throw new Error("WorktreePort 返回了无效的计划工作区");
@@ -2056,6 +2240,14 @@ export async function createThreadWorkspaceBatch(
             project.syncState = "pending";
             if (plan.legacyWorktreeName !== undefined) project.repo = planned.repo;
             host.store.saveThreadWorkspace(record);
+            workspaceSnapshot = host.store.getThreadWorkspace(host.botUid, {
+              channelType: 5,
+              channelId: thread.channelId,
+            });
+            if (!matchesWorkspaceProjectSnapshot(record, workspaceSnapshot, project, true)) {
+              invalidateSnapshot();
+              throw new Error(snapshotFailure);
+            }
           },
         };
         try {
@@ -2089,14 +2281,24 @@ export async function createThreadWorkspaceBatch(
             delete project.sync;
             project.syncState = "unknown";
             const detail = "工作区同步结果未确认，创建批次保持未就绪状态";
+            project.error = detail;
             errors.push(detail);
-            outcome.projectErrors[index] = detail;
+            outcome.projectErrors[index] ??= detail;
             outcome.error ??= detail;
+            persistProjectChanges({ syncState: "unknown", error: detail }, true, true);
           }
           const notices = onThreadCreated === undefined
             ? []
             : syncNoticeOutbox(host.botUid, creator, thread, project);
           host.store.saveThreadWorkspaceWithOutbox(record, notices);
+          workspaceSnapshot = host.store.getThreadWorkspace(host.botUid, {
+            channelType: 5,
+            channelId: thread.channelId,
+          });
+          if (!matchesWorkspaceProjectSnapshot(record, workspaceSnapshot, project, false)) {
+            invalidateSnapshot();
+            continue;
+          }
           if (notices.length > 0 && host.flushTarget !== undefined) {
             try {
               await host.flushTarget(creator);
@@ -2108,17 +2310,25 @@ export async function createThreadWorkspaceBatch(
         } catch (error) {
           const pendingSync = project.syncState === "pending";
           if (pendingSync) project.syncState = "unknown";
-          const detail = pendingSync || project.syncState === "unknown"
-            ? "工作区同步结果未确认，创建批次保持未就绪状态"
-            : addFailure(errors, error, "隔离工作区创建失败");
-          if (pendingSync) errors.push(detail);
+          const detail = addFailure(errors, error, "隔离工作区创建失败");
+          project.error = detail;
           outcome.projectErrors[index] ??= detail;
           outcome.error ??= detail;
-          if (pendingSync) {
+          if (!snapshotInvalid) {
+            persistProjectChanges({
+              ...(pendingSync ? { syncState: "unknown" as const } : {}),
+              error: detail,
+            }, pendingSync, false);
+          }
+          if (pendingSync && !snapshotInvalid) {
             const notices = onThreadCreated === undefined
               ? []
               : syncNoticeOutbox(host.botUid, creator, thread, project);
             host.store.saveThreadWorkspaceWithOutbox(record, notices);
+            workspaceSnapshot = host.store.getThreadWorkspace(host.botUid, {
+              channelType: 5,
+              channelId: thread.channelId,
+            });
             if (notices.length > 0 && host.flushTarget !== undefined) {
               try {
                 await host.flushTarget(creator);
@@ -2140,7 +2350,7 @@ export async function createThreadWorkspaceBatch(
   }
 
   for (const outcome of outcomes) {
-    if (cannotCreateResources.has(outcome.record)) continue;
+    if (cannotCreateResources.has(outcome.record) || invalidWorkspaceSnapshots.has(outcome.record)) continue;
     const successfulProjects = outcome.record.projects.filter(
       (project) => project.created && project.path !== null,
     );
@@ -2160,6 +2370,11 @@ export async function createThreadWorkspaceBatch(
     }
   }
 
+  for (const outcome of outcomes) {
+    for (const [index, detail] of outcome.projectErrors.entries()) {
+      if (detail !== undefined) outcome.record.projects[index]!.error ??= detail;
+    }
+  }
   const firstFailure = normalizedFailure(errors);
   for (const outcome of outcomes) {
     outcome.record.status = firstFailure === null ? "ready" : "failed";
@@ -2167,8 +2382,10 @@ export async function createThreadWorkspaceBatch(
     if (firstFailure !== null) outcome.error ??= firstFailure;
   }
   let finalizedIntentCount = 0;
-  if (records.length > 0) {
-    const finalizations = outcomes.flatMap((outcome) => {
+  const commitOutcomes = outcomes.filter((outcome) => !invalidWorkspaceSnapshots.has(outcome.record));
+  const commitRecords = records.filter((record) => !invalidWorkspaceSnapshots.has(record));
+  if (commitRecords.length > 0) {
+    const finalizations = commitOutcomes.flatMap((outcome) => {
       const intentId = mappedIntents.get(outcome.thread.channelId);
       return intentId === undefined
         ? []
@@ -2179,12 +2396,12 @@ export async function createThreadWorkspaceBatch(
         }];
     });
     try {
-      host.store.commitThreadWorkspaceBatch(host.botUid, records, finalizations);
+      host.store.commitThreadWorkspaceBatch(host.botUid, commitRecords, finalizations);
       finalizedIntentCount = finalizations.length;
     } catch (error) {
       const detail = addFailure(errors, error, "无法原子提交线程工作区状态");
       const failed = normalizedFailure(errors) ?? detail;
-      for (const outcome of outcomes) {
+      for (const outcome of commitOutcomes) {
         outcome.record.status = "failed";
         outcome.record.error = failed;
         outcome.error = failed;
