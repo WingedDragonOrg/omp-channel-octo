@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -420,9 +420,14 @@ export async function runAgentRuntimeRestartBenchmark(): Promise<void> {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
       throw error;
     }
-    const paths = entries.filter((entry) => entry.isDirectory())
-      .map((entry) => join(runtimeDir, entry.name, "runtime.json"))
-      .filter(existsSync);
+    const paths = entries.filter((entry) => entry.isDirectory()).flatMap((entry) => {
+      const botDir = join(runtimeDir, entry.name);
+      const domains = join(botDir, "domains");
+      return [
+        join(botDir, "runtime.json"),
+        ...(existsSync(domains) ? readdirSync(domains).map((domain) => join(domains, domain, "runtime.json")) : []),
+      ];
+    }).filter(existsSync);
     assert.ok(paths.length <= 1, "The isolated state directory contains multiple agent runtimes");
     if (paths.length === 0) return undefined;
     const path = paths[0]!;
@@ -520,6 +525,10 @@ export async function runAgentRuntimeRestartBenchmark(): Promise<void> {
       port: 0,
       async fetch(request) {
         const url = new URL(request.url);
+        if (request.method === "GET" && url.pathname === "/v1/models") {
+          return Response.json({ object: "list", data: [{ id: "probe", object: "model", owned_by: "fixture" }] });
+        }
+        if (request.method === "GET") return new Response(null, { status: 404 });
         if (request.method !== "POST" || url.pathname !== "/v1/chat/completions") {
           modelError = `Unexpected local model request ${request.method} ${url.pathname}`;
           return new Response(modelError, { status: 404 });
@@ -645,7 +654,7 @@ exec ${shellQuote(omp)} "$@"
       ompCommand: ompWrapper,
       ompExtraArgs: [
         "--model", "local-agent-runtime/probe",
-        "--no-skills", "--no-rules", "--no-context-files", "--no-lsp", "--no-tools",
+        "--no-skills", "--no-rules", "--no-context-files", "--no-lsp",
         "--config", nativeConfigPath,
       ],
       startupTimeoutMs: 30_000,
@@ -692,6 +701,11 @@ exec ${shellQuote(omp)} "$@"
     await assertRuntimeSurvived();
     await stop(channel, "SIGTERM");
     assert.ok(alive(outputRun.worker.pid), "Graceful channel shutdown killed the detached OMP process");
+    assert.equal(
+      db!.query<{ count: number }, [string, string]>("SELECT count(*) AS count FROM outbox WHERE task_id = ? AND text LIKE ?")
+        .get(outputRun.task.id, "%运行进程状态无法确认%")?.count,
+      0,
+    );
     channel = await launch();
     await assertSameActiveRun(outputMessageId, outputRun);
     await assertRuntimeSurvived();

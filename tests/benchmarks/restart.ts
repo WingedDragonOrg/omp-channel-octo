@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -102,9 +102,14 @@ exit 2
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
         throw error;
       }
-      const paths = entries.filter(entry => entry.isDirectory())
-        .map(entry => join(runtimeRoot, entry.name, "runtime.json"))
-        .filter(existsSync);
+      const paths = entries.filter(entry => entry.isDirectory()).flatMap(entry => {
+        const botDir = join(runtimeRoot, entry.name);
+        const domains = join(botDir, "domains");
+        return [
+          join(botDir, "runtime.json"),
+          ...(existsSync(domains) ? readdirSync(domains).map(domain => join(domains, domain, "runtime.json")) : []),
+        ];
+      }).filter(existsSync);
       assert.ok(paths.length <= 1, "The isolated state directory contains multiple agent runtimes");
       if (paths.length === 0) return undefined;
       const path = paths[0]!;

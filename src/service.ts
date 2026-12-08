@@ -14869,7 +14869,7 @@ class CoreService implements ChannelService {
             }
           });
           const cardMessageId = recoverableQuestions[0]?.cardMessageId;
-          if (cardMessageId === null || cardMessageId === undefined
+          if (recoverableQuestions.length === 0
             || recoverableQuestions.some(question => question.cardMessageId !== cardMessageId)) return "skip";
           return "execute";
         },
@@ -15630,7 +15630,7 @@ class CoreService implements ChannelService {
       } else if (runtimeOutcomeUnknown || (isHotRuntimeTask && !runtimeTerminalFailure)) {
         runtime.suspended = true;
         this.blockedDirectories.add(task.cwd);
-        if (runtimeOutcomeUnknown) {
+        if (runtimeOutcomeUnknown && !this.stopping) {
           await this.outbox.enqueueText(
             runtime.target,
             "运行进程状态无法确认，任务已暂停；后续任务等待进程退出确认。",
