@@ -4,15 +4,16 @@ macOS 上的 OctoBuddy 本地插件宿主。增强器启动已安装的 OctoBudd
 
 ## 安装与启动
 
-在本目录安装依赖并构建启动入口：
+打开 `OctoBuddy Enhancer.app`，也可以将它移到其他目录或加入 Dock。App 包含运行时和内置插件，无需保留源码目录或单独安装 Bun；仍需安装 OctoBuddy。普通 OctoBuddy 已运行时，先退出它，再打开增强入口。
+
+从源码构建：
 
 ```sh
 bun install
 bun run scripts/build-app.ts
 ```
 
-生成的 `dist/OctoBuddy Enhancer.app` 可从 Finder 打开或加入 Dock。构建出的入口引用本目录和构建时的 Bun 路径；移动或删除工作目录后需要重新构建。普通 OctoBuddy 已运行时，先退出它，再打开增强入口。
-内置插件代码更新后，退出当前 OctoBuddy，再重新打开增强入口以加载更新。
+生成的 App 位于 `dist/OctoBuddy Enhancer.app`。内置插件更新后，重新构建 App，退出当前 OctoBuddy，再打开新的 App。
 
 首次启用时会提示本地调试风险。增强器使用仅绑定本机的 CDP 随机端口；随机端口不是认证，本机其他进程仍可能读取或控制应用页面。只安装信任的本地插件：插件可访问其允许页面的内容，isolated world 不是安全沙箱。如果增强宿主停止而 OctoBuddy 仍运行，CDP 端口可能继续开放；退出该 OctoBuddy 实例可关闭端口。
 
@@ -24,14 +25,9 @@ bun run scripts/build-app.ts
 
 ## Channel 状态面板
 
-内置 `channel-status` 插件在 OctoBuddy 通信页面右边缘中部显示状态入口，默认半透明，鼠标悬停时不透明；可拖拽位置，点击展开或收起面板。在增强器目录的私有 `.envrc` 配置服务地址和独立 Bearer token：
+内置 `channel-status` 插件在 OctoBuddy 通信页面右边缘中部显示状态入口，默认半透明，鼠标悬停时不透明；可拖拽位置，点击展开或收起面板。将 `{"baseUrl":"http://my-mini:8765","token":"<与服务端相同的 token>"}` 保存到 `~/.config/octobuddy-enhancer/status.json`，配置服务地址和独立 Bearer token。
 
-```sh
-export OCTOBUDDY_HTTP_BASE_URL='http://my-mini:8765'
-export OCTOBUDDY_HTTP_TOKEN='<与服务端相同的 token>'
-```
-
-进程环境变量优先于 `.envrc`；状态变量只传递给增强器宿主。已有私有配置 `~/.config/octobuddy-enhancer/status.json` 可作为未设置环境变量字段的回退，文件需由当前用户拥有、权限为 `0600` 且无额外 ACL。base URL 不要附加 `/v1/status`；公网应使用 HTTPS，明文 HTTP 会使 Bearer token 有被窃听的风险。该 token 可读取整个 channel 的状态，以及 Agent Hub 的活动和对话内容，应妥善保管。
+状态文件需由当前用户拥有、权限为 `0600` 且无额外 ACL。进程环境变量优先于状态文件，状态变量只传递给增强器宿主。从源码启动时，也可以在增强器目录的私有 `.envrc` 配置 `OCTOBUDDY_HTTP_BASE_URL` 和 `OCTOBUDDY_HTTP_TOKEN`。base URL 不要附加 `/v1/status`；公网应使用 HTTPS，明文 HTTP 会使 Bearer token 有被窃听的风险。该 token 可读取整个 channel 的状态，以及 Agent Hub 的活动和对话内容，应妥善保管。
 
 面板显示服务整体状态及最近成功采样时间，并读取 OctoBuddy 页面提供的当前目标，随聊天切换自动查询群、子区或 Bot 私聊状态。群与子区使用页面提供的聊天 ID；Bot 私聊的页面 ID 是 Bot UID，而服务侧私聊目标是 owner UID，面板依据服务快照将其映射到该目标。聊天状态包括执行状态、模型策略、工作目录、排队任务数和待回答问题数。服务端启用、停用及 token 文件要求见主仓库 [状态接口说明](../../README.md#只读-http-状态接口)。
 

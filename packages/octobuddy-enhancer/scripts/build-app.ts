@@ -1,13 +1,9 @@
-import { chmod, mkdir, realpath, writeFile } from "node:fs/promises";
+import { chmod, copyFile, cp, mkdir, realpath, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const packageDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const systemApplications = ["/Applications", "/System/Applications"];
-
-function shellQuote(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
-}
 
 function parseOutput(args: string[]): string {
   if (args.length === 0) return join(packageDir, "dist", "OctoBuddy Enhancer.app");
@@ -31,18 +27,32 @@ async function buildApp(outputPath: string): Promise<void> {
   ensureNotSystemApplication(bundlePath);
   const contentsPath = join(bundlePath, "Contents");
   const executablePath = join(contentsPath, "MacOS", "OctoBuddyEnhancer");
-  const bunPath = process.execPath;
-  const cliPath = join(packageDir, "src", "cli.ts");
+  const resourcesPath = join(contentsPath, "Resources");
+  const runtimePath = join(resourcesPath, "runtime");
   await mkdir(dirname(bundlePath), { recursive: true });
   ensureNotSystemApplication(join(await realpath(dirname(bundlePath)), basename(bundlePath)));
   await mkdir(bundlePath, { mode: 0o755 });
   await mkdir(join(contentsPath, "MacOS"), { recursive: true, mode: 0o755 });
+  await mkdir(join(runtimePath, "node_modules"), { recursive: true, mode: 0o755 });
+  await copyFile(join(packageDir, "assets", "icon.icns"), join(resourcesPath, "icon.icns"));
+  await copyFile(process.execPath, join(resourcesPath, "bun"));
+  await chmod(join(resourcesPath, "bun"), 0o755);
+  for (const directory of ["src", "plugins", "vendor"]) {
+    await cp(join(packageDir, directory), join(runtimePath, directory), { recursive: true, dereference: true });
+  }
+  for (const dependency of ["chrome-remote-interface", "commander"]) {
+    await cp(join(packageDir, "node_modules", dependency), join(runtimePath, "node_modules", dependency), {
+      recursive: true,
+      dereference: true,
+    });
+  }
 
   const infoPlist = [
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
     "<plist version=\"1.0\"><dict>",
     "<key>CFBundleExecutable</key><string>OctoBuddyEnhancer</string>",
+    "<key>CFBundleIconFile</key><string>icon.icns</string>",
     "<key>CFBundleIdentifier</key><string>local.octobuddy.enhancer</string>",
     "<key>CFBundleName</key><string>OctoBuddy Enhancer</string>",
     "<key>CFBundlePackageType</key><string>APPL</string>",
@@ -53,7 +63,8 @@ async function buildApp(outputPath: string): Promise<void> {
   ].join("\n");
   const launcher = [
     "#!/bin/sh",
-    `exec ${shellQuote(bunPath)} ${shellQuote(cliPath)} --dock`,
+    'resources="$(CDPATH= cd -- "$(dirname -- "$0")/../Resources" && pwd)"',
+    'exec "$resources/bun" "$resources/runtime/src/cli.ts" --dock "$@"',
     "",
   ].join("\n");
 

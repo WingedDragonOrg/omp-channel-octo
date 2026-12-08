@@ -514,6 +514,49 @@ async function assertHostRejectsIdentity(
   expect(processIsAlive(listener.pid)).toBe(true);
 }
 
+test("a moved app launches without the source checkout or installed Bun", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "octobuddy-standalone-app-"));
+  let app: FixtureApp | undefined;
+  let launcher: CapturedProcess | undefined;
+  try {
+    const originalBundle = join(directory, "build", "OctoBuddy Enhancer.app");
+    const built = Bun.spawnSync([
+      process.execPath, join(packageDir, "scripts", "build-app.ts"), "--output", originalBundle,
+    ], { cwd: packageDir, stdout: "pipe", stderr: "pipe" });
+    expect(built.exitCode, decoder.decode(built.stderr)).toBe(0);
+    const movedBundle = join(directory, "OctoBuddy Enhancer.app");
+    await cp(originalBundle, movedBundle, { recursive: true });
+    await rm(originalBundle, { recursive: true });
+    expect(await readFile(join(movedBundle, "Contents", "Resources", "icon.icns"))).toEqual(
+      await readFile(join(packageDir, "assets", "icon.icns")),
+    );
+    expect(await readFile(join(movedBundle, "Contents", "Info.plist"), "utf8"))
+      .toContain("<key>CFBundleIconFile</key><string>icon.icns</string>");
+
+    app = await makeFixtureApp(directory);
+    await preAcceptCdpConsent(app.stateDir);
+    launcher = startInteractive([
+      join(movedBundle, "Contents", "MacOS", "OctoBuddyEnhancer"),
+      "--app-path", app.appPath, "--state-dir", app.stateDir,
+    ], app.env);
+    await waitUntil(async () => {
+      const state = await readLauncherState(app!.stateDir);
+      return state === "ready" || state === "error" || launcher!.finished();
+    }, 20_000);
+    expect(await readLauncherState(app.stateDir), capturedOutput(launcher)).toBe("ready");
+    expect(await readLaunches(app.launchLog)).toHaveLength(1);
+    await writeFile(app.stopFile, "stop\n");
+    await launcher.child.exited;
+    await launcher.outputDone;
+    expect(launcher.child.exitCode).toBe(0);
+  } finally {
+    if (app) await stopFixtureApp(app, (await readLaunches(app.launchLog)).map((launch) => launch.pid));
+    if (launcher && processIsAlive(launcher.child.pid)) launcher.child.kill("SIGTERM");
+    if (launcher) await launcher.child.exited;
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 30_000);
+
 test("rejects a CDP port whose listening process is not the expected OctoBuddy PID", async () => {
   const directory = await mkdtemp(join(tmpdir(), "octobuddy-launcher-owner-"));
   let listener: ListenerFixture | undefined;
