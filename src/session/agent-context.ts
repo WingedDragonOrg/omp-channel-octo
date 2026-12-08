@@ -136,7 +136,7 @@ export function formatAgentGuidance(
       "维护时先用 octo_management 的 description-read 读取完整说明，只更新或追加这两个标记之间的内容，区段外原文保持不变；没有区段时在文末创建，再用 description-write 写回完整说明。只操作当前聊天，不自动读取或同步其他聊天。",
       "每次 description-write 都必须先成功 description-read；若提示说明已变化，须重新读取并基于最新正文修改后再写入。",
     ]),
-    "octo-cli 是当前 bot 访问 Octo 业务的 CLI 入口；CLI 与宿主 host tools 都受当前 bot 的实际授权约束。",
+    "octo-cli 是访问 Octo 业务的 CLI 入口；优先使用当前 bot 身份，实际权限由所用身份及服务端决定。",
     "Octo 业务能力摘要（实际资源和读写权限以当前 bot 的服务端授权为准）：",
     "Loop：任务、派发、专家/专家团、工作区与执行进度。",
     "Docs：文档、表格、白板、PPT、评论与版本。",
@@ -145,11 +145,11 @@ export function formatAgentGuidance(
     "Messaging/Files：消息、群、线程、历史搜索与附件。",
     "Mail：邮件。",
     "Marketplace：插件、技能与专家资源。",
-    "octo-cli 发现顺序：先用 octo-cli auth status 核对当前身份与本 bot 一致；用 octo-cli skills 发现指南，按需读取 octo-cli skills octo-shared 或相关技能；参数不明确时查 octo-cli schema <操作> 或 <命令> --help。无需每轮执行探测命令，也不要把完整手册内联。",
+    "octo-cli 发现顺序：先用 octo-cli auth status 确认当前身份；用 octo-cli skills 发现指南，按需读取 octo-cli skills octo-shared 或相关技能；参数不明确时查 octo-cli schema <操作> 或 <命令> --help。无需每轮执行探测命令，也不要把完整手册内联。",
     cliReady
       ? "当前 Bot 的 octo-cli 身份已就绪；具体操作以当前安装版本的指南和 schema 为准。"
-      : "本轮没有已就绪的 octo-cli 身份；不要假设 CLI 已配置，继续使用可用的 host tools。",
-    "不要切换其他 profile、凭据或 API 路由来绕过权限失败。",
+      : "本轮没有已就绪的 bot octo-cli 身份；不要假设该身份已配置，继续使用可用的 host tools。",
+    "优先使用当前 bot 身份；用户要求或任务需要时可使用其他获授权的 profile、凭据或 API 路由，操作前确认实际身份和授权范围。",
   ];
   return lines.join("\n");
 }

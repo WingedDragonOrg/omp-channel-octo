@@ -483,15 +483,15 @@ shared 多项目工作区的 `/thread merge` 固定回复「当前为多项目�
 整组卡的成员由远端 message ID 绑定的全部问题决定，而非当前待答问题数量。部分作答后，剩余问题被文字回答或取消时仍重绘整张卡，保留先前答案与署名，并关闭剩余输入。
 单题卡发送失败或被部署拒绝时，纯文本回退只投递仍待答的问题；发送途中已记录答案或关闭的问题直接沿用持久状态。
 
-除 host tool 外，任务里的 Agent 还可以用本机 `octo-cli` 以本 bot 身份直接访问 Octo Bot API：宿主注册 Bot 后把该 bot 的 token 经 stdin 写入自己的 octo-cli 凭据目录（`~/.oco/octo-cli/<botUid>`，目录权限 0700，命令行与日志中不出现 token），并把 `OCTO_CONFIG_DIR`、`OCTO_API_BASE_URL`、`OCTO_BOT_ID` 注入 OMP worker 环境。一个 bot 一份目录，宿主服务多个 bot 时凭据互不共享。原始 token 不进入 worker 环境：OMP worker 继续按前缀剥离宿主继承的 `OCTO_*` 与 `OMP_CHANNEL_OCTO_*`，只有这三个名字允许进入子进程。凭据准备是 best-effort，octo-cli 缺失、登录失败或返回的 robot_id 与当前 bot 不一致时只记录一条有界日志并保持不注入，不影响启动与任务。因此 host tool "目标固定为当前聊天" 的承诺只约束 host tool 自身；经 octo-cli 的调用不受该绑定限制，其授权完全由服务端按本 bot 身份判定。Agent 的能力发现及身份核对要求由下文固定操作指引统一提供。
+除 host tool 外，任务里的 Agent 还可以用本机 `octo-cli` 以本 bot 身份直接访问 Octo Bot API：宿主注册 Bot 后把该 bot 的 token 经 stdin 写入自己的 octo-cli 凭据目录（`~/.oco/octo-cli/<botUid>`，目录权限 0700，命令行与日志中不出现 token），并把 `OCTO_CONFIG_DIR`、`OCTO_API_BASE_URL`、`OCTO_BOT_ID` 注入 OMP worker 环境。一个 bot 一份目录，宿主服务多个 bot 时凭据互不共享。原始 token 不进入 worker 环境：OMP worker 继续按前缀剥离宿主继承的 `OCTO_*` 与 `OMP_CHANNEL_OCTO_*`，只有这三个名字允许进入子进程。凭据准备是 best-effort，octo-cli 缺失、登录失败或返回的 robot_id 与当前 bot 不一致时只记录一条有界日志并保持不注入，不影响启动与任务。因此 host tool "目标固定为当前聊天" 的承诺只约束 host tool 自身；经 octo-cli 的调用不受该绑定限制，其授权由服务端按实际使用的身份判定。Agent 的能力发现及身份核对要求由下文固定操作指引统一提供。
 
 #### Octo CLI 能力入口
 
-每轮固定操作指引把 `octo-cli` 描述为当前 bot 访问 Octo 业务的入口，而不只描述为 host tool 的 API 补充。摘要覆盖 Loop（任务、派发、专家/专家团、工作区与执行进度）、Docs（文档、表格、白板、PPT、评论与版本）、Drive（空间、目录、上传下载、分享与挂载）、HTML（交互 HTML 文档、发布与版本）、Messaging/Files（消息、群、线程、历史搜索与附件）、Mail（邮件）及 Marketplace（插件、技能与专家资源）。摘要不承诺当前 bot 具有所有资源的访问或写权限，也不把安装 CLI 等同于凭据配置成功。
+每轮固定操作指引把 `octo-cli` 描述为访问 Octo 业务的入口，并优先使用当前 bot 身份。摘要覆盖 Loop（任务、派发、专家/专家团、工作区与执行进度）、Docs（文档、表格、白板、PPT、评论与版本）、Drive（空间、目录、上传下载、分享与挂载）、HTML（交互 HTML 文档、发布与版本）、Messaging/Files（消息、群、线程、历史搜索与附件）、Mail（邮件）及 Marketplace（插件、技能与专家资源）。摘要不承诺当前 bot 具有所有资源的访问或写权限，也不把安装 CLI 等同于凭据配置成功。
 
-指引提供固定的发现顺序：先以 `octo-cli auth status` 确认当前身份与宿主配置的 bot 一致；用 `octo-cli skills` 发现本机指南，`octo-cli skills octo-shared` 和 `octo-cli skills <相关技能名>` 按需读取，参数不明确时查 `octo-cli schema <操作>` 或 `<命令> --help`。不在每轮内联各域完整手册，不要求每轮执行能力探测命令；业务摘要与实际受支持命令保持同步，具体操作以当前安装版本的指南和 schema 为准。
+指引提供固定的发现顺序：先以 `octo-cli auth status` 确认当前身份；用 `octo-cli skills` 发现本机指南，`octo-cli skills octo-shared` 和 `octo-cli skills <相关技能名>` 按需读取，参数不明确时查 `octo-cli schema <操作>` 或 `<命令> --help`。不在每轮内联各域完整手册，不要求每轮执行能力探测命令；业务摘要与实际受支持命令保持同步，具体操作以当前安装版本的指南和 schema 为准。
 
-宿主提供的 CLI 身份就绪状态必须真实：凭据配置成功时沿用上述三项环境变量；CLI 缺失或凭据准备失败时说明本轮没有已就绪的 CLI 身份，继续使用可用 host tools，不能宣称已经配置成功。Agent 不切换其他 profile、凭据或 API 路由绕过权限失败；CLI 自身的授权及操作限制由相应指南与服务端执行。`channel_control` 保持自身 restart/status 职责，CLI 入口说明由固定操作指引统一拥有，避免两处独立维护同一份业务提示。此项不新增 host tools、凭据类型或业务权限。
+宿主提供的 CLI 身份就绪状态必须真实：凭据配置成功时沿用上述三项环境变量；CLI 缺失或凭据准备失败时说明本轮没有已就绪的 bot CLI 身份，继续使用可用 host tools，不能宣称已经配置成功。Agent 优先使用当前 bot 身份；用户要求或任务需要时可使用其他获授权的 profile、凭据或 API 路由，操作前确认实际身份和授权范围，CLI 自身的授权及操作限制由相应指南与服务端执行。`channel_control` 保持自身 restart/status 职责，CLI 入口说明由固定操作指引统一拥有。此项不新增 host tools、凭据类型或业务权限。
 
 ### RPC 与输出
 
