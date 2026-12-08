@@ -1097,13 +1097,25 @@ export interface ChatAgentsSnapshot extends ChatTarget {
 }
 
 
-export interface ChatCommandSuggestion {
+interface ChatCommandSuggestionInput {
+  acceptsText?: boolean;
+  options?: { name: string; description?: string; valueHint?: string; values?: string[] }[];
+  values?: string[];
+}
+
+export interface ChatCommandSubcommandSuggestion extends ChatCommandSuggestionInput {
+  name: string;
+  description?: string;
+  hint?: string;
+}
+
+export interface ChatCommandSuggestion extends ChatCommandSuggestionInput {
   name: string;
   source: "channel" | "omp";
   description?: string;
   hint?: string;
   aliases?: string[];
-  subcommands?: { name: string; description?: string; hint?: string }[];
+  subcommands?: ChatCommandSubcommandSuggestion[];
 }
 
 export interface ChatCommandsSnapshot extends ChatTarget {

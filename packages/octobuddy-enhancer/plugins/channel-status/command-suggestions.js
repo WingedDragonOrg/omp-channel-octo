@@ -303,22 +303,62 @@
     return undefined;
   }
 
+  function textOffsetAtPosition(snapshot, target, targetOffset) {
+    if (target.nodeType === Node.TEXT_NODE) {
+      for (const segment of snapshot.segments) {
+        if (segment.node === target) return segment.start + Math.min(targetOffset, target.data.length);
+      }
+      return undefined;
+    }
+    if (target.nodeType !== Node.ELEMENT_NODE) return undefined;
+
+    let flattenedText = "";
+    let result;
+    const newline = () => {
+      if (flattenedText.length > 0 && !flattenedText.endsWith("\n")) flattenedText += "\n";
+    };
+    const walk = (node) => {
+      if (node === target) {
+        if (node.tagName === "BR") {
+          newline();
+          result = flattenedText.length;
+          return true;
+        }
+        if (isBlockElement(node)) newline();
+        const childCount = Math.min(targetOffset, node.childNodes.length);
+        for (let index = 0; index < childCount; index += 1) walk(node.childNodes[index]);
+        result = flattenedText.length;
+        return true;
+      }
+      if (node.nodeType === Node.TEXT_NODE) {
+        flattenedText += node.data;
+        return false;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return false;
+      if (node.tagName === "BR") {
+        newline();
+        return false;
+      }
+      const block = isBlockElement(node);
+      if (block) newline();
+      for (const child of node.childNodes) {
+        if (walk(child)) return true;
+      }
+      if (block) newline();
+      return false;
+    };
+    return walk(editor) ? result : undefined;
+  }
+
   function currentSelection() {
     if (!editor || !editor.isConnected) return undefined;
     const selection = window.getSelection();
     if (!selection || selection.rangeCount === 0 || !selection.isCollapsed) return undefined;
     const node = selection.anchorNode;
     if (!node || !editor.contains(node)) return undefined;
-    if (node.nodeType !== Node.TEXT_NODE) return undefined;
 
     const snapshot = collectEditorText();
-    let offset;
-    for (const segment of snapshot.segments) {
-      if (segment.node === node) {
-        offset = segment.start + selection.anchorOffset;
-        break;
-      }
-    }
+    const offset = textOffsetAtPosition(snapshot, node, selection.anchorOffset);
     if (offset === undefined) return undefined;
     return { ...snapshot, offset };
   }
@@ -341,10 +381,31 @@
     return found;
   }
 
-  function commandMatches(command, query) {
-    const wanted = query.toLowerCase();
-    return command.name.toLowerCase().startsWith(wanted)
-      || (command.aliases ?? []).some((alias) => normalizedAlias(alias).startsWith(wanted));
+  function matchRank(item, query, getName, getAliases = () => [], getDescription = () => undefined) {
+    const wanted = query.trim().toLowerCase().replace(/\s+/g, " ");
+    if (!wanted) return 1;
+    const name = getName(item).toLowerCase();
+    if (name === wanted) return 0;
+    if (name.startsWith(wanted)) return 1;
+    const aliases = getAliases(item) ?? [];
+    if (aliases.some((alias) => {
+      const normalized = normalizedAlias(alias);
+      return normalized === wanted || normalized.startsWith(wanted);
+    })) return 2;
+    const description = (getDescription(item) ?? "").toLowerCase();
+    if (wanted.split(/\s+/).every((keyword) => description.includes(keyword))) return 3;
+    return undefined;
+  }
+
+  function rankedMatches(items, query, getName, getAliases, getDescription) {
+    return items.map((item, index) => ({
+      item,
+      index,
+      rank: matchRank(item, query, getName, getAliases, getDescription),
+    }))
+      .filter((match) => match.rank !== undefined)
+      .sort((left, right) => left.rank - right.rank || left.index - right.index)
+      .map((match) => match.item);
   }
 
   function isMentionBoundary(segments, offset) {
@@ -386,7 +447,8 @@
       fullNameEnd += 1;
     }
 
-    const exactCommand = findExactCommand(name);
+    const fullName = text.slice(commandStart + 1, fullNameEnd);
+    const exactCommand = findExactCommand(fullName);
     const afterNameBefore = before.slice(fullNameEnd);
     const subMode = exactCommand !== undefined
       && afterNameBefore.length > 0
@@ -395,9 +457,105 @@
     const leadingWhitespace = afterNameBefore.length - afterNameBefore.replace(/^\s+/, "").length;
     const subStart = fullNameEnd + leadingWhitespace;
     if (subMode && isMentionBoundary(segments, subStart)) return undefined;
-    const subTyped = afterNameBefore.replace(/^\s+/, "").trimEnd();
+    const subTyped = before.slice(subStart).replace(/^\s+/, "").trimEnd();
     const subQuery = subTyped.replace(/\s+/g, " ");
     const subTypedEnd = subStart + subTyped.length;
+
+    const subcommands = exactCommand?.subcommands ?? [];
+    const matchingSubcommands = subMode
+      ? rankedMatches(subcommands, subQuery, (subcommand) => subcommand.name, undefined, (subcommand) => subcommand.description)
+      : [];
+    const matchingLongerSubcommand = subcommands.some((subcommand) => {
+      const normalizedName = subcommand.name.toLowerCase();
+      const normalizedQuery = subQuery.toLowerCase();
+      return normalizedName.startsWith(normalizedQuery) && normalizedName.length > normalizedQuery.length;
+    });
+    const matchedSubcommand = subMode && !matchingLongerSubcommand
+      ? subcommands
+        .filter((subcommand) => {
+          const end = subStart + subcommand.name.length;
+          return offset >= end
+            && text.slice(subStart, end).toLowerCase() === subcommand.name.toLowerCase()
+            && (end === text.length || /\s/.test(text[end]));
+        })
+        .sort((left, right) => right.name.length - left.name.length)[0]
+      : undefined;
+    const matchedSubcommandEnd = matchedSubcommand ? subStart + matchedSubcommand.name.length : undefined;
+    const hasSubcommandArguments = matchedSubcommand !== undefined
+      && offset > matchedSubcommandEnd
+      && /\s/.test(text[matchedSubcommandEnd]);
+    const acceptsText = matchedSubcommand?.acceptsText === true || exactCommand?.acceptsText === true;
+    const subcommandFreeText = subMode
+      && subcommands.length > 0
+      && matchedSubcommand === undefined
+      && matchingSubcommands.length === 0
+      && (acceptsText || subQuery.startsWith("--"));
+    const inArguments = hasSubcommandArguments
+      || (subMode && subcommands.length === 0)
+      || subcommandFreeText;
+
+    const argumentStart = matchedSubcommand && (hasSubcommandArguments || inArguments)
+      ? matchedSubcommandEnd
+      : subStart;
+    const argumentHint = matchedSubcommand?.hint ?? (subcommands.length ? undefined : exactCommand?.hint);
+    const argumentOptions = [
+      ...(exactCommand?.options ?? []),
+      ...(matchedSubcommand?.options ?? []),
+    ].filter((option, index, options) => options.findIndex((candidate) => candidate.name === option.name) === index);
+    const argumentValues = matchedSubcommand?.values ?? exactCommand?.values;
+
+    let tokenStart = offset;
+    while (tokenStart > argumentStart && !/\s/.test(text[tokenStart - 1])) tokenStart -= 1;
+    let tokenEnd = offset;
+    while (tokenEnd < text.length && !/\s/.test(text[tokenEnd])) tokenEnd += 1;
+    const currentToken = text.slice(tokenStart, tokenEnd);
+    const currentPrefix = text.slice(tokenStart, offset);
+    const previousText = text.slice(argumentStart, tokenStart).trimEnd();
+    const previousToken = previousText.split(/\s+/).at(-1) ?? "";
+    const optionUsedElsewhere = (option) => {
+      const outsideCurrent = `${text.slice(argumentStart, tokenStart)} ${text.slice(tokenEnd)}`;
+      const optionName = option.name.toLowerCase();
+      return outsideCurrent.split(/\s+/).some((token) => {
+        const normalized = token.toLowerCase();
+        return normalized === optionName || normalized.startsWith(`${optionName}=`);
+      });
+    };
+
+    let optionQuery;
+    let valueQuery;
+    let valueStart = tokenStart;
+    const valueEnd = tokenEnd;
+    let fixedValues;
+    let fixedValuesActive = false;
+    let valueOptionActive = false;
+    let expectedValueHint;
+    const inlineOption = argumentOptions.find((option) =>
+      currentToken.toLowerCase().startsWith(`${option.name.toLowerCase()}=`));
+    if (inlineOption && offset >= tokenStart + inlineOption.name.length + 1) {
+      valueOptionActive = Array.isArray(inlineOption.values) || inlineOption.valueHint !== undefined;
+      fixedValuesActive = Array.isArray(inlineOption.values);
+      fixedValues = inlineOption.values;
+      expectedValueHint = inlineOption.valueHint;
+      valueStart = tokenStart + inlineOption.name.length + 1;
+      valueQuery = text.slice(valueStart, offset);
+    } else if (currentPrefix.startsWith("--")) {
+      optionQuery = currentPrefix.toLowerCase();
+    } else if (previousToken.startsWith("--")) {
+      const previousOption = argumentOptions.find((option) => option.name.toLowerCase() === previousToken.toLowerCase());
+      if (previousOption) {
+        valueOptionActive = Array.isArray(previousOption.values) || previousOption.valueHint !== undefined;
+        fixedValuesActive = Array.isArray(previousOption.values);
+        fixedValues = previousOption.values;
+        expectedValueHint = previousOption.valueHint;
+        valueQuery = currentPrefix;
+      }
+    }
+    if (!valueOptionActive && valueQuery === undefined && Array.isArray(argumentValues)) {
+      fixedValuesActive = true;
+      fixedValues = argumentValues;
+      valueQuery = currentPrefix;
+    }
+    if (inArguments && !valueOptionActive && optionQuery === undefined && currentPrefix === "") optionQuery = "";
 
     return {
       commandStart,
@@ -408,6 +566,27 @@
       subStart,
       subTypedEnd,
       subQuery,
+      subcommands,
+      matchingSubcommands,
+      matchedSubcommand,
+      matchedSubcommandEnd,
+      acceptsText,
+      argumentHint,
+      argumentStart,
+      optionStart: tokenStart,
+      optionEnd: tokenEnd,
+      optionQuery,
+      argumentOptions,
+      usedOption: optionUsedElsewhere,
+      fixedValues,
+      fixedValuesActive,
+      valueOptionActive,
+      expectedValueHint,
+      argumentValues,
+      valueStart,
+      valueEnd,
+      valueQuery,
+      inArguments,
       hint: exactCommand?.hint,
     };
   }
@@ -425,27 +604,58 @@
       // Channel routing remains authoritative even if the server lists the OMP duplicate first.
       if (existing.source === "omp" && command.source === "channel") chosen.set(key, command);
     }
-    const matches = [];
-    for (const command of chosen.values()) {
-      if (commandMatches(command, query)) matches.push(command);
-    }
-    return matches;
+    return rankedMatches(
+      [...chosen.values()],
+      query,
+      (command) => command.name,
+      (command) => command.aliases,
+      (command) => command.description,
+    );
   }
 
   function computeCandidates() {
     if (!context || !catalog) return [];
+    if (context.inArguments) {
+      if (context.valueOptionActive && context.fixedValuesActive) {
+        return (context.fixedValues ?? [])
+          .filter((value) => value.toLowerCase().startsWith((context.valueQuery ?? "").toLowerCase()))
+          .map((value) => ({ kind: "value", name: value, hint: context.expectedValueHint }));
+      }
+      if (context.valueOptionActive) return [];
+      const optionCandidates = context.optionQuery === undefined
+        ? []
+        : rankedMatches(
+          context.argumentOptions,
+          context.optionQuery,
+          (option) => option.name,
+          undefined,
+          (option) => option.description,
+        )
+          .filter((option) => !context.usedOption(option))
+          .map((option) => ({
+            kind: "option",
+            name: option.name,
+            description: option.description,
+            hint: option.valueHint,
+            option,
+          }));
+      const values = context.fixedValuesActive ? context.fixedValues : context.argumentValues;
+      const valueCandidates = context.optionQuery && context.optionQuery.startsWith("--")
+        ? []
+        : (values ?? [])
+          .filter((value) => value.toLowerCase().startsWith((context.valueQuery ?? "").toLowerCase()))
+          .map((value) => ({ kind: "value", name: value }));
+      return [...optionCandidates, ...valueCandidates];
+    }
     if (context.subMode) {
-      if (context.exactCommand === undefined) return [];
-      const query = context.subQuery.toLowerCase();
-      return (context.exactCommand.subcommands ?? [])
-        .filter((subcommand) => subcommand.name.toLowerCase().startsWith(query))
-        .map((subcommand) => ({
-          kind: "subcommand",
-          name: subcommand.name,
-          description: subcommand.description,
-          hint: subcommand.hint,
-          command: context.exactCommand,
-        }));
+      return context.matchingSubcommands.map((subcommand) => ({
+        kind: "subcommand",
+        name: subcommand.name,
+        description: subcommand.description,
+        hint: subcommand.hint,
+        command: context.exactCommand,
+        subcommand,
+      }));
     }
     return filteredCommands(context.name).map((command) => ({
       kind: "command",
@@ -456,7 +666,6 @@
       command,
     }));
   }
-
   function noteText() {
     const notes = [];
     if (targetState === "loading") notes.push("正在识别当前聊天…");
@@ -466,13 +675,16 @@
       if (catalogState === "refreshing") notes.push("正在更新命令目录…");
       if (catalogState === "stale") notes.push("命令目录暂时无法更新，显示上次结果。");
       if (catalogState === "error") notes.push(SERVICE_MESSAGES[catalogError] ?? "命令目录暂不可用。");
-      if (catalog && catalog.omp === "unavailable") notes.push("OMP 命令不可用，仅显示 channel 命令。");
+      if (catalog && catalog.omp === "unavailable" && !context?.exactCommand) notes.push("OMP 命令不可用，仅显示 channel 命令。");
       if (catalogState === "ready" && candidates.length === 0) {
-        if (context?.subMode && context.hint) notes.push(`参数：${context.hint}`);
-        else if (context?.subMode) notes.push("没有匹配的子命令。");
-        else notes.push("没有匹配的命令。");
+        if (context?.inArguments && context.expectedValueHint) notes.push(`值：${context.expectedValueHint}`);
+        else if (context?.inArguments && context.argumentHint) notes.push(`参数：${context.argumentHint}`);
+        else if (context?.subMode && context.hint) notes.push(`参数：${context.hint}`);
+        else if (context?.subMode && !context.inArguments && !context.acceptsText) notes.push("没有匹配的子命令。");
+        else if (!context?.inArguments && !context?.subMode) notes.push("没有匹配的命令。");
       }
-      if (catalogState === "stale" && candidates.length === 0 && context?.hint) notes.push(`参数：${context.hint}`);
+      if (catalogState === "stale" && candidates.length === 0 && context?.expectedValueHint) notes.push(`值：${context.expectedValueHint}`);
+      else if (catalogState === "stale" && candidates.length === 0 && context?.hint) notes.push(`参数：${context.hint}`);
     }
     return notes.join(" ");
   }
@@ -536,8 +748,10 @@
       item.append(aliases);
     }
 
+    let activated = false;
     const activate = (event) => {
-      if (event.button !== 0) return;
+      if (event.button !== 0 || activated) return;
+      activated = true;
       event.preventDefault();
       event.stopPropagation();
       complete(candidate);
@@ -548,11 +762,7 @@
       selectedIndex = index;
       applySelection();
     });
-    item.addEventListener("click", (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      complete(candidate);
-    });
+    item.addEventListener("click", activate);
 
     return item;
   }
@@ -702,6 +912,19 @@
     return true;
   }
 
+  function setCaretAt(offset) {
+    if (!editor) return;
+    const snapshot = collectEditorText();
+    const caret = positionAt(snapshot.segments, offset);
+    const selection = window.getSelection();
+    if (!caret || !selection) return;
+    const range = document.createRange();
+    range.setStart(caret.node, caret.offset);
+    range.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+
   function startsWithName(value, name) {
     return value.length >= name.length
       && value.slice(0, name.length).toLowerCase() === name.toLowerCase();
@@ -753,20 +976,81 @@
       && !isMentionBoundary(snapshot.segments, context.subStart + replacementLength)) replacementLength += 1;
     return context.subStart + replacementLength;
   }
+  function candidateHasNextLevel(candidate) {
+    if (candidate.kind === "command") {
+      return Boolean(candidate.command.subcommands?.length
+        || candidate.command.options?.length
+        || candidate.command.values?.length);
+    }
+    if (candidate.kind === "subcommand") {
+      return Boolean(candidate.subcommand.options?.length || candidate.subcommand.values?.length);
+    }
+    return candidate.kind === "option"
+      && (Array.isArray(candidate.option.values) || candidate.option.valueHint !== undefined);
+  }
+
+  function currentCandidateIsComplete(candidate) {
+    if (!context) return false;
+    if (candidate.kind === "command") {
+      const typed = context.name.toLowerCase();
+      return typed === candidate.command.name.toLowerCase()
+        || (candidate.command.aliases ?? []).some((alias) => normalizedAlias(alias) === typed);
+    }
+    if (candidate.kind === "subcommand") {
+      return !context.inArguments && context.subQuery.toLowerCase() === candidate.name.toLowerCase();
+    }
+    if (candidate.kind === "option") {
+      const requiresValue = Array.isArray(candidate.option.values) || candidate.option.valueHint !== undefined;
+      return !requiresValue && context.optionQuery === candidate.name.toLowerCase();
+    }
+    if (candidate.kind === "value") return context.valueQuery?.toLowerCase() === candidate.name.toLowerCase();
+    return false;
+  }
 
   function complete(candidate) {
     if (!context || !editor) return;
-    const start = candidate.kind === "command" ? context.commandStart : context.subStart;
-    const end = candidate.kind === "command" ? context.nameEnd : subcommandReplacementEnd(candidate);
-    if (end === undefined || !replaceTextRange(start, end, candidate.name)) return;
+    const start = candidate.kind === "command"
+      ? context.commandStart
+      : candidate.kind === "option"
+        ? context.optionStart
+        : candidate.kind === "value" ? context.valueStart : context.subStart;
+    const end = candidate.kind === "command"
+      ? context.nameEnd
+      : candidate.kind === "option"
+        ? context.optionEnd
+        : candidate.kind === "value" ? context.valueEnd : subcommandReplacementEnd(candidate);
+    if (end === undefined) return;
 
-    dismissedText = collectEditorText().text;
-    hideMenu({ cancel: true });
+    const nextLevel = candidateHasNextLevel(candidate);
+    const before = collectEditorText();
+    const separatorFollows = before.segments.some((segment) =>
+      segment.node !== null
+      && end >= segment.start && end < segment.end
+      && /\s/.test(before.text[end]));
+    const replacement = `${candidate.name}${nextLevel && !separatorFollows ? " " : ""}`;
+    if (!replaceTextRange(start, end, replacement)) return;
+
     try {
       editor.focus();
     } catch {
       // Focus restoration is best-effort after a valid edit.
     }
+    if (nextLevel && separatorFollows) {
+      const after = collectEditorText();
+      let caret = start + candidate.name.length;
+      while (caret < after.text.length && /\s/.test(after.text[caret])) caret += 1;
+      setCaretAt(caret);
+    }
+
+    if (nextLevel) {
+      dismissedText = undefined;
+      selectedIndex = 0;
+      scheduleUpdate();
+      return;
+    }
+
+    dismissedText = collectEditorText().text;
+    hideMenu({ cancel: true });
   }
 
   function updateFromEditor() {
@@ -1035,14 +1319,16 @@
       return;
     }
 
+    const candidate = candidates[selectedIndex];
     if (
       (event.key === "Enter" || event.key === "Tab")
       && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey
-      && candidates[selectedIndex]
+      && candidate
     ) {
+      if (event.key === "Enter" && currentCandidateIsComplete(candidate)) return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      complete(candidates[selectedIndex]);
+      complete(candidate);
     }
   }
 

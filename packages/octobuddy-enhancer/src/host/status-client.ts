@@ -101,13 +101,26 @@ export type AgentHubResult =
   | { state: "unconfigured" | "offline" | "unauthorized" | "invalid" };
 
 
-export interface ChatCommandSubcommand {
+interface ChatCommandOption {
+  name: string;
+  description?: string;
+  valueHint?: string;
+  values?: string[];
+}
+
+interface ChatCommandSuggestionMetadata {
+  acceptsText?: boolean;
+  options?: ChatCommandOption[];
+  values?: string[];
+}
+
+export interface ChatCommandSubcommand extends ChatCommandSuggestionMetadata {
   name: string;
   description?: string;
   hint?: string;
 }
 
-export interface ChatCommand {
+export interface ChatCommand extends ChatCommandSuggestionMetadata {
   name: string;
   source: "channel" | "omp";
   description?: string;
@@ -145,6 +158,8 @@ export interface StatusClientOptions {
 const MAX_CONFIG_BYTES = 16 * 1024;
 const MAX_RESPONSE_BYTES = 64 * 1024;
 const MAX_COMMANDS_RESPONSE_BYTES = 512 * 1024;
+const MAX_CHAT_COMMAND_OPTIONS = 100;
+const MAX_CHAT_COMMAND_VALUES = 500;
 const REQUEST_TIMEOUT_MS = 3_000;
 // An idle chat probe may cold-start OMP before the catalog is available; allow the documented 30s path to finish.
 const COMMANDS_REQUEST_TIMEOUT_MS = 60_000;
@@ -490,6 +505,57 @@ function parseAgentHubSnapshot(value: unknown, target: ChatTarget): AgentHubSnap
 }
 
 
+function parseChatCommandValues(value: unknown): string[] | undefined {
+  if (
+    !Array.isArray(value) ||
+    value.length > MAX_CHAT_COMMAND_VALUES ||
+    !value.every((candidate) => typeof candidate === "string")
+  ) {
+    return undefined;
+  }
+  return value as string[];
+}
+
+function parseChatCommandSuggestionMetadata(
+  value: Record<string, unknown>,
+): ChatCommandSuggestionMetadata | undefined {
+  const { acceptsText, options, values } = value;
+  if (acceptsText !== undefined && typeof acceptsText !== "boolean") return undefined;
+
+  let parsedOptions: ChatCommandOption[] | undefined;
+  if (options !== undefined) {
+    if (!Array.isArray(options) || options.length > MAX_CHAT_COMMAND_OPTIONS) return undefined;
+    parsedOptions = [];
+    for (const option of options) {
+      if (!isRecord(option)) return undefined;
+      const { name, description, valueHint, values: optionValues } = option;
+      if (
+        typeof name !== "string" || name.length === 0 || name.length > 128 || /\s/.test(name) ||
+        (description !== undefined && typeof description !== "string") ||
+        (valueHint !== undefined && typeof valueHint !== "string")
+      ) {
+        return undefined;
+      }
+      const parsedValues = optionValues === undefined ? undefined : parseChatCommandValues(optionValues);
+      if (optionValues !== undefined && parsedValues === undefined) return undefined;
+      parsedOptions.push({
+        name,
+        ...(description === undefined ? {} : { description }),
+        ...(valueHint === undefined ? {} : { valueHint }),
+        ...(parsedValues === undefined ? {} : { values: parsedValues }),
+      });
+    }
+  }
+
+  const parsedValues = values === undefined ? undefined : parseChatCommandValues(values);
+  if (values !== undefined && parsedValues === undefined) return undefined;
+  return {
+    ...(acceptsText === undefined ? {} : { acceptsText }),
+    ...(parsedOptions === undefined ? {} : { options: parsedOptions }),
+    ...(parsedValues === undefined ? {} : { values: parsedValues }),
+  };
+}
+
 function parseChatCommand(value: unknown): ChatCommand | undefined {
   if (!isRecord(value)) return undefined;
   const { name, source, description, hint, aliases, subcommands } = value;
@@ -509,6 +575,9 @@ function parseChatCommand(value: unknown): ChatCommand | undefined {
     return undefined;
   }
 
+  const metadata = parseChatCommandSuggestionMetadata(value);
+  if (metadata === undefined) return undefined;
+
   let parsedSubcommands: ChatCommandSubcommand[] | undefined;
   if (subcommands !== undefined) {
     if (!Array.isArray(subcommands) || subcommands.length > 500) return undefined;
@@ -526,10 +595,13 @@ function parseChatCommand(value: unknown): ChatCommand | undefined {
       if (subDescription !== undefined && typeof subDescription !== "string") return undefined;
       const subHint = subcommand.hint;
       if (subHint !== undefined && typeof subHint !== "string") return undefined;
+      const subcommandMetadata = parseChatCommandSuggestionMetadata(subcommand);
+      if (subcommandMetadata === undefined) return undefined;
       parsedSubcommands.push({
         name: subName,
         ...(subDescription === undefined ? {} : { description: subDescription }),
         ...(subHint === undefined ? {} : { hint: subHint }),
+        ...subcommandMetadata,
       });
     }
   }
@@ -541,6 +613,7 @@ function parseChatCommand(value: unknown): ChatCommand | undefined {
     ...(hint === undefined ? {} : { hint }),
     ...(aliases === undefined ? {} : { aliases: aliases as string[] }),
     ...(parsedSubcommands === undefined ? {} : { subcommands: parsedSubcommands }),
+    ...metadata,
   };
 }
 
@@ -636,13 +709,34 @@ function chatDetailsSnapshotCopy(snapshot: ChatDetailsSnapshot): ChatDetailsSnap
   };
 }
 
+function chatCommandSuggestionMetadataCopy(
+  metadata: ChatCommandSuggestionMetadata,
+): ChatCommandSuggestionMetadata {
+  return {
+    ...metadata,
+    ...(metadata.options === undefined ? {} : {
+      options: metadata.options.map((option) => ({
+        ...option,
+        ...(option.values === undefined ? {} : { values: [...option.values] }),
+      })),
+    }),
+    ...(metadata.values === undefined ? {} : { values: [...metadata.values] }),
+  };
+}
+
 function chatCommandsSnapshotCopy(snapshot: ChatCommandsSnapshot): ChatCommandsSnapshot {
   return {
     ...snapshot,
     commands: snapshot.commands.map((command) => ({
       ...command,
+      ...chatCommandSuggestionMetadataCopy(command),
       ...(command.aliases === undefined ? {} : { aliases: [...command.aliases] }),
-      ...(command.subcommands === undefined ? {} : { subcommands: command.subcommands.map((subcommand) => ({ ...subcommand })) }),
+      ...(command.subcommands === undefined ? {} : {
+        subcommands: command.subcommands.map((subcommand) => ({
+          ...subcommand,
+          ...chatCommandSuggestionMetadataCopy(subcommand),
+        })),
+      }),
     })),
   };
 }

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type {
   BotIdentity,
   ChatTarget,
+  ChatCommandSuggestion,
   ChannelService,
   ChannelCommandHandler,
   CoreServiceConfig,
@@ -24,14 +25,7 @@ export interface TestOmpAvailableCommand {
   subcommands?: Array<{ name: string; description?: string; usage?: string }>;
 }
 
-export interface TestChatCommandSuggestion {
-  name: string;
-  source: "channel" | "omp";
-  description?: string;
-  hint?: string;
-  aliases?: string[];
-  subcommands?: Array<{ name: string; description?: string; hint?: string }>;
-}
+export type TestChatCommandSuggestion = ChatCommandSuggestion;
 
 export interface TestChatCommandsSnapshot extends ChatTarget {
   version: 1;

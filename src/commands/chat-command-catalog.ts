@@ -18,11 +18,14 @@ const encoder = new TextEncoder();
 type BuiltinCommandPresentation = {
   description: string;
   hint?: string;
+  acceptsText?: boolean;
+  options?: ChatCommandSuggestion["options"];
+  values?: ChatCommandSuggestion["values"];
   subcommands?: ChatCommandSuggestion["subcommands"];
 };
 const BUILTIN_PRESENTATION: Record<BuiltinAction, BuiltinCommandPresentation> = {
-  new: { description: "创建新会话", hint: "[目录]" },
-  move: { description: "保留当前会话并迁移工作目录", hint: "<目录>" },
+  new: { description: "创建新会话", hint: "[目录]", acceptsText: true },
+  move: { description: "保留当前会话并迁移工作目录", hint: "<目录>", acceptsText: true },
   bind: {
     description: "绑定当前主群的 Loop workspace",
     hint: "loop <workspace>",
@@ -30,14 +33,16 @@ const BUILTIN_PRESENTATION: Record<BuiltinAction, BuiltinCommandPresentation> = 
       name: "loop",
       description: "绑定当前主群的 Loop workspace",
       hint: "<Loop workspace 名称、slug、ID 或同源 Fleet issue/project 链接>",
+      acceptsText: true,
     }],
   },
   thread: { description: "在当前群或子区使用子区命令" },
-  fork: { description: "分叉当前会话历史到新子区", hint: "[子区名称]" },
+  fork: { description: "分叉当前会话历史到新子区", hint: "[子区名称]", acceptsText: true },
   cancel: { description: "取消当前任务并清除排队消息" },
   review: {
     description: "在独立会话审查当前项目变更",
     hint: "[审查重点]",
+    acceptsText: true,
     subcommands: [{ name: "stop", description: "停止当前聊天的审查" }],
   },
   commit: {
@@ -52,34 +57,52 @@ const BUILTIN_PRESENTATION: Record<BuiltinAction, BuiltinCommandPresentation> = 
     hint: "[show|set|pause|resume|drop|budget]",
     subcommands: [
       { name: "show", description: "查看当前目标状态" },
-      { name: "set", description: "设置目标", hint: "[--budget N] <目标>" },
+      {
+        name: "set",
+        description: "设置目标",
+        hint: "[--budget N] <目标>",
+        acceptsText: true,
+        options: [{
+          name: "--budget",
+          valueHint: "正整数",
+          description: "设置创建时的 token 预算，必须是正整数；目标创建后不可修改。",
+        }],
+      },
       { name: "pause", description: "暂停目标" },
       { name: "resume", description: "恢复目标" },
       { name: "drop", description: "清除目标" },
-      { name: "budget", description: "查看或设置预算", hint: "[N|off]" },
+      { name: "budget", description: "查看或设置预算", hint: "[N|off]", acceptsText: true, values: ["off"] },
     ],
   },
-  btw: { description: "在当前绑定会话旁路提问", hint: "<问题>" },
-  restart: { description: "重启 channel，在途任务重启后续接", hint: "[now]" },
+  btw: { description: "在当前绑定会话旁路提问", hint: "<问题>", acceptsText: true },
+  restart: { description: "重启 channel，在途任务重启后续接", hint: "[now]", values: ["now"] },
   mode: {
     description: "查看或设置新消息的追加方式",
     hint: "[steer|queue]",
+    values: ["steer", "queue"],
     subcommands: [
       { name: "steer", description: "立即追加到当前回合" },
       { name: "queue", description: "排到当前回合之后" },
     ],
   },
-  queue: { description: "将消息排到当前任务之后", hint: "<文本>" },
+  queue: { description: "将消息排到当前任务之后", hint: "<文本>", acceptsText: true },
   interrupt: { description: "中断当前回合并保留排队消息" },
   watch: {
     description: "查看或停止当前聊天的 watch",
     hint: "[list|<id>|stop <id|all>]",
+    acceptsText: true,
     subcommands: [
       { name: "list", description: "列出当前聊天的 watch" },
-      { name: "stop", description: "停止 watch", hint: "<id|all>" },
+      {
+        name: "stop",
+        description: "停止 watch",
+        hint: "<id|all>",
+        acceptsText: true,
+        values: ["all"],
+      },
     ],
   },
-  switch: { description: "查看或切换本聊天的模型", hint: "[provider|模型]" },
+  switch: { description: "查看或切换本聊天的模型", hint: "[provider|模型]", acceptsText: true },
   "autoresearch-history": { description: "导出本聊天最近一次研究的完整记录" },
 };
 
@@ -96,7 +119,14 @@ function threadSuggestion(target: ChatTarget): ChatCommandSuggestion {
       source: "channel",
       description: "新建隔离子区并派发任务，或设置子区默认模型",
       hint: "<任务>",
-      subcommands: [{ name: "model", description: "在主群设置、查询或清除子区默认模型", hint: "[选择器|clear]" }],
+      acceptsText: true,
+      subcommands: [{
+        name: "model",
+        description: "在主群设置、查询或清除子区默认模型",
+        hint: "[选择器|clear]",
+        acceptsText: true,
+        values: ["clear"],
+      }],
     };
   }
   return {
@@ -104,8 +134,21 @@ function threadSuggestion(target: ChatTarget): ChatCommandSuggestion {
     source: "channel",
     description: "管理当前子区工作区",
     subcommands: [
-      { name: "merge", description: "合并隔离工作区" },
-      { name: "remove", description: "清理当前子区工作区与分支", hint: "[--force]" },
+      {
+        name: "merge",
+        description: "合并隔离工作区",
+        hint: "[补充说明]",
+        acceptsText: true,
+      },
+      {
+        name: "remove",
+        description: "清理当前子区工作区与分支",
+        hint: "[--force]",
+        options: [{
+          name: "--force",
+          description: "普通子区中的 --force 可跳过未提交改动和未合并分支的默认保护，可能丢失工作区改动或删除分支；使用前确认资源可丢弃。",
+        }],
+      },
     ],
   };
 }
@@ -135,6 +178,9 @@ function channelSuggestions(
       source: "channel",
       description: presentation.description,
       ...(presentation.hint === undefined ? {} : { hint: presentation.hint }),
+      ...(presentation.acceptsText === undefined ? {} : { acceptsText: presentation.acceptsText }),
+      ...(presentation.options === undefined ? {} : { options: presentation.options }),
+      ...(presentation.values === undefined ? {} : { values: presentation.values }),
       ...(aliases.length === 0 ? {} : { aliases }),
       ...(presentation.subcommands === undefined ? {} : { subcommands: presentation.subcommands }),
     });
@@ -145,6 +191,7 @@ function channelSuggestions(
       name: "tan",
       source: "channel",
       description: "分叉当前会话并在新子区独立执行",
+      acceptsText: true,
       hint: "<用户请求>",
     });
   }

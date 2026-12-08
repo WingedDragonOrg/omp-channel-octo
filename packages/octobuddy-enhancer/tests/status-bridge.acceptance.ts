@@ -62,18 +62,26 @@ type ChatDetailsSnapshot = {
   tasks: { workspaceId: string; taskId: string; title: string | null; status: string | null; url: string | null }[];
 };
 
+type ChatCommandOption = { name: string; description?: string; valueHint?: string; values?: string[] };
+type ChatCommandSuggestionMetadata = {
+  acceptsText?: boolean;
+  options?: ChatCommandOption[];
+  values?: string[];
+};
+type ChatCommandSubcommand = ChatCommandSuggestionMetadata & { name: string; description?: string; hint?: string };
+type ChatCommand = ChatCommandSuggestionMetadata & {
+  name: string;
+  source: "channel" | "omp";
+  description?: string;
+  hint?: string;
+  aliases?: string[];
+  subcommands?: ChatCommandSubcommand[];
+};
 type ChatCommandsSnapshot = {
   version: 1;
   channelType: 1 | 2 | 5;
   channelId: string;
-  commands: {
-    name: string;
-    source: "channel" | "omp";
-    description?: string;
-    hint?: string;
-    aliases?: string[];
-    subcommands?: { name: string; description?: string; hint?: string }[];
-  }[];
+  commands: ChatCommand[];
   omp: "available" | "unavailable";
 };
 
@@ -227,6 +235,12 @@ function chatCommandsSnapshotFor(target: ChatStatusTarget): ChatCommandsSnapshot
         source: "channel",
         description: `Status for ${target.channelId}`,
         aliases: ["st"],
+        acceptsText: false,
+        options: [
+          { name: "--format", description: "Output format", values: ["text", "json"] },
+          { name: "--budget", description: "Token budget", valueHint: "positive integer" },
+        ],
+        values: ["brief", "full"],
       },
       {
         name: "switch",
@@ -234,8 +248,24 @@ function chatCommandsSnapshotFor(target: ChatStatusTarget): ChatCommandsSnapshot
         description: "Switch the active model",
         hint: "<model>",
         subcommands: [
-          { name: "model", description: "Switch model", hint: "<name>" },
-          { name: "memory mm list", description: "List memory", hint: "<scope>" },
+          {
+            name: "model",
+            description: "Switch model",
+            hint: "<name>",
+            acceptsText: true,
+            options: [
+              { name: "--thinking", description: "Thinking budget", values: ["low", "high"] },
+              { name: "--max-tokens", valueHint: "positive integer" },
+            ],
+            values: ["gpt-5", "claude-3.7"],
+          },
+          {
+            name: "memory mm list",
+            description: "List memory",
+            hint: "<scope>",
+            acceptsText: false,
+            values: ["user", "project"],
+          },
         ],
       },
       { name: "skill:review", source: "omp", description: "Run an OMP skill" },

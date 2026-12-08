@@ -89,8 +89,14 @@ type AgentHubResult =
   | { state: "unconfigured" | "offline" | "unauthorized" | "invalid"; lastSuccess?: AgentHubSnapshot };
 
 
-type ChatCommandSubcommand = { name: string; description?: string; hint?: string };
-type ChatCommand = {
+type ChatCommandOption = { name: string; description?: string; valueHint?: string; values?: string[] };
+type ChatCommandSuggestionMetadata = {
+  acceptsText?: boolean;
+  options?: ChatCommandOption[];
+  values?: string[];
+};
+type ChatCommandSubcommand = ChatCommandSuggestionMetadata & { name: string; description?: string; hint?: string };
+type ChatCommand = ChatCommandSuggestionMetadata & {
   name: string;
   source: "channel" | "omp";
   description?: string;
@@ -249,11 +255,30 @@ function chatCommandsSnapshotFor(target: ChatTarget, commandCount = 3): ChatComm
     name: `skill-${String(index + 1).padStart(3, "0")}`,
     source: index < 2 ? "channel" : "omp",
     description: `Catalog entry ${index + 1}`,
-    ...(index === 0 ? { hint: "<path>", aliases: ["sk"] } : {}),
+    ...(index === 0 ? {
+      hint: "<path>",
+      aliases: ["sk"],
+      acceptsText: true,
+      options: [
+        { name: "--format", description: "Output format", values: ["json", "text"] },
+        { name: "--budget", description: "Token budget", valueHint: "positive integer" },
+      ],
+      values: ["docs/overview.md"],
+    } : {}),
     ...(index === 1 ? {
       subcommands: [
-        { name: "model", description: "Switch model", hint: "<name>" },
-        { name: "memory mm list", description: "List memory", hint: "<scope>" },
+        {
+          name: "model",
+          description: "Switch model",
+          hint: "<name>",
+          acceptsText: true,
+          options: [
+            { name: "--thinking", description: "Thinking budget", values: ["low", "high"] },
+            { name: "--max-tokens", valueHint: "positive integer" },
+          ],
+          values: ["gpt-5", "claude-3.7"],
+        },
+        { name: "memory mm list", description: "List memory", hint: "<scope>", acceptsText: false, values: ["user", "project"] },
       ],
     } : {}),
   }));
@@ -1116,6 +1141,119 @@ test("queries authenticated chat commands with the exact identity and optional m
     channelId: target.channelId,
     authorization: `Bearer ${bearerToken}`,
   }]);
+}, 10_000);
+
+test("rejects invalid command suggestion metadata at command and subcommand levels", async () => {
+  const clientModule = await loadStatusClient();
+  const target: ChatTarget = { channelType: 2, channelId: "group-invalid-command-suggestions" };
+  const commands = chatCommandsSnapshotFor(target, 2);
+  const rootCommand = commands.commands[0]!;
+  const subcommandParent = commands.commands[1]!;
+  const modelSubcommand = subcommandParent.subcommands![0]!;
+  const invalidSnapshots: unknown[] = [
+    { ...commands, commands: [{ ...rootCommand, acceptsText: "yes" }] },
+    { ...commands, commands: [{ ...rootCommand, options: "not-an-array" }] },
+    { ...commands, commands: [{ ...rootCommand, options: [{ name: " " }] }] },
+    { ...commands, commands: [{ ...rootCommand, options: [{ name: "--format", description: false }] }] },
+    { ...commands, commands: [{ ...rootCommand, options: [{ name: "--format", values: ["json", 1] }] }] },
+    { ...commands, commands: [{ ...rootCommand, options: [{ name: "--budget", valueHint: 1 }] }] },
+    {
+      ...commands,
+      commands: [{
+        ...subcommandParent,
+        subcommands: [{ ...modelSubcommand, options: [{ name: "--budget", valueHint: null }] }],
+      }],
+    },
+    { ...commands, commands: [{ ...rootCommand, values: Array.from({ length: 501 }, () => "value") }] },
+    { ...commands, commands: [{ ...rootCommand, options: Array.from({ length: 101 }, (_, index) => ({ name: `--option-${index}` })) }] },
+    {
+      ...commands,
+      commands: [{
+        ...subcommandParent,
+        subcommands: [{ ...modelSubcommand, acceptsText: 1 }],
+      }],
+    },
+    {
+      ...commands,
+      commands: [{
+        ...subcommandParent,
+        subcommands: [{
+          ...modelSubcommand,
+          options: [{ name: "--thinking", values: "low" }],
+        }],
+      }],
+    },
+    {
+      ...commands,
+      commands: [{
+        ...subcommandParent,
+        subcommands: [{
+          ...modelSubcommand,
+          values: ["gpt-5", false],
+        }],
+      }],
+    },
+  ];
+  const legacySnapshot: ChatCommandsSnapshot = {
+    ...commands,
+    commands: [{ name: "legacy", source: "channel" }],
+  };
+  const responses = [...invalidSnapshots, legacySnapshot];
+  let responseIndex = 0;
+
+  await withTempDirectory(async (directory) => {
+    await withLocalHttpFixture(() => statusResponse(responses[responseIndex++]!), async (fixture) => {
+      const configPath = join(directory, "status-client.json");
+      await writeConfig(configPath, fixture.baseUrl);
+      const client = clientModule.createStatusClient({ configPath });
+      expectChatCommandsQuery(client);
+      for (const _ of invalidSnapshots) {
+        expect(await client.getChatCommands(target)).toEqual({ state: "invalid" });
+      }
+      expect(await client.getChatCommands(target)).toEqual({ state: "online", snapshot: legacySnapshot });
+    });
+  });
+}, 10_000);
+
+test("copies nested command suggestion metadata in returned and offline-cached snapshots", async () => {
+  const clientModule = await loadStatusClient();
+  const target: ChatTarget = { channelType: 5, channelId: "group-command-suggestion-copy" };
+  const commands = chatCommandsSnapshotFor(target, 2);
+  let online = true;
+
+  await withTempDirectory(async (directory) => {
+    await withLocalHttpFixture(() => online
+      ? statusResponse(commands)
+      : statusResponse({ error: { code: "unavailable" } }, 503), async (fixture) => {
+      const configPath = join(directory, "status-client.json");
+      await writeConfig(configPath, fixture.baseUrl);
+      const client = clientModule.createStatusClient({ configPath });
+      expectChatCommandsQuery(client);
+
+      const result = await client.getChatCommands(target);
+      expect(result).toEqual({ state: "online", snapshot: commands });
+      if (result.state !== "online") return;
+      result.snapshot.commands[0]!.values![0] = "mutated-positional";
+      result.snapshot.commands[0]!.options![0]!.name = "--mutated";
+      result.snapshot.commands[0]!.options![0]!.values![0] = "mutated-option";
+      result.snapshot.commands[0]!.options![1]!.valueHint = "mutated-root-hint";
+      result.snapshot.commands[1]!.subcommands![0]!.values![0] = "mutated-subcommand";
+      result.snapshot.commands[1]!.subcommands![0]!.options![0]!.name = "--mutated-subcommand";
+      result.snapshot.commands[1]!.subcommands![0]!.options![0]!.values![0] = "mutated-subcommand-option";
+      result.snapshot.commands[1]!.subcommands![0]!.options![1]!.valueHint = "mutated-subcommand-hint";
+
+      online = false;
+      const firstFailure = await client.getChatCommands(target);
+      expect(firstFailure).toEqual({ state: "offline", lastSuccess: commands });
+      if (firstFailure.state !== "offline" || firstFailure.lastSuccess === undefined) return;
+      firstFailure.lastSuccess.commands[0]!.values![0] = "mutated-offline-positional";
+      firstFailure.lastSuccess.commands[0]!.options![0]!.values![0] = "mutated-offline-option";
+      firstFailure.lastSuccess.commands[0]!.options![1]!.valueHint = "mutated-offline-value-hint";
+      firstFailure.lastSuccess.commands[1]!.subcommands![0]!.values![0] = "mutated-offline-subcommand";
+
+      expect(await client.getChatCommands(target)).toEqual({ state: "offline", lastSuccess: commands });
+    });
+  });
 }, 10_000);
 
 test("preserves optional command-catalog refresh status and rejects invalid values", async () => {

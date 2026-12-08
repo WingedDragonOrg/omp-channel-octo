@@ -9,13 +9,24 @@ import { chromium, type Browser, type Page } from "playwright";
 type ChannelType = 1 | 2 | 5;
 type ChatTarget = { channelType: ChannelType; channelId: string };
 
-type CommandSubcommand = { name: string; description?: string; hint?: string };
+type CommandOption = { name: string; description?: string; values?: string[]; valueHint?: string };
+type CommandSubcommand = {
+  name: string;
+  description?: string;
+  hint?: string;
+  acceptsText?: boolean;
+  options?: CommandOption[];
+  values?: string[];
+};
 type Command = {
   name: string;
   source: "channel" | "omp";
   description?: string;
   hint?: string;
   aliases?: string[];
+  acceptsText?: boolean;
+  options?: CommandOption[];
+  values?: string[];
   subcommands?: CommandSubcommand[];
 };
 
@@ -270,6 +281,8 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
       editor.addEventListener("keydown", (event) => {
         const keyboard = event as KeyboardEvent;
         if (keyboard.key === "Enter" && !keyboard.shiftKey && !keyboard.isComposing && keyboard.keyCode !== 229) {
+          // Observe the send action without letting contenteditable insert its native line break.
+          keyboard.preventDefault();
           testWindow.__octoTestState.sends += 1;
         }
       });
@@ -418,6 +431,212 @@ test("filters by name and alias and completes with arrow, tab, mouse, and subcom
   }
 });
 
+test("recognized commands accept arguments and suggest only structured options", async () => {
+  const harness = await createHarness({
+    omp: "unavailable",
+    commands: [
+      { name: "btw", source: "channel", hint: "<问题>" },
+      { name: "legacy", source: "channel", hint: "[--ghost]" },
+      {
+        name: "thread",
+        source: "channel",
+        acceptsText: true,
+        subcommands: [{
+          name: "remove",
+          description: "清理工作区",
+          acceptsText: true,
+          options: [
+            { name: "--force", description: "强制删除" },
+            { name: "--budget", description: "设置预算", valueHint: "正整数" },
+          ],
+        }],
+      },
+      {
+        name: "budget",
+        source: "channel",
+        options: [{ name: "--mode", description: "执行模式", values: ["safe", "fast"] }],
+        values: ["basic", "premium"],
+      },
+    ],
+  });
+  try {
+    const editor = harness.page.locator(editorSelector);
+    await resetEditor(harness.page, "/btw 进度如何了", 10);
+    await waitForNote(harness.page, "参数：<问题>");
+    expect(await harness.page.locator(noteSelector).innerText()).not.toContain("OMP 命令不可用");
+    await harness.page.keyboard.press("Enter");
+    expect((await harness.state()).sends).toBe(1);
+
+    await resetEditor(harness.page, "/legacy --");
+    await waitForMenu(harness.page);
+    expect(await itemCount(harness.page)).toBe(0);
+    await harness.page.keyboard.press("Enter");
+    expect((await harness.state()).sends).toBe(2);
+
+    await resetEditor(harness.page, "/thread remove --fo");
+    await waitForCandidate(harness.page, "--force");
+    expect(await harness.page.locator('[data-command-name="--force"]').innerText()).toContain("强制删除");
+    await harness.page.keyboard.press("Tab");
+    expect(await editor.innerText()).toBe("/thread remove --force");
+    expect((await harness.state()).sends).toBe(2);
+
+    await resetEditor(harness.page, "/thread remove --force ");
+    await waitForCandidate(harness.page, "--budget");
+    expect(await harness.page.locator('[data-command-name="--force"]').count()).toBe(0);
+    expect(await harness.page.locator('[data-command-name="--budget"]').innerText()).toContain("正整数");
+
+    await resetEditor(harness.page, "/thread remove --budget unlisted");
+    await waitForNote(harness.page, "值：正整数");
+    expect(await itemCount(harness.page)).toBe(0);
+    await harness.page.keyboard.press("Enter");
+    expect((await harness.state()).sends).toBe(3);
+
+    await resetEditor(harness.page, "/budget --mode");
+    await waitForCandidate(harness.page, "--mode");
+    await harness.page.keyboard.press("Enter");
+    expect(await editor.innerText()).toBe("/budget --mode ");
+    await waitForCandidate(harness.page, "safe");
+    await waitForCandidate(harness.page, "fast");
+    expect((await harness.state()).sends).toBe(3);
+
+    await resetEditor(harness.page, "/budget --mode f");
+    await waitForCandidate(harness.page, "fast");
+    await harness.page.keyboard.press("Enter");
+    expect(await editor.innerText()).toBe("/budget --mode fast");
+    expect((await harness.state()).sends).toBe(3);
+
+    await resetEditor(harness.page, "/budget pre");
+    await waitForCandidate(harness.page, "premium");
+    await harness.page.keyboard.press("Tab");
+    expect(await editor.innerText()).toBe("/budget premium");
+    expect((await harness.state()).sends).toBe(3);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("fixed subcommands and free text coexist, and completed subcommands reveal options", async () => {
+  const harness = await createHarness({
+    commands: [
+      {
+        name: "thread",
+        source: "channel",
+        acceptsText: true,
+        subcommands: [{ name: "remove", description: "清理工作区" }],
+      },
+      {
+        name: "search",
+        source: "channel",
+        subcommands: [{ name: "query", acceptsText: true }],
+      },
+      {
+        name: "watch",
+        source: "channel",
+        subcommands: [
+          { name: "stop all", description: "停止全部任务", options: [{ name: "--force", description: "强制停止" }] },
+          { name: "start all", description: "启动全部任务" },
+        ],
+      },
+    ],
+  });
+  try {
+    const editor = harness.page.locator(editorSelector);
+    await typeCommand(harness.page, "/thread free-form message");
+    await waitForMenu(harness.page);
+    expect(await itemCount(harness.page)).toBe(0);
+    expect(await harness.page.locator(noteSelector).innerText()).not.toContain("没有匹配的子命令");
+    await harness.page.keyboard.press("Enter");
+    expect((await harness.state()).sends).toBe(1);
+
+    await resetEditor(harness.page, "/search query arbitrary words");
+    await waitForMenu(harness.page);
+    expect(await itemCount(harness.page)).toBe(0);
+    await harness.page.keyboard.press("Enter");
+    expect((await harness.state()).sends).toBe(2);
+
+    await resetEditor(harness.page, "/watch sto");
+    await waitForCandidate(harness.page, "stop all");
+    await harness.page.keyboard.press("Enter");
+    expect(await editor.innerText()).toMatch(/^\/watch stop all\s*$/);
+    expect(await harness.page.locator('[data-command-name="--force"]').count()).toBe(1);
+    expect((await harness.state()).sends).toBe(2);
+
+    await resetEditor(harness.page, "/watch stop all");
+    await waitForCandidate(harness.page, "stop all");
+    await harness.page.keyboard.press("Enter");
+    expect(await editor.innerText()).toBe("/watch stop all");
+    expect((await harness.state()).sends).toBe(3);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("description search is ranked after name matches and exact command Enter sends", async () => {
+  const harness = await createHarness({
+    commands: [
+      { name: "pub", source: "channel", description: "Exact name" },
+      { name: "publish", source: "omp", aliases: ["pub"], description: "Publish build artifacts" },
+      { name: "publisher", source: "omp", description: "Publish a release" },
+      { name: "archive", source: "omp", aliases: ["pub"], description: "Store content" },
+      { name: "deploy", source: "channel", description: "Publish build artifacts" },
+    ],
+  });
+  try {
+    await typeCommand(harness.page, "/pub");
+    await waitForCandidate(harness.page, "/publish");
+    const ranked = await harness.page.locator(itemSelector).evaluateAll((items) =>
+      items.map((item) => item.getAttribute("data-command-name")));
+    expect(ranked).toEqual(["/pub", "/publish", "/publisher", "/archive", "/deploy"]);
+
+    await resetEditor(harness.page, "/artifacts");
+    await waitForCandidate(harness.page, "/deploy");
+    expect(await harness.page.locator('[data-command-name="/deploy"]').count()).toBe(1);
+
+    await resetEditor(harness.page, "/deploy");
+    await waitForCandidate(harness.page, "/deploy");
+    await harness.page.keyboard.press("Enter");
+    expect(await harness.page.locator(editorSelector).innerText()).toBe("/deploy");
+    expect((await harness.state()).sends).toBe(1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("partial command completion preserves text after the caret and its position", async () => {
+  const harness = await createHarness({ commands: [{ name: "status", source: "channel" }] });
+  try {
+    await resetEditor(harness.page, "/sta --keep trailing", 4);
+    await waitForCandidate(harness.page, "/status");
+    await harness.page.keyboard.press("Enter");
+    expect(await harness.page.locator(editorSelector).innerText()).toBe("/status --keep trailing");
+    expect(await harness.page.evaluate(() => {
+      const editor = document.querySelector('.wk-messageinput-editor [contenteditable="true"]');
+      const selection = window.getSelection();
+      if (!editor || !selection?.anchorNode) return -1;
+      const range = document.createRange();
+      range.selectNodeContents(editor);
+      range.setEnd(selection.anchorNode, selection.anchorOffset);
+      return range.toString().length;
+    })).toBe("/status".length);
+    expect((await harness.state()).sends).toBe(0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("an offline command catalog stays unknown rather than reporting no command match", async () => {
+  const harness = await createHarness({ getCommands: () => ({ state: "offline" }) });
+  try {
+    await typeCommand(harness.page, "/not-in-catalog");
+    await waitForNote(harness.page, "命令目录不可用");
+    expect(await harness.page.locator(noteSelector).innerText()).not.toContain("没有匹配的命令");
+    await harness.page.keyboard.press("Enter");
+    expect((await harness.state()).sends).toBe(1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 test("multi-word subcommands filter and complete while preserving trailing arguments", async () => {
   const commands: Command[] = [
     {
@@ -445,14 +664,14 @@ test("multi-word subcommands filter and complete while preserving trailing argum
     expect(await editor.innerText()).toBe("/switch memory mm list --scope project");
     expect((await harness.state()).sends).toBe(0);
 
-    // A fully typed single-word subcommand still must not consume the arguments following it.
+    // Enter sends an exact subcommand without consuming the trailing arguments.
     await resetEditor(harness.page, "/switch model --fast", 13);
     await waitForMenu(harness.page);
     await waitForCandidate(harness.page, "model");
     expect(await harness.page.locator('[data-command-name="model"]').innerText()).toContain("<model>");
     await harness.page.keyboard.press("Enter");
     expect(await editor.innerText()).toBe("/switch model --fast");
-    expect((await harness.state()).sends).toBe(0);
+    expect((await harness.state()).sends).toBe(1);
   } finally {
     await harness.cleanup();
   }

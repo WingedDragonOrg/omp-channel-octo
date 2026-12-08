@@ -195,6 +195,14 @@ test("thread command caches follow parent binding changes for unbound and unpinn
       expect(loading?.refreshing).toBe(true);
       const initial = await waitForSettledChatCommands(harness.service, target, signal);
       expect(initial?.commands.some(item => item.name === "parent-project-a")).toBe(true);
+      const threadSuggestion = initial?.commands.find(item => item.name === "thread");
+      expect(threadSuggestion?.subcommands).toMatchObject([
+        { name: "merge", hint: "[补充说明]", acceptsText: true },
+        { name: "remove", options: [{ name: "--force" }] },
+      ]);
+      const forceDescription = threadSuggestion?.subcommands?.find(item => item.name === "remove")?.options?.[0]?.description;
+      expect(forceDescription).toContain("未提交改动");
+      expect(forceDescription).toContain("未合并分支");
     }
 
     seedBinding(harness.store, harness.bot.uid, parent, cwdB, "parent-b");
@@ -459,21 +467,51 @@ test("channel commands win over OMP aliases while project and skill suggestions 
     expect(snapshot?.commands.find(command => command.name === "retry")?.source).toBe("omp");
     expect(snapshot?.commands.find(command => command.name === "file-command")?.source).toBe("omp");
     expect(snapshot?.commands.find(command => command.name === "skill-command")?.source).toBe("omp");
+    const ompSkillSuggestion = snapshot?.commands.find(command => command.name === "skill-command");
+    expect(ompSkillSuggestion).not.toHaveProperty("acceptsText");
+    expect(ompSkillSuggestion).not.toHaveProperty("options");
+    expect(ompSkillSuggestion).not.toHaveProperty("values");
     expect(commandNames).not.toContain("interactive-extension");
     expect(snapshot?.commands.find(command => command.name === "custom")?.source).toBe("channel");
     const subcommands = (name: string) => snapshot?.commands.find(command => command.name === name)?.subcommands ?? [];
+    expect(snapshot?.commands.find(command => command.name === "thread")).toMatchObject({
+      acceptsText: true,
+      subcommands: [{ name: "model", acceptsText: true, values: ["clear"] }],
+    });
     expect(subcommands("goal").map(command => command.name)).toEqual(["show", "set", "pause", "resume", "drop", "budget"]);
-    expect(subcommands("goal").find(command => command.name === "set")?.hint).toBe("[--budget N] <目标>");
+    const goalSet = subcommands("goal").find(command => command.name === "set");
+    expect(goalSet).toMatchObject({
+      hint: "[--budget N] <目标>",
+      acceptsText: true,
+      options: [{ name: "--budget", valueHint: "正整数" }],
+    });
+    expect(goalSet?.options?.[0]?.description).toContain("正整数");
+    expect(subcommands("goal").find(command => command.name === "budget")).toMatchObject({
+      acceptsText: true,
+      values: ["off"],
+    });
     expect(subcommands("mode").map(command => command.name)).toEqual(["steer", "queue"]);
+    expect(snapshot?.commands.find(command => command.name === "mode")).toMatchObject({ values: ["steer", "queue"] });
+    expect(snapshot?.commands.find(command => command.name === "restart")).toMatchObject({ values: ["now"] });
     expect(subcommands("commit").map(command => command.name)).toEqual(["stop"]);
     expect(subcommands("review").map(command => command.name)).toEqual(["stop"]);
     expect(subcommands("watch").map(command => command.name)).toEqual(["list", "stop"]);
-    expect(subcommands("watch").find(command => command.name === "stop")?.hint).toBe("<id|all>");
+    expect(subcommands("watch").find(command => command.name === "stop")).toMatchObject({
+      hint: "<id|all>",
+      acceptsText: true,
+      values: ["all"],
+    });
     expect(subcommands("bind")).toMatchObject([{
       name: "loop",
       hint: "<Loop workspace 名称、slug、ID 或同源 Fleet issue/project 链接>",
+      acceptsText: true,
     }]);
-    expect(subcommands("thread")).toMatchObject([{ name: "model", hint: "[选择器|clear]" }]);
+    expect(subcommands("thread")).toMatchObject([{
+      name: "model",
+      hint: "[选择器|clear]",
+      acceptsText: true,
+      values: ["clear"],
+    }]);
     expect(snapshot?.commands.find(command => command.name === "advisor")?.subcommands).toEqual([
       { name: "status", description: "Show status", hint: "advisor status" },
     ]);
