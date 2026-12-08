@@ -966,7 +966,6 @@ class OctoBuddyHost {
           expression: `(async () => {
             const link = [...document.querySelectorAll('link[rel="modulepreload"]')]
               .find(element => /\\/App-[^/]+\\.js$/.test(element.href));
-    if (request.api === "inputHistory") return this.handleInputHistory(plugin, attachment, contextId, request);
             const module = await import(link.href);
             const chat = module.i.shared.openChannel;
             return { channelType: chat?.channelType, channelId: chat?.channelID };
