@@ -33,6 +33,7 @@ import {
   waitForStatus,
   type FakePrompt,
 } from "./fixtures/core-fakes.ts";
+import { createTestRegistrationGuard } from "./fixtures/test-registration-guard.ts";
 
 const MAX_BYTES = 1024 * 1024;
 /** 12 字节的假 PNG 头：落盘字节数必须与 fixture 注册的远端字节完全一致。 */
@@ -124,6 +125,7 @@ async function createAttachmentHarness(
     config,
     transport,
     workerFactory: workers,
+    botRegistration: createTestRegistrationGuard(),
     ...(options.commandHandlers === undefined ? {} : { commandHandlers: options.commandHandlers }),
   });
   await service.start();
@@ -894,6 +896,130 @@ test("「这个」群历史关闭：即使唯一文件也不关联，正文逐�
     await closeAttachmentHarness(harness);
   }
 });
+test("a valid text quote prevents implicit history attachment association", async () => {
+  const harness = await createAttachmentHarness({ groupHistory: { enabled: true, maxMessages: 50 } });
+  const target: ChatTarget = { channelId: "group-allowed", channelType: 2 };
+  const url = "https://cdn.example.test/quoted-history.xlsx";
+  harness.transport.attachmentBodies.set(url, XLSX_BYTES);
+  const now = Date.now();
+  try {
+    await harness.service.submitInbound(
+      inbound({
+        messageId: "quoted-history-file",
+        ...target,
+        senderId: "owner-1",
+        text: "",
+        messageSeq: 360,
+        messageTimestamp: now - 60_000,
+        attachments: [attachment(url, "file", "prior.xlsx", { size: XLSX_BYTES.byteLength })],
+      }),
+    );
+    const message = inbound({
+      messageId: "text-quote-no-association",
+      ...target,
+      text: "请看引用",
+      mentionedUserIds: [harness.bot.uid],
+      quoted: { senderName: "Uploader", text: "Please review the previous workbook." },
+      messageSeq: 362,
+      messageTimestamp: now,
+    });
+    await submitAndWaitForIngressHandoff(harness, message);
+    await harness.workers.waitForPromptCount(1);
+    await waitForStatus(harness.service, target, (status) => status.state === "completed");
+
+    expect(harness.transport.downloadRequests).toHaveLength(0);
+    const prompt = harness.workers.prompts[0]!.text;
+    expect(prompt).toContain("[引用 Uploader]\nPlease review the previous workbook.");
+    expect(prompt).not.toContain("未携带附件或显式引用");
+    expect(attachmentPathsFromPrompt(prompt)).toHaveLength(0);
+  } finally {
+    await closeAttachmentHarness(harness);
+  }
+});
+
+test("an unusable quoted-text placeholder does not block ordinary history association", async () => {
+  const harness = await createAttachmentHarness({ groupHistory: { enabled: true, maxMessages: 50 } });
+  const target: ChatTarget = { channelId: "group-allowed", channelType: 2 };
+  const url = "https://cdn.example.test/unusable-quote-history.xlsx";
+  harness.transport.attachmentBodies.set(url, XLSX_BYTES);
+  const now = Date.now();
+  try {
+    await harness.service.submitInbound(
+      inbound({
+        messageId: "unusable-quote-history-file",
+        ...target,
+        senderId: "owner-1",
+        text: "",
+        messageSeq: 360,
+        messageTimestamp: now - 60_000,
+        attachments: [attachment(url, "file", "prior.xlsx", { size: XLSX_BYTES.byteLength })],
+      }),
+    );
+    const message = inbound({
+      messageId: "unusable-quote-association",
+      ...target,
+      text: "这个",
+      mentionedUserIds: [harness.bot.uid],
+      quoted: { senderName: "Uploader", text: " \n " },
+      messageSeq: 362,
+      messageTimestamp: now,
+    });
+    await submitAndWaitForIngressHandoff(harness, message);
+    await harness.workers.waitForPromptCount(1);
+    await waitForStatus(harness.service, target, (status) => status.state === "completed");
+
+    expect(harness.transport.downloadRequests.map(({ url: requestedUrl }) => requestedUrl)).toEqual([url]);
+    expect(attachmentPathsFromPrompt(harness.workers.prompts[0]!.text)).toHaveLength(1);
+  } finally {
+    await closeAttachmentHarness(harness);
+  }
+});
+
+test("quoted media stays explicit instead of associating a different history attachment", async () => {
+  const harness = await createAttachmentHarness({ groupHistory: { enabled: true, maxMessages: 50 } });
+  const target: ChatTarget = { channelId: "group-allowed", channelType: 2 };
+  const historicalUrl = "https://cdn.example.test/historical-quote.xlsx";
+  const quotedUrl = "https://cdn.example.test/explicit-quoted.xlsx";
+  harness.transport.attachmentBodies.set(historicalUrl, XLSX_BYTES);
+  harness.transport.attachmentBodies.set(quotedUrl, XLSX_BYTES);
+  const now = Date.now();
+  try {
+    await harness.service.submitInbound(
+      inbound({
+        messageId: "historical-media-quote-file",
+        ...target,
+        senderId: "owner-1",
+        text: "",
+        messageSeq: 360,
+        messageTimestamp: now - 60_000,
+        attachments: [attachment(historicalUrl, "file", "history.xlsx", { size: XLSX_BYTES.byteLength })],
+      }),
+    );
+    const message = inbound({
+      messageId: "media-quote-no-association",
+      ...target,
+      text: "检查引用文件",
+      mentionedUserIds: [harness.bot.uid],
+      quoted: { senderName: "Uploader", text: "" },
+      attachments: [attachment(quotedUrl, "file", "quoted.xlsx", { size: XLSX_BYTES.byteLength })],
+      messageSeq: 362,
+      messageTimestamp: now,
+    });
+    await submitAndWaitForIngressHandoff(harness, message);
+    await harness.workers.waitForPromptCount(1);
+    await waitForStatus(harness.service, target, (status) => status.state === "completed");
+
+    expect(harness.transport.downloadRequests.map(({ url: requestedUrl }) => requestedUrl)).toEqual([quotedUrl]);
+    const prompt = harness.workers.prompts[0]!.text;
+    expect(prompt).toContain("[引用 Uploader]");
+    expect(prompt).not.toContain("未携带附件或显式引用");
+    expect(attachmentPathsFromPrompt(prompt)).toEqual([
+      savedPath(harness, target, message.messageId, 0, "quoted.xlsx", "file", quotedUrl),
+    ]);
+  } finally {
+    await closeAttachmentHarness(harness);
+  }
+});
 
 test("附件目录与文件权限分别是 0700 与 0600", async () => {
   const harness = await createAttachmentHarness();
@@ -1381,6 +1507,82 @@ test("/thread 带附件：意图走同一条组装点，附件随交付说明一
     const path = savedPath(harness, target, "command-thread", 0, "截图.png", "image", url);
     expect(attachmentPathsFromPrompt(prompt)).toEqual([path]);
     await expectSameBytes(path, IMAGE_BYTES);
+  } finally {
+    await closeAttachmentHarness(harness);
+  }
+});
+test("command routes do not associate history attachments implicitly", async () => {
+  const intercepted: string[] = [];
+  const harness = await createAttachmentHarness({
+    groupHistory: { enabled: true, maxMessages: 50 },
+    commandHandlers: [{
+      name: "capture",
+      intercept: true,
+      handle({ message }) {
+        intercepted.push(message.text);
+      },
+    }],
+  });
+  const target: ChatTarget = { channelId: "group-allowed", channelType: 2 };
+  const historicalUrl = "https://cdn.example.test/command-history.xlsx";
+  harness.transport.attachmentBodies.set(historicalUrl, XLSX_BYTES);
+  const now = Date.now();
+  try {
+    await harness.service.submitInbound(
+      inbound({
+        messageId: "command-history-file",
+        ...target,
+        senderId: "owner-1",
+        text: "",
+        messageSeq: 600,
+        messageTimestamp: now - 60_000,
+        attachments: [attachment(historicalUrl, "file", "prior-command.xlsx", { size: XLSX_BYTES.byteLength })],
+      }),
+    );
+
+    const queue = inbound({
+      messageId: "association-command-queue",
+      ...target,
+      text: "/queue 检查最近发的表格",
+      mentionedUserIds: [harness.bot.uid],
+      messageSeq: 602,
+      messageTimestamp: now,
+    });
+    await submitAndWaitForIngressHandoff(harness, queue);
+    await harness.workers.waitForPromptCount(1);
+    await waitForStatus(harness.service, target, (status) => status.state === "completed");
+    expect(harness.workers.prompts[0]!.text).toContain("检查最近发的表格");
+    expect(harness.workers.prompts[0]!.text).not.toContain("未携带附件或显式引用");
+
+    const thread = inbound({
+      messageId: "association-command-thread",
+      ...target,
+      text: "/thread 检查最近发的表格",
+      mentionedUserIds: [harness.bot.uid],
+      messageSeq: 604,
+      messageTimestamp: now,
+    });
+    await submitAndWaitForIngressHandoff(harness, thread);
+    await harness.workers.waitForPromptCount(2);
+    await waitForStatus(harness.service, target, (status) => status.state === "completed");
+    expect(harness.workers.prompts[1]!.text).toContain("原始意图：");
+    expect(harness.workers.prompts[1]!.text).not.toContain("未携带附件或显式引用");
+
+    const registered = inbound({
+      messageId: "association-command-handler",
+      ...target,
+      text: "/capture 检查最近发的表格",
+      mentionedUserIds: [harness.bot.uid],
+      messageSeq: 606,
+      messageTimestamp: now,
+    });
+    await submitAndWaitForIngressHandoff(harness, registered);
+
+    expect(harness.transport.downloadRequests).toHaveLength(0);
+    expect(attachmentPathsFromPrompt(harness.workers.prompts[0]!.text)).toHaveLength(0);
+    expect(attachmentPathsFromPrompt(harness.workers.prompts[1]!.text)).toHaveLength(0);
+    expect(intercepted).toEqual(["/capture 检查最近发的表格"]);
+    expect(harness.workers.prompts).toHaveLength(2);
   } finally {
     await closeAttachmentHarness(harness);
   }

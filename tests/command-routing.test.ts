@@ -18,6 +18,7 @@ import {
   waitForIngressJob,
   waitForStatus,
 } from "./fixtures/core-fakes";
+import { createTestRegistrationGuard } from "./fixtures/test-registration-guard.ts";
 
 interface RoutingFixture {
   root: string;
@@ -56,6 +57,7 @@ async function openRoutingHarness(
     config: fixture.config,
     transport: fixture.transport,
     workerFactory: fixture.workers,
+    botRegistration: createTestRegistrationGuard(),
     commandHandlers,
   });
   await service.start();
@@ -425,6 +427,7 @@ test("handler registration rejects blank names and normalized duplicates", async
       config: fixture.config,
       transport: fixture.transport,
       workerFactory: fixture.workers,
+      botRegistration: createTestRegistrationGuard(),
     };
     await expect(
       createChannelService({

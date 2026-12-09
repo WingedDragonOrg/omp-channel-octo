@@ -23,9 +23,11 @@ test("legacy host process ledger preserves merge rows while removal state surviv
       id: "legacy-merge", sourceId: "source", phase: "unknown", cwd: "/legacy",
       pid: 47001, pgid: 47001, processIdentity: "old-identity", createdAt: 11, updatedAt: 22,
     }]);
-    store.reserveHostRemovalLease({ id: "removal", botUid: "bot", target, sourceId: "source",
+    store.reserveHostRemovalLease({
+      id: "removal", botUid: "bot", target, sourceId: "source",
       cwd: "/owned", resourcePaths: ["/owned", "/source"], commandText: "/thread remove",
-      senderId: "owner", messageSeq: 19, receiptOutboxId: "receipt" });
+      senderId: "owner", messageSeq: 19, receiptOutboxId: "receipt", archiveGeneration: 7,
+    });
     store.beginHostRemovalStep("removal", "branch", "/source");
     store.recordHostRemovalProcess("removal", { pid: 48001, pgid: 48001, identity: "removal-identity", cwd: "/source" });
     store.markHostRemovalProcessExited("removal");
@@ -35,6 +37,7 @@ test("legacy host process ledger preserves merge rows while removal state surviv
     expect(store.getHostRemovalLeaseBySourceId("bot", target, "source")).toMatchObject({
       id: "removal", phase: "exited", step: "branch", messageSeq: 19,
       resourcePaths: ["/owned", "/source"], outcome: { kind: "partial", receiptText: "Residual branch retained." },
+      archiveGeneration: 7,
     });
     expect(store.listHostMergeLeases("bot").map(row => row.id)).toEqual(["legacy-merge"]);
     store.settleHostRemovalLease("legacy-merge");

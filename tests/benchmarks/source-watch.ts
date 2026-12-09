@@ -1,3 +1,4 @@
+import { sourceCliCommand } from "../fixtures/cli-process.ts";
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
@@ -134,7 +135,7 @@ function publishNote(index: number): void {
   publishedNotes.set(index, note(index));
 }
 async function launch(): Promise<{ child: Bun.Subprocess; connection: FixtureConnection }> {
-  const child = Bun.spawn([process.execPath, join(checkout, "src/cli.ts"), "run", "--config", configPath], {
+  const child = Bun.spawn(sourceCliCommand(root, ["run", "--config", configPath]), {
     cwd: root,
     env: {
       HOME: root,

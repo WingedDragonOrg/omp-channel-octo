@@ -1,3 +1,4 @@
+import { sourceCliCommand } from "../fixtures/cli-process.ts";
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -89,7 +90,7 @@ try {
   await writeFile(join(root, "agent", "models.yml"), JSON.stringify({ providers: { "local-btw": { baseUrl: `http://127.0.0.1:${model.port}/v1`, apiKey: "local-fixture-only", api: "openai-completions", models: [{ id: "probe", name: "Probe", reasoning: false, input: ["text"], contextWindow: 32768, maxTokens: 8192, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }] } } }));
   await writeFile(join(root, "native.yml"), "autoRetry:\n  enabled: false\n");
   await writeFile(join(root, "config.json"), JSON.stringify({ apiUrl: fixture.apiUrl, botToken: fixture.botToken, ownerId: fixture.ownerUid, allowedGroupIds: [], stateDir: join(root, "state"), sessionsDir: join(root, "sessions"), ompCommand: wrapper, ompExtraArgs: ["--model", "local-btw/probe", "--no-skills", "--no-rules", "--no-context-files", "--no-lsp", "--no-tools", "--config", join(root, "native.yml")], startupTimeoutMs: 30000, cancelTimeoutMs: 3000, groupHistory: { enabled: false, maxMessages: 50 } }), { mode: 0o600 });
-  const launched = Bun.spawn([process.execPath, join(checkout, "src/cli.ts"), "run", "--config", join(root, "config.json")], { cwd: root, env: { HOME: root, TMPDIR: root, PATH: `${join(root, "bin")}:/usr/bin:/bin`, PI_CODING_AGENT_DIR: join(root, "agent"), PI_NO_TITLE: "1", LANG: "C", TZ: "UTC" }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const launched = Bun.spawn(sourceCliCommand(root, ["run", "--config", join(root, "config.json")]), { cwd: root, env: { HOME: root, TMPDIR: root, PATH: `${join(root, "bin")}:/usr/bin:/bin`, PI_CODING_AGENT_DIR: join(root, "agent"), PI_NO_TITLE: "1", LANG: "C", TZ: "UTC" }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   child = launched;
   logs = Promise.all([new Response(launched.stdout).text(), new Response(launched.stderr).text()]).then(parts => parts.join("\n"));
   connection = await fixture.waitForConnection(1, 15000);

@@ -100,6 +100,21 @@ test("a set ask failing on the second question leaves no orphan, no leaked stop 
     // 移除注入故障：下一次普通整组提问仍能投递、被答复并完整返回全部答案。
     dropSecondQuestionFault(injector);
     const recovered = desk.askQuestions(makeTask("task-recovered"), target, args, new AbortController().signal);
+    let confirmedQuestions = store.listPendingQuestions(transport.bot.uid, target);
+    for (
+      let attempt = 0;
+      attempt < 100 && (
+        confirmedQuestions.length !== 2
+        || confirmedQuestions.some(({ cardMessageId }) => cardMessageId === null)
+      );
+      attempt += 1
+    ) {
+      await Promise.resolve();
+      confirmedQuestions = store.listPendingQuestions(transport.bot.uid, target);
+    }
+    expect(transport.sentCards).toHaveLength(1);
+    expect(confirmedQuestions).toHaveLength(2);
+    expect(confirmedQuestions.every(({ cardMessageId }) => cardMessageId !== null)).toBe(true);
     const reply = inbound({ ...target, messageId: "answer-1", text: "一起回答" });
     const snapshot = desk.captureTextRoute(reply);
     if (snapshot.kind !== "questions") throw new Error("question snapshot missing");

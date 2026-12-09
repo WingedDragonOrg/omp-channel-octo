@@ -1,3 +1,4 @@
+import { sourceCliCommand } from "../fixtures/cli-process.ts";
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
@@ -269,7 +270,8 @@ async function finiteModel(request: Request): Promise<Response> {
   if (request.method === "GET" && url.pathname === "/v1/models") {
     return Response.json({ object: "list", data: [{ id: "probe", object: "model" }] });
   }
-  if (request.method !== "POST" || url.pathname !== "/v1/chat/completions") {
+  if (request.method !== "POST") return new Response("not found", { status: 404 });
+  if (url.pathname !== "/v1/chat/completions") {
     modelError ??= `Unexpected finite-model route ${request.method} ${url.pathname}`;
     return new Response(modelError, { status: 404 });
   }
@@ -549,7 +551,7 @@ async function waitAck(messageId: string): Promise<void> {
 }
 
 async function startChannel(): Promise<void> {
-  const child = Bun.spawn([process.execPath, join(checkout, "src/cli.ts"), "start", "--config", configPath], {
+  const child = Bun.spawn(sourceCliCommand(root, ["start", "--config", configPath]), {
     cwd: root,
     env: setupEnv,
     stdin: "ignore",
@@ -934,14 +936,25 @@ async function main(): Promise<void> {
   // recursively followed; any clean sibling project that is safely released is recorded per-project.
   await waitFor("the continued OMP worker did not finish stopping", () => taskCountWithActiveWorkers() === 0);
   const managementCountBeforeRemove = fixture.managementRequests.length;
-  const removalStart = fixture.sentMessages.length;
-  const removeMessageId = send(target, "/thread remove");
-  await waitAck(removeMessageId);
-  await waitFor("non-forced /thread remove did not report the dirty-worktree safety refusal", () =>
-    fixture!.sentMessages.slice(removalStart).some(message => message.body.channel_id === target!.channelId
-      && sentText(message).includes("本地工作区清理未完整完成")),
-    150_000,
-  );
+  const removalDeadline = Date.now() + 30_000;
+  let removalFinished = false;
+  while (!removalFinished && Date.now() < removalDeadline) {
+    const removalStart = fixture.sentMessages.length;
+    const removeMessageId = send(target, "/thread remove");
+    await waitAck(removeMessageId);
+    await waitFor("non-forced /thread remove did not return a receipt", () =>
+      fixture!.sentMessages.slice(removalStart).some(message =>
+        message.body.channel_id === target!.channelId
+        && (sentText(message).includes("本地工作区清理未完整完成")
+          || sentText(message).includes("当前子区会话仍有先前任务运行；清理未排队"))),
+      15_000,
+    );
+    removalFinished = fixture.sentMessages.slice(removalStart).some(message =>
+      message.body.channel_id === target!.channelId
+      && sentText(message).includes("本地工作区清理未完整完成"));
+    if (!removalFinished) await Bun.sleep(100);
+  }
+  assert.ok(removalFinished, "non-forced /thread remove did not report the dirty-worktree safety refusal");
   assert.equal(fixture.managementRequests.slice(managementCountBeforeRemove).some(request =>
     request.method === "DELETE" && request.path.endsWith(`/threads/${thread!.short_id}`)), false,
   "/thread remove unexpectedly deleted the remote thread");

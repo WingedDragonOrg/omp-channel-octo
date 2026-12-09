@@ -301,8 +301,37 @@ export interface OutboxDeps {
   botUid(): string | undefined;
   /** 只有已启动的服务才投递；未启动时入队内容留给下一个进程恢复。 */
   started(): boolean;
+  /** 当前 watch 通知聊天权限；未接线时 watch failure notices fail closed. */
+  watchFailureNoticeAllowed?(target: ChatTarget): boolean;
   /** Called synchronously after a changed assistant final snapshot is durably committed. */
   onAssistantFinal?(target: ChatTarget, taskId: string, messageId: string, text: string): void;
+}
+
+export interface OutboxTextEnqueueReceipt {
+  readonly ids: readonly string[];
+  wait(signal: AbortSignal): Promise<"sent" | "dead">;
+}
+
+function watchFailureNoticeId(outboxId: string): string | null {
+  const prefix = "watch-failed:";
+  if (!outboxId.startsWith(prefix)) return null;
+  const suffix = outboxId.slice(prefix.length);
+  const lastColon = suffix.lastIndexOf(":");
+  if (lastColon < 0) return suffix.length > 0 ? suffix : null;
+  const segment = suffix.slice(lastColon + 1);
+  const watchId = /^\d+$/u.test(segment) ? suffix.slice(0, lastColon) : suffix;
+  return watchId.length > 0 ? watchId : null;
+}
+
+function stableTextOutboxId(prefix: string, index: number): string {
+  return index === 0 ? prefix : `${prefix}:${index}`;
+}
+
+export function stableTextOutboxIds(prefix: string, text: string): string[] {
+  return splitUtf8(text).map((_chunk, index) => stableTextOutboxId(prefix, index));
+}
+function deliveryWaitAbortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new Error("outbox delivery wait aborted");
 }
 
 export interface StreamTextOptions {
@@ -317,7 +346,12 @@ export interface StreamTextOptions {
 }
 
 export interface Outbox {
-  enqueueText(target: ChatTarget, text: string, taskId: string | null): void;
+  enqueueText(
+    target: ChatTarget,
+    text: string,
+    taskId: string | null,
+    stableIdPrefix?: string,
+  ): OutboxTextEnqueueReceipt | void;
   enqueueStreamText(
     target: ChatTarget,
     taskId: string,
@@ -351,11 +385,81 @@ export function createOutboxDelivery(deps: OutboxDeps): Outbox {
   const textAbortControllers = new Map<string, AbortController>();
   const deliveryAttempts = new Set<AbortController>();
   const fileLinkStreams = new Map<string, { taskId: string; stream: FileLinkStream }>();
+  const deliveryWaiters = new Map<string, Set<() => void>>();
 
   function currentBotUid(): string {
     const uid = deps.botUid();
     if (uid === undefined) throw new Error("Bot 身份未注册");
     return uid;
+  }
+  function textDeliveryState(
+    ids: readonly string[],
+    target: ChatTarget,
+    taskId: string | null,
+  ): "sent" | "dead" | null {
+    let allSent = true;
+    const botUid = currentBotUid();
+    for (const id of ids) {
+      const item = deps.store.getOutbox(id);
+      if (item === null) return null;
+      if (
+        item.botUid !== botUid
+        || item.channelType !== target.channelType
+        || item.channelId !== target.channelId
+        || item.taskId !== taskId
+        || item.kind !== "text"
+        || item.clientMsgNo !== id
+      ) throw new Error("stable text outbox identity conflicts with a different delivery");
+      if (item.state === "dead") return "dead";
+      if (item.state !== "sent") allSent = false;
+    }
+    return allSent ? "sent" : null;
+  }
+
+  function waitForTextDelivery(
+    ids: readonly string[],
+    target: ChatTarget,
+    taskId: string | null,
+    signal: AbortSignal,
+  ): Promise<"sent" | "dead"> {
+    return (async () => {
+      if (ids.length === 0) return "sent";
+      const aborted = Promise.withResolvers<never>();
+      const abortWait = (): void => aborted.reject(deliveryWaitAbortError(signal));
+      signal.addEventListener("abort", abortWait, { once: true });
+      try {
+        for (;;) {
+          if (signal.aborted) throw deliveryWaitAbortError(signal);
+          const state = textDeliveryState(ids, target, taskId);
+          if (state !== null) return state;
+          const changed = Promise.withResolvers<void>();
+          const notify = (): void => changed.resolve();
+          for (const id of ids) {
+            const waiters = deliveryWaiters.get(id) ?? new Set<() => void>();
+            waiters.add(notify);
+            deliveryWaiters.set(id, waiters);
+          }
+          try {
+            if (signal.aborted) throw deliveryWaitAbortError(signal);
+            const current = textDeliveryState(ids, target, taskId);
+            if (current !== null) return current;
+            await Promise.race([changed.promise, aborted.promise]);
+          } finally {
+            for (const id of ids) {
+              const waiters = deliveryWaiters.get(id);
+              waiters?.delete(notify);
+              if (waiters?.size === 0) deliveryWaiters.delete(id);
+            }
+          }
+        }
+      } finally {
+        signal.removeEventListener("abort", abortWait);
+      }
+    })();
+  }
+
+  function notifyTextDeliveryChanged(id: string): void {
+    for (const notify of deliveryWaiters.get(id) ?? []) notify();
   }
 
   function releaseTextAbortIfIdle(taskId: string): void {
@@ -542,22 +646,48 @@ export function createOutboxDelivery(deps: OutboxDeps): Outbox {
     );
   }
 
-  function enqueueText(target: ChatTarget, text: string, taskId: string | null): void {
-    for (const chunk of splitUtf8(text)) {
-      deps.store.enqueueOutbox({
-        id: randomUUID(),
-        botUid: currentBotUid(),
-        channelId: target.channelId,
-        channelType: target.channelType,
-        taskId,
-        kind: "text",
-        text: chunk,
-        path: null,
-        fileKind: null,
-        clientMsgNo: randomUUID(),
-      });
+  function enqueueText(
+    target: ChatTarget,
+    text: string,
+    taskId: string | null,
+    stableIdPrefix?: string,
+  ): OutboxTextEnqueueReceipt | undefined {
+    const botUid = currentBotUid();
+    const ids: string[] = [];
+    for (const [index, chunk] of splitUtf8(text).entries()) {
+      const id = stableIdPrefix === undefined ? randomUUID() : stableTextOutboxId(stableIdPrefix, index);
+      const clientMsgNo = stableIdPrefix === undefined ? randomUUID() : id;
+      const existing = stableIdPrefix === undefined ? null : deps.store.getOutbox(id);
+      if (existing !== null) {
+        if (
+          existing.botUid !== botUid
+          || existing.channelType !== target.channelType
+          || existing.channelId !== target.channelId
+          || existing.taskId !== taskId
+          || existing.kind !== "text"
+          || existing.text !== chunk
+          || existing.clientMsgNo !== clientMsgNo
+        ) throw new Error("stable text outbox identity conflicts with a different delivery");
+      } else {
+        deps.store.enqueueOutbox({
+          id,
+          botUid,
+          channelId: target.channelId,
+          channelType: target.channelType,
+          taskId,
+          kind: "text",
+          text: chunk,
+          path: null,
+          fileKind: null,
+          clientMsgNo,
+        });
+      }
+      ids.push(id);
     }
     flushTarget(target);
+    return stableIdPrefix === undefined
+      ? undefined
+      : { ids, wait: signal => waitForTextDelivery(ids, target, taskId, signal) };
   }
 
   function flushAllOutbox(): void {
@@ -602,6 +732,21 @@ export function createOutboxDelivery(deps: OutboxDeps): Outbox {
       while (deps.started() && deps.botUid()) {
         const item = deps.store.listPendingOutbox(currentBotUid(), target)[0];
         if (!item) return;
+        const watchId = watchFailureNoticeId(item.id);
+        if (watchId !== null) {
+          let permitted = false;
+          try {
+            permitted = deps.watchFailureNoticeAllowed?.(target) === true
+              && deps.store.isCurrentWatchFailureNotice(currentBotUid(), target, watchId);
+          } catch {
+            permitted = false;
+          }
+          if (!permitted) {
+            deps.store.markOutboxDead(item.id, "watch failure notice is no longer current or authorized");
+            notifyTextDeliveryChanged(item.id);
+            continue;
+          }
+        }
         if (
           item.streamMessageId &&
           !item.remoteMessageId &&
@@ -662,6 +807,7 @@ export function createOutboxDelivery(deps: OutboxDeps): Outbox {
           } else {
             deps.store.markOutboxSent(item.id);
             if (item.taskId) releaseTextAbortIfIdle(item.taskId);
+            notifyTextDeliveryChanged(item.id);
           }
         } catch (error) {
           // Shutdown aborts are not delivery failures; preserve the durable row for recovery.
@@ -684,6 +830,7 @@ export function createOutboxDelivery(deps: OutboxDeps): Outbox {
               `[outbox] 放弃投递 ${item.kind} ${item.id} target=${key} attempts=${attempts}：${reason}`,
             );
             deps.store.markOutboxDead(item.id, reason);
+            notifyTextDeliveryChanged(item.id);
             if (item.kind === "file") {
               enqueueText(target, "文件发送失败，未阻塞后续文字回复。", item.taskId);
             }

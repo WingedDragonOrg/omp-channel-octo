@@ -89,6 +89,7 @@ async function createRig(
     },
     isStopping: () => false,
     notifyFault: async () => {},
+    notifyScanFault: async () => {},
   });
   return {
     store,
@@ -292,6 +293,7 @@ test("date-only updated Loop inputs are skipped durably after a delivered baseli
         },
         isStopping: () => false,
         notifyFault: async () => {},
+        notifyScanFault: async () => {},
       });
       try {
         await replayController.recover();

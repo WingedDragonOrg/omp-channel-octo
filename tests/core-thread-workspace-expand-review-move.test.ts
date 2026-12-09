@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import type {
   ChatTarget,
   HostTool,
+  InboundMessage,
   OmpWorker,
   ThreadSummary,
   ThreadWorkspace,
@@ -26,6 +27,7 @@ import type { ProjectSessionState } from "../src/session/project-session.ts";
 import { ChannelStore } from "../src/store/index.ts";
 import type {
   BindingRecord,
+  TaskRecord,
   ThreadWorkspaceOperationRecord,
   ThreadWorkspaceRecord,
   WorkerLedgerRecord,
@@ -37,9 +39,9 @@ import {
   FakeWorkerFactory,
   FakeWorktrees,
   inbound,
+  submitAndWaitForIngressHandoff,
   type CoreHarness,
   type FakePrompt,
-  waitForStatus,
 } from "./fixtures/core-fakes.ts";
 
 const GROUP_ID = "group-thread-workspace-expand-review";
@@ -50,6 +52,37 @@ const LEGACY_BRANCH = "review-existing-branch";
 const LEGACY_DIRTY_CONTENT = "keep this pre-existing thread work\n";
 const THREAD_WORKSPACE_NAME = "review-expansion";
 
+async function submitTaskAndWaitForHandoff(
+  harness: CoreHarness,
+  message: InboundMessage,
+): Promise<string> {
+  const ingress = await submitAndWaitForIngressHandoff(harness, message);
+  if (ingress.consumerKind !== "task" || ingress.consumerId === null) {
+    throw new Error(`inbound ${message.messageId} was not handed to its exact task`);
+  }
+  return ingress.consumerId;
+}
+
+async function waitForTaskCompletion(harness: CoreHarness, taskId: string): Promise<TaskRecord> {
+  const store = await ChannelStore.open(join(harness.stateDir, "channel.sqlite"));
+  try {
+    const deadline = performance.now() + 15_000;
+    while (performance.now() < deadline) {
+      const task = store.getTask(taskId);
+      if (task?.state === "completed") return task;
+      if (task?.state === "failed" || task?.state === "cancelled") {
+        throw new Error(`task ${taskId} settled ${task.state}: ${task.errorText ?? "no task error"}`);
+      }
+      const turn = Promise.withResolvers<void>();
+      setImmediate(turn.resolve);
+      await turn.promise;
+    }
+    throw new Error(`task ${taskId} did not complete: ${JSON.stringify(store.getTask(taskId))}`);
+  } finally {
+    store.close();
+  }
+}
+
 type MoveFault = "refreshState" | "verification" | "worker-stop";
 
 type ExpansionState = {
@@ -57,6 +90,10 @@ type ExpansionState = {
   repo: string;
   receipt?: unknown;
   error?: string;
+  projects?: Array<{ name: string; repo: string }>;
+  operationId?: string;
+  reconcileText?: string;
+  reconcileResult?: unknown;
 };
 
 class MoveFaultWorkerFactory extends FakeWorkerFactory {
@@ -112,6 +149,52 @@ class MoveFaultWorkerFactory extends FakeWorkerFactory {
   }
 }
 
+class MoveConfirmedGateWorkerFactory extends FakeWorkerFactory {
+  readonly confirmedMove = Promise.withResolvers<ProjectSessionState>();
+  readonly stopStarted = Promise.withResolvers<void>();
+  readonly releaseStop = Promise.withResolvers<void>();
+  constructor(prompt: FakePrompt) {
+    super(prompt);
+  }
+
+  override async create(options: WorkerOptions): Promise<OmpWorker> {
+    const worker = await super.create(options);
+    let moveDispatched = false;
+    return new Proxy(worker, {
+      get: (target, property) => {
+        if (property === "prompt") {
+          return async (
+            text: string,
+            onEvent: Parameters<OmpWorker["prompt"]>[1],
+            context?: Parameters<OmpWorker["prompt"]>[2],
+          ): Promise<void> => {
+            if (text.startsWith("/move ")) moveDispatched = true;
+            await target.prompt(text, onEvent, context);
+          };
+        }
+        if (property === "refreshState") {
+          return async (): Promise<ProjectSessionState> => {
+            const state = await target.refreshState();
+            if (moveDispatched) this.confirmedMove.resolve(state);
+            return state;
+          };
+        }
+        if (property === "stop") {
+          return async (): Promise<boolean> => {
+            if (moveDispatched) {
+              this.stopStarted.resolve();
+              await this.releaseStop.promise;
+            }
+            return target.stop();
+          };
+        }
+        const value = Reflect.get(target, property, target) as unknown;
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as OmpWorker;
+  }
+}
+
 class RealGitWorktrees extends FakeWorktrees {
   constructor(private readonly fixtureRoot: string) {
     super(fixtureRoot);
@@ -130,9 +213,126 @@ class RealGitWorktrees extends FakeWorktrees {
     onPlanned?.({ cwd, branch, repo });
     await mkdir(dirname(cwd), { recursive: true });
     request.lifecycle?.beforeSpawn(repo);
-    await git(repo, "worktree", "add", "-q", "-b", branch, cwd, request.base ?? "HEAD");
+    let child: Bun.Subprocess;
+    try {
+      child = Bun.spawn([
+        "git", "-C", repo, "worktree", "add", "-q", "-b", branch, cwd, request.base ?? "HEAD",
+      ], {
+        detached: true,
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+    } catch (error) {
+      request.lifecycle?.onNotSpawned();
+      throw error;
+    }
+    request.lifecycle?.onSpawn({
+      pid: child.pid,
+      pgid: child.pid,
+      identity: `fixture-git-worktree-${child.pid}`,
+      cwd: repo,
+    });
+    const [stderr, exitCode] = await Promise.all([
+      new Response(child.stderr as ReadableStream<Uint8Array>).text(),
+      child.exited,
+    ]);
     request.lifecycle?.onConfirmedExit();
+    if (exitCode !== 0) throw new Error(`git worktree add failed (${exitCode}): ${stderr.trim()}`);
     return { cwd: await realpath(cwd), branch };
+  }
+}
+
+class MultiProjectWorktrees extends FakeWorktrees {
+  constructor(fixtureRoot: string) {
+    super(fixtureRoot);
+  }
+
+  override async create(request: ThreadWorkspaceRequest): Promise<ThreadWorkspace> {
+    const { onPlanned, ...recordedRequest } = request;
+    this.requests.push({ ...recordedRequest });
+    if (this.failure) throw this.failure;
+    if (!request.path) throw new Error("multi-project fixture requires a planned worktree path");
+    const repo = await realpath(request.baseDir);
+    const cwd = request.path;
+    const branch = `${request.label.toLowerCase().replace(/[^a-z0-9]+/gu, "-")}-${this.requests.length}`;
+    onPlanned?.({ cwd, branch, repo });
+    await mkdir(dirname(cwd), { recursive: true });
+    request.lifecycle?.beforeSpawn(repo);
+    let child: Bun.Subprocess;
+    try {
+      child = Bun.spawn([
+        "git", "-C", repo, "worktree", "add", "-q", "-b", branch, cwd, request.base ?? "HEAD",
+      ], {
+        detached: true,
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+    } catch (error) {
+      request.lifecycle?.onNotSpawned();
+      throw error;
+    }
+    request.lifecycle?.onSpawn({
+      pid: child.pid,
+      pgid: child.pid,
+      identity: `fixture-multi-worktree-${child.pid}`,
+      cwd: repo,
+    });
+    const [stderr, exitCode] = await Promise.all([
+      new Response(child.stderr as ReadableStream<Uint8Array>).text(),
+      child.exited,
+    ]);
+    request.lifecycle?.onConfirmedExit();
+    if (exitCode !== 0) throw new Error(`git worktree add failed (${exitCode}): ${stderr.trim()}`);
+    return { cwd: await realpath(cwd), branch };
+  }
+}
+
+class GateSecondProjectWorktrees extends MultiProjectWorktrees {
+  readonly secondProjectStarted = Promise.withResolvers<void>();
+  readonly releaseSecondProject = Promise.withResolvers<void>();
+  firstProjectIdentity: ThreadWorkspaceOperationRecord["processIdentity"] = null;
+
+  constructor(root: string, private readonly secondRepo: string) {
+    super(root);
+  }
+
+  override async create(request: ThreadWorkspaceRequest, signal?: AbortSignal): Promise<ThreadWorkspace> {
+    if (request.baseDir === this.secondRepo) {
+      this.secondProjectStarted.resolve();
+      if (signal === undefined) throw new Error("the gated project create did not receive its operation signal");
+      const gate = Promise.withResolvers<void>();
+      let settled = false;
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        gate.reject(signal.reason ?? new Error("gated project creation was cancelled"));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) onAbort();
+      this.releaseSecondProject.promise.then(() => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        gate.resolve();
+      });
+      await gate.promise;
+    } else if (request.lifecycle?.onSpawn !== undefined) {
+      const lifecycle = request.lifecycle;
+      request = {
+        ...request,
+        lifecycle: {
+          ...lifecycle,
+          onSpawn: process => {
+            this.firstProjectIdentity = process;
+            lifecycle.onSpawn?.(process);
+          },
+        },
+      };
+    }
+    return await super.create(request);
   }
 }
 
@@ -180,6 +380,7 @@ function managementTool(promptContext: { tools?: HostTool[] } | undefined): Host
 type FixtureOptions = {
   moveFault?: MoveFault;
   worktrees?: (root: string) => FakeWorktrees;
+  workerFactory?: (prompt: FakePrompt) => FakeWorkerFactory;
 };
 
 type ReviewFixture = {
@@ -209,23 +410,39 @@ async function createReviewFixture(options: FixtureOptions = {}): Promise<Review
 
   const expansion: ExpansionState = { shortId: "", repo: additionalRepo };
   const prompt: FakePrompt = async ({ text, promptContext }) => {
-    if (text !== EXPAND_TEXT) return;
-    try {
+    if (text === EXPAND_TEXT) {
+      try {
+        const result = await managementTool(promptContext).execute({
+          action: "thread-workspace-add",
+          short_id: expansion.shortId,
+          worktree_name: THREAD_WORKSPACE_NAME,
+          projects: expansion.projects ?? [{ name: "added-project", repo: expansion.repo }],
+        }, new AbortController().signal);
+        const receipt = JSON.parse(result) as { operation_id?: string };
+        expansion.receipt = receipt;
+        if (typeof receipt.operation_id !== "string") throw new Error("workspace add omitted its operation identity");
+        expansion.operationId = receipt.operation_id;
+      } catch (error) {
+        expansion.error = error instanceof Error ? error.message : String(error);
+        throw error;
+      }
+      return;
+    }
+    if (text === expansion.reconcileText) {
+      if (expansion.operationId === undefined) throw new Error("workspace operation identity missing for verification");
       const result = await managementTool(promptContext).execute({
-        action: "thread-workspace-add",
+        action: "thread-workspace-reconcile",
         short_id: expansion.shortId,
-        worktree_name: THREAD_WORKSPACE_NAME,
-        projects: [{ name: "added-project", repo: expansion.repo }],
+        mode: "verify",
+        operation_id: expansion.operationId,
       }, new AbortController().signal);
-      expansion.receipt = JSON.parse(result) as unknown;
-    } catch (error) {
-      expansion.error = error instanceof Error ? error.message : String(error);
-      throw error;
+      expansion.reconcileResult = JSON.parse(result) as unknown;
     }
   };
-  const workers = options.moveFault === undefined
-    ? new FakeWorkerFactory(prompt)
-    : new MoveFaultWorkerFactory(prompt, options.moveFault);
+  const workers = options.workerFactory?.(prompt)
+    ?? (options.moveFault === undefined
+      ? new FakeWorkerFactory(prompt)
+      : new MoveFaultWorkerFactory(prompt, options.moveFault));
   const worktrees = options.worktrees?.(root) ?? new RealGitWorktrees(root);
   const transport = new FakeTransport({ bot });
   const harness = await createCoreHarness({
@@ -279,19 +496,15 @@ async function createReviewFixture(options: FixtureOptions = {}): Promise<Review
       store.close();
     }
 
-    await harness.service.submitInbound(inbound({
+    const primingTaskId = await submitTaskAndWaitForHandoff(harness, inbound({
       ...target,
       messageId: "prime-review-thread-session",
       senderId: "owner-1",
       text: PRIME_TEXT,
       mentionedUserIds: [bot.uid],
     }));
-    const primed = await waitForStatus(
-      harness.service,
-      target,
-      status => status.state === "completed" || status.state === "failed",
-    );
-    if (primed.state !== "completed" || primed.sessionId === null) {
+    const primed = await waitForTaskCompletion(harness, primingTaskId);
+    if (primed.sessionId === null) {
       throw new Error("fixture failed to create the original thread session");
     }
 
@@ -327,19 +540,15 @@ async function createReviewFixture(options: FixtureOptions = {}): Promise<Review
 }
 
 async function submitExpansion(fixture: ReviewFixture): Promise<void> {
-  await fixture.harness.service.submitInbound(inbound({
+  const taskId = await submitTaskAndWaitForHandoff(fixture.harness, inbound({
     ...GROUP_TARGET,
     messageId: `expand-review-${randomUUID()}`,
     senderId: "owner-1",
     text: EXPAND_TEXT,
     mentionedUserIds: [fixture.bot.uid],
   }));
-  const status = await waitForStatus(
-    fixture.harness.service,
-    GROUP_TARGET,
-    candidate => candidate.state === "completed" || candidate.state === "failed",
-  );
-  expect(status.state).toBe("completed");
+  const task = await waitForTaskCompletion(fixture.harness, taskId);
+  expect(task.state).toBe("completed");
   expect(fixture.expansion.error).toBeUndefined();
   expect(fixture.expansion.receipt).toMatchObject({ accepted: true, status: "queued" });
 }
@@ -491,6 +700,481 @@ for (const fault of ["refreshState", "verification", "worker-stop"] as const) {
     }
   }, { timeout: 30_000 });
 }
+
+test("restart preserves the exact unknown move phase and original session instead of replaying native /move", async () => {
+  const fixture = await createReviewFixture({ moveFault: "refreshState" });
+  let restarted: CoreHarness | undefined;
+  let fixtureClosed = false;
+  try {
+    await submitExpansion(fixture);
+    const beforeRestart = await waitForTerminalOperation(fixture.root, fixture.bot.uid, fixture.target);
+    const operation = beforeRestart.operation;
+    if (operation === null) throw new Error("workspace operation disappeared before restart");
+    expect(operation).toMatchObject({
+      status: "unknown",
+      phase: "move-dispatch-intent",
+      workerLedgerId: expect.any(String),
+      processIdentity: {
+        identity: expect.stringContaining("fixture-git-worktree-"),
+      },
+    });
+    expect(beforeRestart.binding).toMatchObject({
+      sessionId: fixture.originalBinding.sessionId,
+      cwd: fixture.legacyPath,
+      sessionFile: fixture.originalBinding.sessionFile,
+    });
+    expect(beforeRestart.ledger).toMatchObject({
+      state: "stopped",
+      sessionId: fixture.originalBinding.sessionId,
+      sessionFile: fixture.originalBinding.sessionFile,
+      moveTargetCwd: operation.candidateWorkspace.entryPath,
+    });
+    const sessionHeader = await readSessionHeader(fixture.originalBinding.sessionFile!);
+
+    await closeCoreHarness(fixture.harness, { remove: false });
+    fixtureClosed = true;
+    const transport = new FakeTransport({ bot: fixture.bot });
+    transport.setThreads(GROUP_ID, [fixture.thread]);
+    const workers = new FakeWorkerFactory();
+    restarted = await createCoreHarness({
+      root: fixture.root,
+      bot: fixture.bot,
+      transport,
+      workers,
+      worktreePort: fixture.worktrees,
+      allowedGroupIds: [GROUP_ID],
+    });
+    const afterRestart = await readSnapshot(fixture.root, fixture.bot.uid, fixture.target);
+
+    expect(afterRestart.operation).toMatchObject({
+      id: operation.id,
+      status: "unknown",
+      phase: "move-dispatch-intent",
+      workerLedgerId: operation.workerLedgerId,
+      processIdentity: operation.processIdentity,
+    });
+    expect(afterRestart.binding).toMatchObject({
+      sessionId: fixture.originalBinding.sessionId,
+      cwd: fixture.legacyPath,
+      sessionFile: fixture.originalBinding.sessionFile,
+    });
+    expect(afterRestart.operationBlocked).toBe(true);
+    expect(afterRestart.ledger).toMatchObject({ state: "stopped", moveTargetCwd: operation.candidateWorkspace.entryPath });
+    expect(workers.prompts.filter(({ text }) => text.startsWith("/move "))).toEqual([]);
+    expect((fixture.harness.workers as MoveFaultWorkerFactory).moveDispatches).toHaveLength(1);
+    expect(await readSessionHeader(fixture.originalBinding.sessionFile!)).toEqual(sessionHeader);
+  } finally {
+    if (restarted) await closeCoreHarness(restarted, { remove: false });
+    if (!fixtureClosed) await closeCoreHarness(fixture.harness, { remove: false });
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+}, { timeout: 45_000 });
+
+test("a cancellation during worker drain after /move verification commits the confirmed move", async () => {
+  let workers!: MoveConfirmedGateWorkerFactory;
+  const fixture = await createReviewFixture({
+    workerFactory: prompt => workers = new MoveConfirmedGateWorkerFactory(prompt),
+  });
+  try {
+    await submitExpansion(fixture);
+    const movedState = await workers.confirmedMove.promise;
+    await workers.stopStarted.promise;
+    const beforeCancel = await readSnapshot(fixture.root, fixture.bot.uid, fixture.target);
+    const operation = beforeCancel.operation;
+    if (operation === null) throw new Error("workspace operation disappeared during worker drain");
+    expect(operation).toMatchObject({
+      status: "running",
+      phase: "move-dispatch-intent",
+      processIdentity: { identity: expect.stringContaining("fixture-git-worktree-") },
+    });
+    expect(movedState).toMatchObject({
+      sessionId: fixture.originalBinding.sessionId,
+      cwd: operation.candidateWorkspace.entryPath,
+      sessionFile: fixture.originalBinding.sessionFile,
+    });
+    expect(beforeCancel.binding).toMatchObject({
+      sessionId: fixture.originalBinding.sessionId,
+      cwd: fixture.legacyPath,
+      sessionFile: fixture.originalBinding.sessionFile,
+    });
+
+    const cancelMessage = inbound({
+      ...fixture.target,
+      messageId: `cancel-after-move-verification-${randomUUID()}`,
+      senderId: "owner-1",
+      text: "/cancel",
+      mentionedUserIds: [fixture.bot.uid],
+    });
+    const cancelJob = await submitAndWaitForIngressHandoff(fixture.harness, cancelMessage);
+    expect(cancelJob).toMatchObject({
+      state: "handed-off",
+      channelType: fixture.target.channelType,
+      channelId: fixture.target.channelId,
+    });
+    const afterCancel = await readSnapshot(fixture.root, fixture.bot.uid, fixture.target);
+    expect(afterCancel.operation).toMatchObject({
+      id: operation.id,
+      status: "running",
+      phase: "move-dispatch-intent",
+      cancelRequested: true,
+    });
+
+    workers.releaseStop.resolve();
+    const completed = await waitForTerminalOperation(fixture.root, fixture.bot.uid, fixture.target);
+    expect(completed.operation).toMatchObject({
+      id: operation.id,
+      status: "complete",
+      phase: "committed",
+      cancelRequested: true,
+      processIdentity: operation.processIdentity,
+    });
+    expect(completed.binding).toMatchObject({
+      sessionId: fixture.originalBinding.sessionId,
+      cwd: operation.candidateWorkspace.entryPath,
+      sessionFile: fixture.originalBinding.sessionFile,
+    });
+    expect(completed.operationBlocked).toBe(false);
+    expect(fixture.harness.workers.prompts.filter(({ text }) => text.startsWith("/move "))).toHaveLength(1);
+  } finally {
+    workers.releaseStop.resolve();
+    await closeCoreHarness(fixture.harness, { remove: false });
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+}, { timeout: 30_000 });
+
+test("a cancellation before the next project preserves the first exact receipt without reusing its process identity", async () => {
+  let worktrees!: GateSecondProjectWorktrees;
+  const fixture = await createReviewFixture({
+    worktrees: root => worktrees = new GateSecondProjectWorktrees(
+      root,
+      join(root, "repos", "additional-second"),
+    ),
+  });
+  try {
+    const secondRepo = await createGitRepo(fixture.root, "additional-second");
+    fixture.expansion.projects = [
+      { name: "added-project", repo: fixture.additionalRepo },
+      { name: "second-project", repo: secondRepo },
+    ];
+    await submitExpansion(fixture);
+    await worktrees.secondProjectStarted.promise;
+    const beforeCancel = await readSnapshot(fixture.root, fixture.bot.uid, fixture.target);
+    const operation = beforeCancel.operation;
+    if (operation === null) throw new Error("workspace operation disappeared before the next project");
+    const firstProject = operation.candidateWorkspace.projects.find(item => item.name === "added-project");
+    const secondProject = operation.candidateWorkspace.projects.find(item => item.name === "second-project");
+    if (firstProject?.path === null || firstProject?.branch === null || firstProject === undefined) {
+      throw new Error("the first project lost its exact creation receipt before cancellation");
+    }
+    if (secondProject?.path === null || secondProject === undefined) {
+      throw new Error("the next project lost its planned path before cancellation");
+    }
+    expect(worktrees.firstProjectIdentity).toMatchObject({
+      identity: expect.stringContaining("fixture-multi-worktree-"),
+    });
+    expect(operation).toMatchObject({
+      status: "running",
+      phase: "project-not-started",
+      processIdentity: null,
+      candidateWorkspace: {
+        projects: expect.arrayContaining([
+          expect.objectContaining({
+            name: "added-project",
+            repo: fixture.additionalRepo,
+            path: firstProject.path,
+            branch: firstProject.branch,
+            created: true,
+          }),
+          expect.objectContaining({
+            name: "second-project",
+            repo: secondRepo,
+            path: secondProject.path,
+            branch: null,
+            created: false,
+          }),
+        ]),
+      },
+    });
+    expect(await pathExists(firstProject.path)).toBe(true);
+    expect(await pathExists(secondProject.path)).toBe(false);
+
+    const cancelMessage = inbound({
+      ...fixture.target,
+      messageId: `cancel-before-next-project-${randomUUID()}`,
+      senderId: "owner-1",
+      text: "/cancel",
+      mentionedUserIds: [fixture.bot.uid],
+    });
+    const cancelJob = await submitAndWaitForIngressHandoff(fixture.harness, cancelMessage);
+    expect(cancelJob).toMatchObject({
+      state: "handed-off",
+      channelType: fixture.target.channelType,
+      channelId: fixture.target.channelId,
+    });
+    const terminal = await waitForTerminalOperation(fixture.root, fixture.bot.uid, fixture.target);
+    expect(terminal.operation).toMatchObject({
+      id: operation.id,
+      status: "cancelled",
+      phase: "project-not-started",
+      cancelRequested: true,
+      processIdentity: null,
+    });
+    expect(terminal.workspace).toMatchObject({
+      status: "failed",
+      layout: "shared",
+      projects: expect.arrayContaining([
+        expect.objectContaining({
+          name: "added-project",
+          repo: fixture.additionalRepo,
+          path: firstProject.path,
+          branch: firstProject.branch,
+          created: true,
+        }),
+        expect.objectContaining({
+          name: "second-project",
+          repo: secondRepo,
+          path: secondProject.path,
+          branch: null,
+          created: false,
+        }),
+      ]),
+    });
+    expect(terminal.binding).toMatchObject({
+      sessionId: fixture.originalBinding.sessionId,
+      cwd: fixture.legacyPath,
+      sessionFile: fixture.originalBinding.sessionFile,
+    });
+    expect(terminal.operationBlocked).toBe(false);
+    expect(worktrees.requests).toHaveLength(1);
+    expect(fixture.harness.workers.prompts.filter(({ text }) => text.startsWith("/move "))).toEqual([]);
+    expect(await pathExists(firstProject.path)).toBe(true);
+    expect(await pathExists(secondProject.path)).toBe(false);
+    expect(await git(fixture.additionalRepo, "show-ref", "--verify", "--quiet", `refs/heads/${firstProject.branch}`)
+      .then(() => true)).toBe(true);
+  } finally {
+    worktrees.releaseSecondProject.resolve();
+    await closeCoreHarness(fixture.harness, { remove: false });
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+}, { timeout: 45_000 });
+
+
+
+test("verify recovers only the exact workspace-add receipt after process exit without replaying create", async () => {
+  const fixture = await createReviewFixture();
+  const originalUpdate = ChannelStore.prototype.updateThreadWorkspaceOperation;
+  let interrupted = false;
+  try {
+    ChannelStore.prototype.updateThreadWorkspaceOperation = function (
+      this: ChannelStore,
+      operation: ThreadWorkspaceOperationRecord,
+    ) {
+      if (
+        !interrupted
+        && operation.phase === "project-created"
+        && operation.candidateWorkspace.projects.some(project => project.name === "added-project" && project.created)
+      ) {
+        const unknown = originalUpdate.call(this, {
+          ...operation,
+          status: "unknown",
+          phase: "project-process-exited",
+          candidateWorkspace: {
+            ...operation.candidateWorkspace,
+            projects: operation.candidateWorkspace.projects.map(project =>
+              project.name === "added-project" ? { ...project, created: false } : project),
+          },
+          error: "fixture interruption after the exact create receipt was durably written",
+        });
+        if (unknown === null) throw new Error("could not persist the simulated post-receipt interruption");
+        interrupted = true;
+        return unknown;
+      }
+      return originalUpdate.call(this, operation);
+    };
+
+    await submitExpansion(fixture);
+    const beforeVerify = await waitForTerminalOperation(fixture.root, fixture.bot.uid, fixture.target);
+    const operation = beforeVerify.operation;
+    const project = operation?.candidateWorkspace.projects.find(item => item.name === "added-project");
+    if (operation === null || operation === undefined || project?.path === null || project?.branch === null || project === undefined) {
+      throw new Error("exact receipt interruption did not retain its operation identity");
+    }
+    expect(interrupted).toBe(true);
+    expect(operation).toMatchObject({
+      status: "unknown",
+      phase: "project-process-exited",
+      processIdentity: { cwd: fixture.additionalRepo },
+    });
+    expect(project).toMatchObject({ repo: fixture.additionalRepo, created: false });
+    expect(await pathExists(project.path)).toBe(true);
+
+    ChannelStore.prototype.updateThreadWorkspaceOperation = originalUpdate;
+    fixture.expansion.reconcileText = "verify exact receipt after a completed create process";
+    const verifyTaskId = await submitTaskAndWaitForHandoff(fixture.harness, inbound({
+      ...GROUP_TARGET,
+      messageId: "verify-exact-workspace-create-receipt",
+      senderId: "owner-1",
+      text: fixture.expansion.reconcileText,
+      mentionedUserIds: [fixture.bot.uid],
+    }));
+    await waitForTaskCompletion(fixture.harness, verifyTaskId);
+    expect(fixture.expansion.reconcileResult).toMatchObject({
+      mode: "verify",
+      state: "queued",
+      changed: true,
+    });
+
+    let recovered = await readSnapshot(fixture.root, fixture.bot.uid, fixture.target);
+    const deadline = performance.now() + 15_000;
+    while (performance.now() < deadline && recovered.operation?.status !== "complete") {
+      const turn = Promise.withResolvers<void>();
+      setImmediate(turn.resolve);
+      await turn.promise;
+      recovered = await readSnapshot(fixture.root, fixture.bot.uid, fixture.target);
+    }
+    expect(recovered.operation).toMatchObject({
+      id: operation.id,
+      status: "complete",
+      phase: "committed",
+      processIdentity: operation.processIdentity,
+      candidateWorkspace: {
+        projects: expect.arrayContaining([
+          expect.objectContaining({ name: "added-project", created: true, path: project.path, branch: project.branch }),
+        ]),
+      },
+    });
+    expect(recovered.binding).toMatchObject({
+      sessionId: fixture.originalBinding.sessionId,
+      cwd: recovered.operation?.candidateWorkspace.entryPath,
+      sessionFile: fixture.originalBinding.sessionFile,
+    });
+    expect(fixture.worktrees.requests).toHaveLength(1);
+    expect(fixture.harness.workers.prompts.filter(({ text }) => text.startsWith("/move "))).toHaveLength(1);
+    expect(await pathExists(project.path)).toBe(true);
+  } finally {
+    ChannelStore.prototype.updateThreadWorkspaceOperation = originalUpdate;
+    await closeCoreHarness(fixture.harness, { remove: false });
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+}, { timeout: 45_000 });
+test("a verified pre-dispatch next project does not inherit the prior project's process identity", async () => {
+  const fixture = await createReviewFixture({
+    worktrees: root => new MultiProjectWorktrees(root),
+  });
+  const secondRepo = await createGitRepo(fixture.root, "additional-second");
+  fixture.expansion.projects = [
+    { name: "added-project", repo: fixture.additionalRepo },
+    { name: "second-project", repo: secondRepo },
+  ];
+  fixture.expansion.reconcileText = "verify the interrupted next-project dispatch";
+  const originalUpdate = ChannelStore.prototype.updateThreadWorkspaceOperation;
+  let injectedUnknown = false;
+  let priorProjectIdentity: ThreadWorkspaceOperationRecord["processIdentity"] | undefined;
+  let interrupted: ThreadWorkspaceOperationRecord | undefined;
+
+  try {
+    ChannelStore.prototype.updateThreadWorkspaceOperation = function (
+      this: ChannelStore,
+      operation: ThreadWorkspaceOperationRecord,
+    ) {
+      const updated = originalUpdate.call(this, operation);
+      if (updated === null) throw new Error("could not persist a multi-project operation update");
+      const createdFirst = operation.candidateWorkspace.projects.some(
+        project => project.name === "added-project" && project.created,
+      );
+      const pendingSecond = operation.candidateWorkspace.projects.some(
+        project => project.name === "second-project" && !project.created,
+      );
+      if (operation.phase === "project-created" && createdFirst && priorProjectIdentity === undefined) {
+        priorProjectIdentity = updated.processIdentity;
+      }
+      if (
+        !injectedUnknown
+        && operation.phase === "project-not-started"
+        && createdFirst
+        && pendingSecond
+      ) {
+        const unknown = originalUpdate.call(this, {
+          ...updated,
+          status: "unknown",
+          error: "fixture interruption after the next project was durably marked not started",
+        });
+        if (unknown === null) throw new Error("could not persist the simulated pre-dispatch interruption");
+        interrupted = unknown;
+        injectedUnknown = true;
+        throw new Error("simulated interruption before invoking the next worktree process");
+      }
+      return updated;
+    };
+
+    await submitExpansion(fixture);
+    const beforeVerify = await waitForTerminalOperation(fixture.root, fixture.bot.uid, fixture.target);
+    expect(injectedUnknown).toBe(true);
+    expect(priorProjectIdentity).not.toBeNull();
+    expect(priorProjectIdentity).toBeDefined();
+    expect(interrupted).toMatchObject({
+      status: "unknown",
+      phase: "project-not-started",
+      workerLedgerId: null,
+      processIdentity: null,
+    });
+    expect(beforeVerify.operation).toMatchObject({
+      status: "unknown",
+      phase: "project-not-started",
+      workerLedgerId: null,
+      processIdentity: null,
+      candidateWorkspace: {
+        projects: expect.arrayContaining([
+          expect.objectContaining({ name: "added-project", created: true }),
+          expect.objectContaining({ name: "second-project", created: false, branch: null }),
+        ]),
+      },
+    });
+    expect(beforeVerify.binding).toMatchObject({
+      sessionId: fixture.originalBinding.sessionId,
+      cwd: fixture.legacyPath,
+      sessionFile: fixture.originalBinding.sessionFile,
+    });
+    expect(fixture.worktrees.requests).toHaveLength(1);
+  } finally {
+    ChannelStore.prototype.updateThreadWorkspaceOperation = originalUpdate;
+  }
+
+  try {
+    const verifyTaskId = await submitTaskAndWaitForHandoff(fixture.harness, inbound({
+      ...GROUP_TARGET,
+      messageId: "verify-next-project-not-started",
+      senderId: "owner-1",
+      text: fixture.expansion.reconcileText!,
+      mentionedUserIds: [fixture.bot.uid],
+    }));
+    await waitForTaskCompletion(fixture.harness, verifyTaskId);
+    expect(fixture.expansion.reconcileResult).toMatchObject({ mode: "verify", state: "queued" });
+
+    let recovered = await readSnapshot(fixture.root, fixture.bot.uid, fixture.target);
+    const deadline = performance.now() + 15_000;
+    while (performance.now() < deadline && recovered.operation?.status !== "complete") {
+      const turn = Promise.withResolvers<void>();
+      setImmediate(turn.resolve);
+      await turn.promise;
+      recovered = await readSnapshot(fixture.root, fixture.bot.uid, fixture.target);
+    }
+    expect(recovered.operation).toMatchObject({ status: "complete", phase: "committed" });
+    expect(recovered.workspace).toMatchObject({
+      status: "ready",
+      layout: "shared",
+      projects: expect.arrayContaining([
+        expect.objectContaining({ name: "added-project", created: true }),
+        expect.objectContaining({ name: "second-project", created: true }),
+      ]),
+    });
+    expect(fixture.worktrees.requests).toHaveLength(2);
+    expect(fixture.harness.workers.prompts.filter(({ text }) => text.startsWith("/move "))).toHaveLength(1);
+  } finally {
+    await closeCoreHarness(fixture.harness, { remove: false });
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+}, { timeout: 60_000 });
 
 test("a confirmed shared root remains owned when creating its entry fails", async () => {
   const fixture = await createReviewFixture();

@@ -1,3 +1,4 @@
+import { sourceCliCommand } from "../fixtures/cli-process.ts";
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
@@ -1096,21 +1097,20 @@ exit 2
     async function launch(): Promise<{ child: Bun.Subprocess; connection: FixtureConnection }> {
       if (prReviewCancellationRequested) throw new Error("PR review acceptance was interrupted before the OCO CLI launch");
       setStage(`launching real OCO CLI instance ${children.length + 1}`);
-      const child = Bun.spawn([
-        process.execPath,
-        "--preload",
-        networkPreload,
-        join(checkout, "src/cli.ts"),
-        "run",
-        "--config",
-        configPath,
-      ], {
-        cwd: root,
-        env: childEnv,
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-      });
+      const child = Bun.spawn(
+        sourceCliCommand(
+          root,
+          ["run", "--config", configPath],
+          ["--preload", networkPreload],
+        ),
+        {
+          cwd: root,
+          env: childEnv,
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
       children.push(child);
       outputs.push(Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]));
       setStage(`waiting up to 20000ms for OCO CLI instance ${children.length} WebSocket connection`);

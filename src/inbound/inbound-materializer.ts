@@ -110,6 +110,10 @@ export interface InboundMaterializerDeps {
   /** Validates that this exact preparing ingress row owns the materialization. */
   readonly getIngressJob?: (id: number) => IngressJobRecord | null;
 }
+/** Context supplied by the routed caller; ordinary messages may use best-effort history association. */
+export interface InboundMaterializationOptions {
+  readonly allowHistoryAttachmentAssociation?: boolean;
+}
 
 /** 附件事务的唯一所有者：下载、关联、拒收与失败清理都在这里，`CoreService` 只调用 `materialize`。 */
 export class InboundMaterializer {
@@ -120,6 +124,7 @@ export class InboundMaterializer {
     message: InboundMessage,
     text = message.text,
     operationSignal?: AbortSignal,
+    options: InboundMaterializationOptions = {},
   ): Promise<
     | { readonly kind: "prepared"; readonly text: string; readonly spoolPaths: readonly string[] }
     | { readonly kind: "refused"; readonly claim: InboundClaim; readonly text: string }
@@ -147,6 +152,7 @@ export class InboundMaterializer {
     const prepared = await this.materializeInternal(message, text, operationSignal, {
       ingressOwned: true,
       ingressJobId: jobId,
+      ...options,
       createdSpoolPaths,
       deferRefusal: (claim, refusalText) => {
         refusal = { claim, text: refusalText };
@@ -172,8 +178,9 @@ export class InboundMaterializer {
     message: InboundMessage,
     text = message.text,
     operationSignal?: AbortSignal,
+    options: InboundMaterializationOptions = {},
   ): Promise<string | null> {
-    return this.materializeInternal(message, text, operationSignal);
+    return this.materializeInternal(message, text, operationSignal, options);
   }
 
   private async materializeInternal(
@@ -183,13 +190,16 @@ export class InboundMaterializer {
     options: {
       ingressOwned?: boolean;
       ingressJobId?: number;
+      allowHistoryAttachmentAssociation?: boolean;
       createdSpoolPaths?: string[];
       deferRefusal?: (claim: InboundClaim, text: string) => void;
     } = {},
   ): Promise<string | null> {
     this.deps.throwIfStopping();
     const quotedText = message.quoted?.text.trim() ?? "";
-    const association = this.associatedAttachments(message);
+    const association = options.allowHistoryAttachmentAssociation === false
+      ? null
+      : this.associatedAttachments(message);
     // 歧义时不取回任何文件：说明写进正文，任务照常接受；引用块（若有）照常组装。
     if (association?.kind === "ambiguous") {
       return composePromptText(withSystemNote(text, association.note), [], message.quoted);
@@ -448,7 +458,10 @@ export class InboundMaterializer {
   ): { kind: "matched"; attachments: InboundAttachment[]; summary: string; note: string }
     | { kind: "ambiguous"; note: string }
     | null {
-    if (message.attachments.length > 0) return null;
+    if (
+      message.attachments.length > 0
+      || (message.quoted?.text.trim().length ?? 0) > 0
+    ) return null;
     if (this.deps.config.groupHistory?.enabled !== true) return null;
     if (this.deps.config.attachments?.enabled !== true) return null;
     if (message.channelType !== 2 && message.channelType !== 5) return null;
@@ -506,9 +519,6 @@ export class InboundMaterializer {
       }
       // 停机中止不能降级成「无转写」后继续组装：被中断的入站以有界取消上抛。
       if (this.deps.shutdownSignal.aborted) throw new InboundShutdownError();
-      if (operationSignal?.aborted) {
-        throw operationSignal.reason instanceof Error ? operationSignal.reason : new Error("inbound operation aborted");
-      }
       if (budgetSignal.aborted) {
         throw new AttachmentError("budget", "attachment budget exhausted during transcription");
       }

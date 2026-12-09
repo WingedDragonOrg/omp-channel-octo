@@ -1,10 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type {
   BigIntStats,
   Stats,
 } from "node:fs";
-import { lstat, readdir, realpath } from "node:fs/promises";
-import { basename, dirname, isAbsolute, resolve } from "node:path";
+import type { FileHandle } from "node:fs/promises";
+import { lstat, open, readdir, readFile, realpath } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type {
   ThreadWorkspace,
   ThreadWorkspaceRequest,
@@ -570,6 +571,116 @@ async function gitDirectory(
   return realpath(isAbsolute(value) ? value : resolve(cwd, value));
 }
 
+
+export interface ThreadWorkspaceCreateOperationReceipt {
+  readonly version: 1;
+  readonly operationId: string;
+  readonly repoRoot: string;
+  readonly path: string;
+  readonly branch: string;
+  readonly base: string | null;
+  readonly label: string;
+  readonly threadId: string;
+}
+const THREAD_WORKSPACE_RECEIPT_MAX_BYTES = 4_096;
+
+function hasFsErrorCode(error: unknown, code: string): boolean {
+  if (typeof error !== "object" || error === null || !("code" in error)) return false;
+  return typeof error.code === "string" && error.code === code;
+}
+
+function threadWorkspaceReceiptName(operationId: string): string {
+  const digest = createHash("sha256").update(operationId, "utf8").digest("hex");
+  return `.omp-thread-workspace-add-${digest}.json`;
+}
+
+function sameThreadWorkspaceReceipt(
+  value: unknown,
+  expected: ThreadWorkspaceCreateOperationReceipt,
+): boolean {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const receipt = value as Record<string, unknown>;
+  return receipt.version === expected.version
+    && receipt.operationId === expected.operationId
+    && receipt.repoRoot === expected.repoRoot
+    && receipt.path === expected.path
+    && receipt.branch === expected.branch
+    && receipt.base === expected.base
+    && receipt.label === expected.label
+    && receipt.threadId === expected.threadId
+    && Object.keys(receipt).length === 8;
+}
+
+/**
+ * Persist only after the complete create call has returned and its caller has verified the durable
+ * process-exit callback. The receipt binds the operation to the actual Git worktree metadata, not
+ * merely to a path/repository/branch tuple that another operation could independently create.
+ */
+export async function writeThreadWorkspaceCreateOperationReceipt(
+  receipt: ThreadWorkspaceCreateOperationReceipt,
+): Promise<void> {
+  if (
+    receipt.version !== 1
+    || receipt.operationId.length === 0
+    || !isAbsolute(receipt.repoRoot)
+    || !isAbsolute(receipt.path)
+    || receipt.branch.length === 0
+    || receipt.label.length === 0
+    || receipt.threadId.length === 0
+  ) throw new Error("thread workspace create receipt identity is incomplete");
+  const [repoRoot, path] = await Promise.all([realpath(receipt.repoRoot), realpath(receipt.path)]);
+  if (repoRoot !== receipt.repoRoot || path !== receipt.path
+    || !(await worktreeMatchesOwnership(path, repoRoot, receipt.branch))) {
+    throw new Error("thread workspace create receipt does not match the actual Git worktree");
+  }
+  const gitDir = await gitDirectory(path, "--git-dir", 10_000);
+  const destination = join(gitDir, threadWorkspaceReceiptName(receipt.operationId));
+  let handle: FileHandle;
+  try {
+    handle = await open(destination, "wx", 0o600);
+  } catch (error) {
+    if (!hasFsErrorCode(error, "EEXIST")) throw error;
+    if (await threadWorkspaceCreateOperationReceiptMatches(receipt)) return;
+    throw new Error("an operation receipt already exists with different contents");
+  }
+  try {
+    await handle.writeFile(JSON.stringify(receipt), "utf8");
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Verify the exact immutable receipt and its current Git worktree identity without changing either. */
+export async function threadWorkspaceCreateOperationReceiptMatches(
+  expected: ThreadWorkspaceCreateOperationReceipt,
+): Promise<boolean> {
+  try {
+    if (
+      expected.version !== 1
+      || expected.operationId.length === 0
+      || !isAbsolute(expected.repoRoot)
+      || !isAbsolute(expected.path)
+      || expected.branch.length === 0
+      || expected.label.length === 0
+      || expected.threadId.length === 0
+    ) return false;
+    const [repoRoot, path] = await Promise.all([realpath(expected.repoRoot), realpath(expected.path)]);
+    if (repoRoot !== expected.repoRoot || path !== expected.path
+      || !(await worktreeMatchesOwnership(path, repoRoot, expected.branch))) return false;
+    const gitDir = await gitDirectory(path, "--git-dir", 10_000);
+    const receiptPath = join(gitDir, threadWorkspaceReceiptName(expected.operationId));
+    const details = await lstat(receiptPath);
+    if (details.isSymbolicLink() || !details.isFile() || details.size > THREAD_WORKSPACE_RECEIPT_MAX_BYTES) {
+      return false;
+    }
+    const receipt = JSON.parse(await readFile(receiptPath, "utf8")) as unknown;
+    return sameThreadWorkspaceReceipt(receipt, expected);
+  } catch (error) {
+    if (hasFsErrorCode(error, "ENOENT")) return false;
+    return false;
+  }
+}
 export async function worktreeMatchesOwnership(path: string, repo: string, branch: string): Promise<boolean> {
   const timeoutMs = 10_000;
   try {

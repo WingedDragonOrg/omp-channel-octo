@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
+import { queryProcess } from "../src/omp/process.ts";
 import type { ChatTarget, ThreadWorkspace, ThreadWorkspaceRequest } from "../src/contracts.ts";
 import { ChannelStore } from "../src/store/index.ts";
 import type { ThreadWorkspaceRecord } from "../src/store/store-records.ts";
@@ -127,15 +128,67 @@ class GitWorktreeFixturePort extends FakeWorktrees {
     onPlanned?.({ cwd, branch, repo });
     await mkdir(dirname(cwd), { recursive: true });
     request.lifecycle?.beforeSpawn(repo);
-    await git(repo, "worktree", "add", "-q", "-b", branch, cwd, request.base ?? "HEAD");
+    let child: Bun.Subprocess<"pipe", "pipe", "pipe">;
+    try {
+      child = Bun.spawn([
+        "/bin/sh",
+        "-c",
+        'IFS= read -r release || exit 1; exec git "$@"',
+        "git-worktree-create",
+        "-C",
+        repo,
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        branch,
+        cwd,
+        request.base ?? "HEAD",
+      ], {
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+        detached: true,
+      });
+    } catch (error) {
+      request.lifecycle?.onNotSpawned();
+      throw error;
+    }
+
+    const process = await queryProcess(child.pid).catch(() => undefined);
+    if (process === undefined || process.pgid !== child.pid) {
+      child.stdin.end();
+      request.lifecycle?.onUnknown();
+      const [, stderr, exitCode] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      throw new Error(`无法确认 worktree create 进程身份（退出码 ${exitCode}）：${stderr.trim()}`);
+    }
+    request.lifecycle?.onSpawn({
+      pid: child.pid,
+      pgid: process.pgid,
+      identity: process.identity,
+      cwd: repo,
+    });
+    child.stdin.write("go\n");
+    child.stdin.end();
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    if (exitCode !== 0) {
+      request.lifecycle?.onConfirmedExit();
+      throw new Error(`git worktree add failed: ${stderr.trim() || stdout.trim()}`);
+    }
     const canonicalCwd = await realpath(cwd);
     this.createdPaths.push(canonicalCwd);
-
     if (this.unknownAfterCreate) {
       request.lifecycle?.onUnknown();
       throw new Error("fixture create result became unknown after creating a linked worktree");
     }
-
     request.lifecycle?.onConfirmedExit();
     return { cwd: canonicalCwd, branch };
   }

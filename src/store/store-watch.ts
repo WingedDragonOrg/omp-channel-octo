@@ -420,6 +420,52 @@ export function listWatches(db: Database, botUid: string, target: ChatTarget, li
   });
 }
 
+export function listWatchFailureNotices(
+  db: Database,
+  botUid: string,
+  limit: number,
+  afterId?: string,
+): WatchRecord[] {
+  const safeLimit = Math.max(1, Math.min(100, Math.trunc(limit)));
+  const rows = afterId === undefined
+    ? query(db,
+      `SELECT w.* FROM watches AS w
+       WHERE w.bot_uid = ? AND w.state = 'failed' AND w.failures >= 3
+         AND w.stop_reason = 'three-consecutive-failures'
+         AND NOT EXISTS (SELECT 1 FROM outbox AS o WHERE o.id = 'watch-failed:' || w.id)
+       ORDER BY w.id ASC LIMIT ?`,
+      [botUid, safeLimit],
+    )
+    : query(db,
+      `SELECT w.* FROM watches AS w
+       WHERE w.bot_uid = ? AND w.id > ? AND w.state = 'failed' AND w.failures >= 3
+         AND w.stop_reason = 'three-consecutive-failures'
+         AND NOT EXISTS (SELECT 1 FROM outbox AS o WHERE o.id = 'watch-failed:' || w.id)
+       ORDER BY w.id ASC LIMIT ?`,
+      [botUid, afterId, safeLimit],
+    );
+  return rows.map(watchFromRow);
+}
+
+export function isCurrentWatchFailureNotice(
+  db: Database,
+  botUid: string,
+  target: ChatTarget,
+  watchId: string,
+): boolean {
+  return query(db,
+    `SELECT 1 FROM watches AS w
+     WHERE w.id = ? AND w.bot_uid = ? AND w.channel_type = ? AND w.channel_id = ?
+       AND w.state = 'failed' AND w.failures >= 3 AND w.stop_reason = 'three-consecutive-failures'
+       AND NOT EXISTS (
+         SELECT 1 FROM watch_chat_tombstones AS t
+         WHERE t.bot_uid = w.bot_uid AND t.channel_type = w.channel_type AND t.channel_id = w.channel_id
+       )
+     LIMIT 1`,
+    [watchId, botUid, target.channelType, target.channelId],
+  ).length > 0;
+}
+
 export function listWatchRecords(db: Database, botUid?: string): WatchRecord[] {
   const rows = botUid === undefined
     ? query(db, "SELECT * FROM watches ORDER BY created_at ASC, id ASC")

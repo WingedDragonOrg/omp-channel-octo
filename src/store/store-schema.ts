@@ -7,6 +7,7 @@ import { Database } from "bun:sqlite";
 import type { ChatExecutionState, ChatTarget, TextMention } from "../contracts.ts";
 import { threadParentGroupId } from "../threads/thread-target.ts";
 import type { ContextLedgerRecord, HistoryLedgerRecord, OutboxRecord, OutboxTextPayload, QuestionRecord, TaskRecord, TaskStopIntent } from "./store-records.ts";
+import type { WorkerProcess } from "../contracts.ts";
 
 export type SqlValue = string | number | null | Uint8Array;
 export type SqlRow = Record<string, unknown>;
@@ -407,7 +408,12 @@ export function applySchema(db: Database): void {
       relay_suppressed INTEGER NOT NULL DEFAULT 0 CHECK(relay_suppressed IN (0, 1)),
       settlement_receipt_json TEXT,
       settlement_receipt_released_at INTEGER,
-      host_call_tracking_started_at INTEGER
+      host_call_tracking_started_at INTEGER,
+      native_commit_gate TEXT CHECK(native_commit_gate IS NULL OR native_commit_gate IN ('closed', 'open')),
+      native_commit_pid INTEGER,
+      native_commit_pgid INTEGER,
+      native_commit_process_identity TEXT,
+      native_commit_process_cwd TEXT
     );
     CREATE TABLE IF NOT EXISTS task_host_tool_calls (
       task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -913,6 +919,27 @@ export function applySchema(db: Database): void {
     transaction(db, () => {
       db.exec("ALTER TABLE tasks ADD COLUMN schedule_create_identity_mixed INTEGER NOT NULL DEFAULT 0 CHECK(schedule_create_identity_mixed IN (0, 1))");
       db.exec("UPDATE tasks SET schedule_create_identity_mixed = 1");
+    });
+  }
+  // Legacy and partial-upgrade tasks remain unknown: never infer that an old native commit stayed gated.
+  const nativeCommitTaskColumns = query(db, "PRAGMA table_info(tasks)");
+  const nativeCommitGateWasMissing = !nativeCommitTaskColumns.some(row => asString(row.name) === "native_commit_gate");
+  const nativeCommitPidWasMissing = !nativeCommitTaskColumns.some(row => asString(row.name) === "native_commit_pid");
+  const nativeCommitPgidWasMissing = !nativeCommitTaskColumns.some(row => asString(row.name) === "native_commit_pgid");
+  const nativeCommitIdentityWasMissing = !nativeCommitTaskColumns.some(row => asString(row.name) === "native_commit_process_identity");
+  const nativeCommitCwdWasMissing = !nativeCommitTaskColumns.some(row => asString(row.name) === "native_commit_process_cwd");
+  if (
+    nativeCommitGateWasMissing || nativeCommitPidWasMissing || nativeCommitPgidWasMissing
+    || nativeCommitIdentityWasMissing || nativeCommitCwdWasMissing
+  ) {
+    transaction(db, () => {
+      if (nativeCommitGateWasMissing) {
+        db.exec("ALTER TABLE tasks ADD COLUMN native_commit_gate TEXT CHECK(native_commit_gate IS NULL OR native_commit_gate IN ('closed', 'open'))");
+      }
+      if (nativeCommitPidWasMissing) db.exec("ALTER TABLE tasks ADD COLUMN native_commit_pid INTEGER");
+      if (nativeCommitPgidWasMissing) db.exec("ALTER TABLE tasks ADD COLUMN native_commit_pgid INTEGER");
+      if (nativeCommitIdentityWasMissing) db.exec("ALTER TABLE tasks ADD COLUMN native_commit_process_identity TEXT");
+      if (nativeCommitCwdWasMissing) db.exec("ALTER TABLE tasks ADD COLUMN native_commit_process_cwd TEXT");
     });
   }
   for (const statement of [
@@ -1569,6 +1596,20 @@ export function contextLedgerFromRow(row: SqlRow): ContextLedgerRecord {
   };
 }
 
+function nativeCommitProcessFromRow(row: SqlRow): WorkerProcess | null {
+  const pid = asNumber(row.native_commit_pid);
+  const pgid = asNumber(row.native_commit_pgid);
+  const identity = asNullableString(row.native_commit_process_identity);
+  const cwd = asNullableString(row.native_commit_process_cwd);
+  if (
+    !Number.isSafeInteger(pid) || pid < 1
+    || !Number.isSafeInteger(pgid) || pgid < 1
+    || identity === null || identity.length === 0
+    || cwd === null || cwd.length === 0
+  ) return null;
+  return { pid, pgid, identity, cwd };
+}
+
 export function taskFromRow(row: SqlRow): TaskRecord {
   return {
     id: asString(row.id),
@@ -1586,6 +1627,10 @@ export function taskFromRow(row: SqlRow): TaskRecord {
     messageSeq: asNumber(row.message_seq),
     historyEligible: asNumber(row.history_eligible) !== 0,
     relaySuppressed: asNumber(row.relay_suppressed) !== 0,
+    nativeCommitGate: row.native_commit_gate === "closed" || row.native_commit_gate === "open"
+      ? row.native_commit_gate
+      : null,
+    nativeCommitProcess: nativeCommitProcessFromRow(row),
   };
 }
 

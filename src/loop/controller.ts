@@ -6,6 +6,7 @@ import type { LoopBinding, LoopInput, LoopReadPort, LoopTaskKey, LoopTaskRoute, 
 import type { LoopJudge } from "./decision.ts";
 
 const SCAN_INTERVAL_MS = 60_000;
+const SCAN_FAILURE_NOTIFY_AFTER = 3;
 
 export type LoopDeliveryOutcome = "accepted" | "not-accepted" | "unknown";
 
@@ -27,7 +28,9 @@ export interface LoopControllerOptions {
   ) => Promise<LoopDeliveryOutcome>;
   readonly isStopping: () => boolean;
   readonly notifyFault: (groupId: string) => Promise<void>;
+  readonly notifyScanFault: (binding: LoopBinding) => Promise<void>;
 }
+
 
 interface LoopDestination {
   target: ChatTarget;
@@ -82,17 +85,23 @@ export class LoopController {
 
   private readonly abortController = new AbortController();
   private readonly bindingOperations = new Set<Promise<unknown>>();
+  private readonly activeScans = new Map<string, Promise<void>>();
+  private readonly scanNotifications = new Set<Promise<void>>();
+  private readonly scanFailures = new Map<string, {
+    binding: LoopBinding;
+    consecutive: number;
+    notified: boolean;
+  }>();
+  private readonly bindingGenerations = new Map<string, number>();
+  private readonly workspaceReadTails = new Map<string, Promise<void>>();
+  private readonly deliveryFailures = new Set<string>();
   private started = false;
   private stopping = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private cycle: Promise<void> | undefined;
   private delivery: Promise<void> | undefined;
+  private deliveryRequested = false;
   private stopPromise: Promise<void> | undefined;
-  private scanTail: Promise<void> = Promise.resolve();
-  private readonly bindingGenerations = new Map<string, number>();
-  private readonly workspaceReadTails = new Map<string, Promise<void>>();
-  private readonly scanFailures = new Set<string>();
-  private readonly deliveryFailures = new Set<string>();
 
   constructor(private readonly options: LoopControllerOptions) {
     this.threads = new LoopThreadBindings(options.store, options.read, options.botUid);
@@ -149,18 +158,16 @@ export class LoopController {
       ...(this.cycle === undefined ? [] : [this.cycle]),
       ...(this.delivery === undefined ? [] : [this.delivery]),
       ...this.bindingOperations,
+      ...this.activeScans.values(),
     ]);
+    await Promise.allSettled(this.scanNotifications);
   }
+
 
   private signal(external?: AbortSignal): AbortSignal {
     return external === undefined
       ? this.abortController.signal
       : AbortSignal.any([this.abortController.signal, external]);
-  }
-  private serializeScans<T>(operation: () => Promise<T>): Promise<T> {
-    const running = this.scanTail.then(operation, operation);
-    this.scanTail = running.then(() => {}, () => {});
-    return running;
   }
   private serializeWorkspaceRead<T>(
     groupId: string,
@@ -230,7 +237,7 @@ export class LoopController {
   private runCycle(): Promise<void> {
     if (this.cycle !== undefined) return this.cycle;
     if (this.stopping || !this.started || this.options.isStopping()) return Promise.resolve();
-    const operation = this.serializeScans(() => this.scanAndDeliver());
+    const operation = this.scanAndDeliver();
     this.cycle = operation;
     void operation.then(
       () => {
@@ -247,6 +254,103 @@ export class LoopController {
     return operation;
   }
 
+  private async scanAndDeliver(): Promise<void> {
+    const signal = this.abortController.signal;
+    for (const binding of this.options.store.listLoopBindings(this.options.botUid)) {
+      if (signal.aborted || this.stopping || this.options.isStopping()) return;
+      const key = bindingKey(binding);
+      if (this.activeScans.has(key)) continue;
+      const operation = this.scanBinding(binding);
+      this.activeScans.set(key, operation);
+      void operation.then(
+        () => {
+          if (this.activeScans.get(key) === operation) this.activeScans.delete(key);
+        },
+        () => {
+          if (this.activeScans.get(key) === operation) this.activeScans.delete(key);
+        },
+      );
+    }
+    void this.drainPendingInputs().catch(() => {});
+  }
+
+  private async scanBinding(binding: LoopBinding): Promise<void> {
+    const signal = this.abortController.signal;
+    const key = bindingKey(binding);
+    try {
+      const committed = await this.serializeWorkspaceRead(binding.groupId, binding.workspaceId, async () => {
+        if (
+          signal.aborted
+          || this.stopping
+          || this.options.isStopping()
+          || !sameBinding(binding, this.options.store.getLoopBinding(this.options.botUid, binding.groupId))
+        ) return false;
+        const tasks = await this.options.read.listTasks(binding.workspaceId, signal);
+        if (
+          signal.aborted
+          || this.stopping
+          || this.options.isStopping()
+          || !sameBinding(binding, this.options.store.getLoopBinding(this.options.botUid, binding.groupId))
+        ) return false;
+        return this.options.store.commitLoopScan(binding, tasks);
+      });
+      if (!committed) return;
+      this.scanFailures.delete(key);
+      void this.drainPendingInputs().catch(() => {});
+    } catch {
+      if (signal.aborted || this.stopping || this.options.isStopping()) return;
+      if (!sameBinding(binding, this.options.store.getLoopBinding(this.options.botUid, binding.groupId))) return;
+      const episode = this.scanFailures.get(key);
+      const current = episode !== undefined && sameBinding(episode.binding, binding)
+        ? episode
+        : { binding, consecutive: 0, notified: false };
+      current.consecutive = Math.min(SCAN_FAILURE_NOTIFY_AFTER, current.consecutive + 1);
+      this.scanFailures.set(key, current);
+      if (current.consecutive !== SCAN_FAILURE_NOTIFY_AFTER || current.notified) return;
+      current.notified = true;
+      const notification = Promise.resolve()
+        .then(() => this.options.notifyScanFault(binding))
+        .catch(() => {
+          if (
+            this.scanFailures.get(key) === current
+            && sameBinding(current.binding, binding)
+            && sameBinding(binding, this.options.store.getLoopBinding(this.options.botUid, binding.groupId))
+          ) current.notified = false;
+        });
+      this.scanNotifications.add(notification);
+      void notification.then(() => this.scanNotifications.delete(notification));
+    }
+  }
+
+  private drainPendingInputs(): Promise<void> {
+    if (this.delivery !== undefined) {
+      this.deliveryRequested = true;
+      return this.delivery;
+    }
+    if (this.stopping || this.options.isStopping()) return Promise.resolve();
+    const operation = Promise.resolve().then(async () => {
+      do {
+        this.deliveryRequested = false;
+        await this.deliverPendingInputs();
+      } while (this.deliveryRequested && !this.stopping && !this.options.isStopping());
+    });
+    this.delivery = operation;
+    void operation.then(
+      () => {
+        if (this.delivery !== operation) return;
+        this.delivery = undefined;
+        if (this.deliveryRequested && !this.stopping && !this.options.isStopping()) {
+          this.deliveryRequested = false;
+          void this.drainPendingInputs().catch(() => {});
+        }
+      },
+      () => {
+        if (this.delivery === operation) this.delivery = undefined;
+      },
+    );
+    return operation;
+  }
+
   private scheduleNextScan(): void {
     if (this.stopping || !this.started || this.options.isStopping() || this.timer !== undefined) return;
     this.timer = setTimeout(() => {
@@ -256,46 +360,6 @@ export class LoopController {
     this.timer.unref();
   }
 
-  private async scanAndDeliver(): Promise<void> {
-    const signal = this.abortController.signal;
-    for (const binding of this.options.store.listLoopBindings(this.options.botUid)) {
-      if (signal.aborted || this.stopping || this.options.isStopping()) return;
-      const key = bindingKey(binding);
-      try {
-        await this.serializeWorkspaceRead(binding.groupId, binding.workspaceId, async () => {
-          if (signal.aborted || this.stopping || this.options.isStopping()) return;
-          const tasks = await this.options.read.listTasks(binding.workspaceId, signal);
-          if (signal.aborted || this.stopping || this.options.isStopping()) return;
-          if (this.options.store.commitLoopScan(binding, tasks)) this.scanFailures.delete(key);
-        });
-      } catch {
-        if (signal.aborted || this.stopping || this.options.isStopping()) return;
-        if (!this.scanFailures.has(key)) {
-          this.scanFailures.add(key);
-          console.error(`[loop] task scan failed group=${binding.groupId} workspace=${binding.workspaceId}`);
-        }
-      }
-    }
-    if (!signal.aborted && !this.stopping && !this.options.isStopping()) {
-      await this.drainPendingInputs();
-    }
-  }
-
-  private drainPendingInputs(): Promise<void> {
-    if (this.delivery !== undefined) return this.delivery;
-    if (this.stopping || this.options.isStopping()) return Promise.resolve();
-    const operation = this.deliverPendingInputs();
-    this.delivery = operation;
-    void operation.then(
-      () => {
-        if (this.delivery === operation) this.delivery = undefined;
-      },
-      () => {
-        if (this.delivery === operation) this.delivery = undefined;
-      },
-    );
-    return operation;
-  }
 
   private async deliverPendingInputs(): Promise<void> {
     for (const pending of this.options.store.listLoopInputs(this.options.botUid)) {

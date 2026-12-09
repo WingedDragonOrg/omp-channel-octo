@@ -107,6 +107,9 @@ export interface TaskRecord extends ChatTarget {
   historyEligible: boolean;
   /** Completion notices are suppressed after a merge intent begins. */
   relaySuppressed: boolean;
+  /** Native commit execution gate and owning process, present on persisted task reads. */
+  nativeCommitGate?: "closed" | "open" | null;
+  nativeCommitProcess?: WorkerProcess | null;
 }
 
 export interface TaskSettlementOutputReceiptRecord {
@@ -542,6 +545,7 @@ export interface HostRemovalLeaseRecord extends ChatTarget {
   senderId: string | null;
   messageSeq: number | null;
   receiptOutboxId: string;
+  archiveGeneration: number | null;
   outcome: HostThreadRemovalOutcome | null;
   createdAt: number;
   updatedAt: number;
@@ -558,6 +562,7 @@ export interface HostRemovalLeaseInput {
   senderId: string;
   messageSeq: number;
   receiptOutboxId: string;
+  archiveGeneration: number;
 }
 
 export interface ContextLedgerRecord extends ChatTarget {

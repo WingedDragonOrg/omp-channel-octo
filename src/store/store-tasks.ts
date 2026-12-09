@@ -5,7 +5,7 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import { Database } from "bun:sqlite";
-import type { ChatTarget } from "../contracts.ts";
+import type { ChatTarget, WorkerProcess } from "../contracts.ts";
 import type { CommandClaimState, GoalStoppedRecovery, GoalStopIntent, GoalTaskRequest, InboundClaim, StoppedTaskRecovery, TaskRecord, TaskRestartRecovery, TaskStopIntent } from "./store-records.ts";
 import type {
   TaskSettlementEvidence,
@@ -208,6 +208,81 @@ export function isCommitTask(db: Database, taskId: string): boolean {
        )`,
     [taskId],
   )[0] !== undefined;
+}
+
+function isNativeUserCommitTask(db: Database, taskId: string): boolean {
+  return query(db,
+    `SELECT 1 FROM tasks t
+     JOIN inbound i ON i.bot_uid = t.bot_uid AND i.channel_type = t.channel_type
+       AND i.channel_id = t.channel_id AND i.message_id = t.message_id
+     WHERE t.id = ? AND t.text = '/commit' AND i.task_id = t.id
+       AND i.kind = 'task' AND i.command_state = 'completed'
+       AND NOT EXISTS (
+         SELECT 1 FROM host_merge_leases h
+         WHERE h.auto_commit_task_id = t.id AND h.operation_kind = 'merge'
+       )`,
+    [taskId],
+  )[0] !== undefined;
+}
+
+function validNativeCommitProcess(process: WorkerProcess): boolean {
+  return Number.isSafeInteger(process.pid) && process.pid > 0
+    && Number.isSafeInteger(process.pgid) && process.pgid > 0
+    && process.identity.length > 0 && process.cwd.length > 0;
+}
+
+/** Records the exact prepared native process while its stdin execution gate is still closed. */
+export function markNativeCommitGateClosed(
+  db: Database,
+  taskId: string,
+  process: WorkerProcess,
+): boolean {
+  if (!validNativeCommitProcess(process)) return false;
+  return transaction(db, () => {
+    if (!isNativeUserCommitTask(db, taskId)) return false;
+    return run(db,
+      `UPDATE tasks SET native_commit_gate = 'closed', native_commit_pid = ?, native_commit_pgid = ?,
+         native_commit_process_identity = ?, native_commit_process_cwd = ?
+       WHERE id = ? AND state = 'started'
+         AND (native_commit_gate IS NULL OR native_commit_gate = 'closed')
+         AND EXISTS (
+           SELECT 1 FROM worker_ledger w
+           WHERE w.id = tasks.id AND w.bot_uid = tasks.bot_uid AND w.state = 'running'
+             AND w.pid = ? AND w.pgid = ? AND w.identity = ? AND w.cwd = ?
+         )`,
+      [
+        process.pid, process.pgid, process.identity, process.cwd, taskId,
+        process.pid, process.pgid, process.identity, process.cwd,
+      ],
+    ).changes === 1;
+  });
+}
+
+/** Persist the fail-closed boundary before the native CLI receives its execution-gate line. */
+export function markNativeCommitGateOpen(
+  db: Database,
+  taskId: string,
+  process: WorkerProcess,
+): boolean {
+  if (!validNativeCommitProcess(process)) return false;
+  return transaction(db, () => {
+    if (!isNativeUserCommitTask(db, taskId)) return false;
+    return run(db,
+      `UPDATE tasks SET native_commit_gate = 'open'
+       WHERE id = ? AND state = 'started' AND native_commit_gate = 'closed'
+         AND native_commit_pid = ? AND native_commit_pgid = ?
+         AND native_commit_process_identity = ? AND native_commit_process_cwd = ?
+         AND EXISTS (
+           SELECT 1 FROM worker_ledger w
+           WHERE w.id = tasks.id AND w.bot_uid = tasks.bot_uid AND w.state = 'running'
+             AND w.pid = ? AND w.pgid = ? AND w.identity = ? AND w.cwd = ?
+         )`,
+      [
+        taskId, process.pid, process.pgid, process.identity, process.cwd,
+        process.pid, process.pgid, process.identity, process.cwd,
+      ],
+    ).changes === 1;
+  });
 }
 
 /** Shared insertion for accepted tasks; relay suppression also honors the thread's merge intent. */
@@ -1204,12 +1279,47 @@ export function prepareTasksForRestart(
       else if (stopIntent === "interrupt") cancelTaskQuestions(db, taskId, "interrupted");
 
     }
+    const nativeCommitRows = query(db,
+      `SELECT t.* FROM tasks t
+       JOIN inbound i ON i.bot_uid = t.bot_uid AND i.channel_type = t.channel_type
+         AND i.channel_id = t.channel_id AND i.message_id = t.message_id
+       WHERE t.bot_uid = ? AND t.state = 'started' AND t.text = '/commit'
+         AND i.task_id = t.id AND i.kind = 'task' AND i.command_state = 'completed'
+         AND NOT EXISTS (
+           SELECT 1 FROM host_merge_leases h
+           WHERE h.auto_commit_task_id = t.id AND h.operation_kind = 'merge'
+         )${excludeHotTasks}
+       ORDER BY t.accepted_at ASC, t.rowid ASC`,
+      coldTaskParams,
+    );
+    const replayableNativeCommitIds = new Set<string>();
+    for (const row of nativeCommitRows) {
+      if (row.native_commit_gate !== "closed") continue;
+      const process = taskFromRow(row).nativeCommitProcess;
+      if (process == null) continue;
+      const ledger = query(db,
+        `SELECT pid, pgid, identity, cwd FROM worker_ledger
+         WHERE id = ? AND bot_uid = ? AND state = 'stopped'`,
+        [asString(row.id), botUid],
+      )[0];
+      if (
+        ledger
+        && asNumber(ledger.pid) === process.pid
+        && asNumber(ledger.pgid) === process.pgid
+        && asString(ledger.identity) === process.identity
+        && asString(ledger.cwd) === process.cwd
+      ) replayableNativeCommitIds.add(asString(row.id));
+    }
+    const uncertainNativeCommitIds = new Set(nativeCommitRows
+      .map(row => asString(row.id))
+      .filter(taskId => !replayableNativeCommitIds.has(taskId)));
     const uncertainIdsSet = new Set([
       ...query(db,
         `SELECT id FROM tasks
          WHERE bot_uid = ? AND state = 'started' AND prompt_started = 1 AND prompt_accepted = 0${excludeHotTasks}`,
         coldTaskParams,
-      ).map((row) => asString(row.id)),
+      ).map((row) => asString(row.id)).filter(taskId => !replayableNativeCommitIds.has(taskId)),
+      ...uncertainNativeCommitIds,
       ...undispatchedGoalAcceptanceIds(db, botUid).filter((taskId) => !persistedHotTaskIdSet.has(taskId)),
     ]);
     const uncertainIds = uncertainIdsSet.size === 0
@@ -1223,10 +1333,15 @@ export function prepareTasksForRestart(
     for (const taskId of uncertainIds) {
       if (getGoalTask(db, taskId)) stopGoalContinuationForTask(db, taskId, "pause");
       run(db,
-        `UPDATE tasks SET state = 'interrupted', finished_at = ?,
-           error_text = 'goal or prompt dispatch was recorded without a native acceptance receipt'
+        `UPDATE tasks SET state = 'interrupted', finished_at = ?, error_text = ?
          WHERE id = ? AND state = 'started'`,
-        [Date.now(), taskId],
+        [
+          Date.now(),
+          uncertainNativeCommitIds.has(taskId)
+            ? "native commit execution gate or stopped process identity is unknown"
+            : "goal or prompt dispatch was recorded without a native acceptance receipt",
+          taskId,
+        ],
       );
       queueThreadTaskEvent(db, taskId);
       cancelTaskQuestions(db, taskId, "ended");

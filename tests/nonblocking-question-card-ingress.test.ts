@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -101,6 +102,15 @@ function seedQuestion(
   task: TaskRecord,
   options: readonly string[] = [],
 ): void {
+  const question = `question-${id}`;
+  const optionRows = options.map((label) => ({ label }));
+  const optionText = optionRows.map(({ label }, index) => `${index + 1}. ${label}`).join("\n");
+  const text = `问题：${question}\n${optionText.length === 0 ? "" : `${optionText}\n`}${
+    optionText.length === 0
+      ? "直接回复即可，内容会作为答案返回。"
+      : "直接回复选项编号作为答案，或自填答案。"
+  }`;
+  const outboxId = `ask-text:${id}`;
   store.createQuestion({
     id,
     taskId: task.id,
@@ -108,11 +118,25 @@ function seedQuestion(
     ...TARGET,
     payload: JSON.stringify({
       sourceId: id,
-      question: `question-${id}`,
-      options: options.map((label) => ({ label })),
+      question,
+      options: optionRows,
       multi: false,
+      textOutboxIds: [outboxId],
+      textOutboxHash: createHash("sha256").update(text).digest("hex"),
     }),
   });
+  store.enqueueOutbox({
+    id: outboxId,
+    botUid: BOT_UID,
+    ...TARGET,
+    taskId: task.id,
+    kind: "text",
+    text,
+    path: null,
+    fileKind: null,
+    clientMsgNo: outboxId,
+  });
+  store.markOutboxSent(outboxId);
 }
 
 function questionDesk(

@@ -372,6 +372,7 @@ function decodeHostRemovalLease(row: Record<string, unknown>): HostRemovalLeaseR
     senderId: asNullableString(row.sender_id),
     messageSeq: nullableSafeInteger(row.message_seq),
     receiptOutboxId: asString(row.receipt_outbox_id),
+    archiveGeneration: nullableSafeInteger(row.archive_generation),
     outcome: removalOutcome(row),
     createdAt: Number(row.created_at ?? 0),
     updatedAt: Number(row.updated_at ?? 0),
@@ -1135,6 +1136,8 @@ export function reserveHostRemovalLease(db: Database, input: HostRemovalLeaseInp
     || input.commandText.length === 0
     || input.senderId.length === 0
     || input.receiptOutboxId.length === 0
+    || !Number.isSafeInteger(input.archiveGeneration)
+    || input.archiveGeneration < 0
     || !Number.isSafeInteger(input.messageSeq)
     || input.messageSeq < 0
     || input.resourcePaths.some(path => path.length === 0)
@@ -1172,9 +1175,9 @@ export function reserveHostRemovalLease(db: Database, input: HostRemovalLeaseInp
       `INSERT INTO host_merge_leases(
          id, bot_uid, channel_type, channel_id, operation_kind, source_id, cwd, phase,
          pid, pgid, process_identity, source_text, operator_note, sender_id, message_seq,
-         receipt_outbox_id, outcome_kind, outcome_json, removal_step, removal_resources_json,
+         receipt_outbox_id, archive_generation, outcome_kind, outcome_json, removal_step, removal_resources_json,
          removal_outcome_json, created_at, updated_at
-       ) VALUES(?, ?, 5, ?, 'thread-remove', ?, ?, 'starting', NULL, NULL, NULL, ?, NULL, ?, ?, ?, NULL, NULL, NULL, ?, NULL, ?, ?)`,
+       ) VALUES(?, ?, 5, ?, 'thread-remove', ?, ?, 'starting', NULL, NULL, NULL, ?, NULL, ?, ?, ?, ?, NULL, NULL, NULL, ?, NULL, ?, ?)`,
       [
         input.id,
         input.botUid,
@@ -1185,6 +1188,7 @@ export function reserveHostRemovalLease(db: Database, input: HostRemovalLeaseInp
         input.senderId,
         input.messageSeq,
         input.receiptOutboxId,
+        input.archiveGeneration,
         JSON.stringify([...new Set(input.resourcePaths)]),
         now,
         now,
@@ -1316,7 +1320,7 @@ export function releaseHostRemovalLease(db: Database, id: string): void {
   }
 }
 
-/** Release only after a durable receipt has been enqueued and the archive scheduler is staged. */
+/** Release a known removal only after its durable receipt and archive barrier have settled. */
 export function settleHostRemovalLease(db: Database, id: string): void {
   const row = query(db,
     "SELECT * FROM host_merge_leases WHERE id = ? AND operation_kind = 'thread-remove'",

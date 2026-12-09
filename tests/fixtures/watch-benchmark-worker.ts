@@ -32,7 +32,7 @@ function finish(text: string): void {
   emit({type:"message_end",message});
   emit({type:"agent_end",messages:[],willContinue:false});
 }
-let pendingTool = false;
+let pendingTool: string | undefined;
 function handle(command: Frame): void {
   switch (command.type) {
     case "new_session":
@@ -58,12 +58,12 @@ function handle(command: Frame): void {
       appendFileSync(sessionFile,`${JSON.stringify({type:"message",message:{role:"user",content:text}})}\n`);
       const match = /^watch:register:(\w+)$/u.exec(text);
       if (match) {
-        pendingTool = true;
         const key = match[1]!;
+        pendingTool = `watch-native-${key}`;
         const args = key === "crashed"
           ? ["/bin/sh", "-c", `echo $$ > '${join(evidenceRoot, "collector.pid")}'; sleep 20; /bin/cat '${join(evidenceRoot, `${key}.txt`)}'`]
           : ["/bin/cat", join(evidenceRoot, `${key}.txt`)];
-        emit({type:"host_tool_call",id:"watch-host-request",toolCallId:`watch-native-${key}`,toolName:"watch",arguments:{
+        emit({type:"host_tool_call",id:"watch-host-request",toolCallId:pendingTool,toolName:"watch",arguments:{
           action:"create",command:args[0],args:args.slice(1),cwd:evidenceRoot,
           condition:"The communication politely addresses the customer's concerns and gives a clear next step.",interval:60,timeout:key === "expired" ? 1 : 180,
         }});
@@ -72,7 +72,8 @@ function handle(command: Frame): void {
     }
     case "host_tool_result":
       if (!pendingTool) throw new Error("unexpected host tool result");
-      pendingTool = false;
+      emit({type:"tool_execution_end",toolCallId:pendingTool,toolName:"watch",isError:command.isError === true,result:command.result});
+      pendingTool = undefined;
       audit("registered",{isError:command.isError === true,result:command.result});
       finish(command.isError === true ? "WATCH_REGISTER_FAILED" : "WATCH_REGISTERED"); return;
     default:

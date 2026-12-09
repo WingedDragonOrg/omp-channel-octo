@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { openChannelStore } from "../src/store/index.ts";
-import { cliEnvironment, observeCli, type ObservedCli } from "./fixtures/cli-process.ts";
+import { cliEnvironment, observeCli, sourceCliCommand, type ObservedCli } from "./fixtures/cli-process.ts";
 import { createOctoProtocolFixture } from "./fixtures/octo-protocol-server.ts";
 
 test("CLI migrates the existing owner into the default state directory on startup", async () => {
@@ -26,7 +26,7 @@ test("CLI migrates the existing owner into the default state directory on startu
       allowedGroupIds: [],
       ompCommand: process.execPath,
     }), { mode: 0o600 });
-    child = Bun.spawn([process.execPath, resolve(import.meta.dir, "../src/cli.ts"), "start", "--config", config], {
+    child = Bun.spawn(sourceCliCommand(home, ["start", "--config", config]), {
       env: cliEnvironment(home),
       stdout: "pipe",
       stderr: "pipe",

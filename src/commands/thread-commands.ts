@@ -192,7 +192,7 @@ export interface ThreadCommandIngressHooks {
   ) => boolean;
 }
 export interface ThreadCommandsDeps {
-  readonly store: Pick<ChannelStore, "getBinding" | "getThreadWorkspace" | "getThreadForkByTarget" | "getTaskByMessageId" | "getCommandClaimState" | "completeCommand" | "releaseClaim" | "getHostRemovalLeaseBySourceId" | "getHostMergeLeaseBySourceId" | "getOutbox">;
+  readonly store: Pick<ChannelStore, "getBinding" | "getThreadWorkspace" | "getThreadForkByTarget" | "getTask" | "getTaskByMessageId" | "getCommandClaimState" | "completeCommand" | "releaseClaim" | "getHostRemovalLeaseBySourceId" | "getHostMergeLeaseBySourceId" | "getOutbox">;
   /** Read or change the group default using the same serialized model-config path as `/switch`. */
   readonly handleThreadModel: (message: InboundMessage, argument: string) => Promise<void>;
   /** Ensures creation provenance/default policy before a merge-intent mutation. */
@@ -222,6 +222,7 @@ export interface ThreadCommandsDeps {
     ownership: ThreadWorkspaceRecord,
     force: boolean,
     receiptOutboxId: string,
+    archiveGeneration: number,
     ingressHooks?: ThreadCommandIngressHooks,
   ) => Promise<HostThreadRemovalOutcome | { kind: "refused"; message: string }>;
   /** 将一条已持久化成功回执入队；id 由命令 sourceId 稳定派生。 */
@@ -233,8 +234,9 @@ export interface ThreadCommandsDeps {
   readonly recoverRemovalArchive: (
     target: InboundMessage,
     receiptOutboxId: string,
-    archiveGeneration?: number,
-  ) => void;
+    archiveGeneration: number | null,
+    deferUntilReady?: boolean,
+  ) => boolean;
   /** Reconciles the durable child-route ending from a recovered removal outcome before settlement. */
   readonly reconcileRemovalEnding?: (target: InboundMessage, complete: boolean) => Promise<void>;
   /** Reconciles the durable child-route ending from a recovered merge outcome before settlement. */
@@ -257,7 +259,12 @@ export interface ThreadCommandsDeps {
     operationId: string,
   ) => Promise<string | null>;
   /** 唯一组装点：`/thread` 的正文与随消息发来的图片/引用一起进入任务。 */
-  readonly materialize: (message: InboundMessage, text?: string) => Promise<string | null>;
+  readonly materialize: (
+    message: InboundMessage,
+    text?: string,
+    signal?: AbortSignal,
+    options?: { readonly allowHistoryAttachmentAssociation?: boolean },
+  ) => Promise<string | null>;
   /** 命令 claim 与普通命令同一路径；仅 `/thread <任务>` 会在接受任务前释放。 */
   readonly commandClaim: (message: InboundMessage, name: string) => InboundClaim;
   /** 与普通消息同一条的门后 typing 包装。 */
@@ -325,7 +332,12 @@ export class ThreadCommands {
     // （claim + 下载 + 转写 + 附件块），否则随消息发来的图片只剩 `[图片]` 占位。
     this.deps.store.releaseClaim(this.deps.commandClaim(message, "thread"));
     await this.deps.withMessageTyping(message, async () => {
-      const request = preparedRequest ?? await this.deps.materialize(message, intent);
+      const request = preparedRequest ?? await this.deps.materialize(
+        message,
+        intent,
+        undefined,
+        { allowHistoryAttachmentAssociation: false },
+      );
       if (request === null) return;
       const body = threadIntentPrompt(request);
       if (ingressTaskDispatch !== undefined) {
@@ -428,7 +440,7 @@ export class ThreadCommands {
     this.deps.enqueueRemovalReceipt(target, lease.receiptOutboxId, outcome.receiptText);
     await this.deps.reconcileRemovalEnding?.(target, outcome.kind === "complete");
     if (outcome.kind === "complete") {
-      this.deps.recoverRemovalArchive(target, lease.receiptOutboxId);
+      this.deps.recoverRemovalArchive(target, lease.receiptOutboxId, lease.archiveGeneration, true);
     }
     this.completeRecoveredThreadCommand(lease.botUid, target);
     this.deps.settleHostRemoval(target, lease.sourceId);
@@ -447,11 +459,11 @@ export class ThreadCommands {
     sourceId: string,
     receiptOutboxId: string,
     outcome: HostThreadRemovalOutcome,
-    archiveGeneration: number,
+    archiveGeneration: number | null,
   ): void {
     this.deps.enqueueRemovalReceipt(message, receiptOutboxId, outcome.receiptText);
-    if (outcome.kind === "complete") {
-      this.deps.recoverRemovalArchive(message, receiptOutboxId, archiveGeneration);
+    if (outcome.kind === "complete" && archiveGeneration !== null
+      && this.deps.recoverRemovalArchive(message, receiptOutboxId, archiveGeneration)) {
       this.deps.runThreadArchive(message);
     }
     this.deps.settleHostRemoval(message, sourceId);
@@ -496,7 +508,7 @@ export class ThreadCommands {
         message.messageId,
         existing.receiptOutboxId,
         existing.outcome,
-        this.deps.archiveGeneration(message),
+        existing.archiveGeneration,
       );
       return;
     }
@@ -520,6 +532,7 @@ export class ThreadCommands {
         ownership,
         force,
         receiptOutboxId,
+        archiveGeneration,
         ingressHooks,
       );
     } catch (error) {

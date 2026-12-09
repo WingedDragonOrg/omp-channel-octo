@@ -1,5 +1,5 @@
 import { dirname, relative, resolve, sep } from "node:path";
-import { lstat, readlink, realpath, rm, rmdir, unlink } from "node:fs/promises";
+import { lstat, readlink, realpath, rmdir, unlink } from "node:fs/promises";
 import { safeDisplayText } from "../cards/execution-text.ts";
 import type {
   WorktreePort,
@@ -385,7 +385,7 @@ export async function cleanupOwnedThreadWorkspace(
 
     if (!stop && !isAborted(signal) && ownership.layout === "shared" && ownership.entryPath !== null && projectsReleased(ownership)) {
       const entryPath = ownership.entryPath;
-      const entryResult = await removeSharedEntry(entryPath, signal, deleteBranch);
+      const entryResult = await removeSharedEntry(entryPath, signal);
       if (entryResult === "removed" || entryResult === "missing") {
         ownership.entryPath = null;
         try {
@@ -396,7 +396,7 @@ export async function cleanupOwnedThreadWorkspace(
           messages.push(`共享入口状态更新失败：${boundedError(error)}`);
         }
       } else if (entryResult === "nonempty") {
-        messages.push("共享入口仍含有文件，已保留");
+        messages.push("共享入口仍含有未登记内容，已保留");
       } else {
         messages.push(`共享入口未清理：${entryResult}`);
       }
@@ -627,14 +627,13 @@ async function removeOwnedTaskDirectory(
 }
 
 
-async function removeSharedEntry(path: string, signal?: AbortSignal, recursive = false): Promise<"removed" | "missing" | "nonempty" | string> {
+async function removeSharedEntry(path: string, signal?: AbortSignal): Promise<"removed" | "missing" | "nonempty" | string> {
   try {
     const info = await lstat(path);
     if (info.isSymbolicLink() || !info.isDirectory()) return "共享入口已被替换或不是目录，保留原路径";
     if (await realpath(path) !== path) return "共享入口路径未规范化或父路径已变化，保留原路径";
     if (isAborted(signal)) return "清理已中止，入口保留";
-    if (recursive) await rm(path, { recursive: true });
-    else await rmdir(path);
+    await rmdir(path);
     return "removed";
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;

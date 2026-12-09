@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { ChatTarget, WorkerProcess } from "../src/contracts.ts";
 import type { InboundClaim, TaskRecord } from "../src/store/store-records.ts";
 import { openChannelStore } from "../src/store/index.ts";
+import type { ChannelStore } from "../src/store/index.ts";
 import type { WatchRecord } from "../src/watch/types.ts";
 import { WatchCoordinator } from "../src/watch/index.ts";
 
@@ -19,6 +20,14 @@ const spawnedProcess: WorkerProcess = {
 
 function tempRoot(): Promise<string> {
   return mkdtemp(join(tmpdir(), "oco-watch-coordinator-"));
+}
+
+async function advanceWatchTimersByTime(milliseconds: number): Promise<void> {
+  vi.advanceTimersByTime(milliseconds);
+  for (let turn = 0; turn < 20; turn += 1) {
+    await Promise.resolve();
+    vi.advanceTimersByTime(0);
+  }
 }
 
 function watch(overrides: Partial<WatchRecord> = {}): WatchRecord {
@@ -68,6 +77,27 @@ function taskRecord(id: string, messageId: string): TaskRecord {
   };
 }
 
+async function persistFailureNotice(
+  store: ChannelStore,
+  record: WatchRecord,
+  text: string,
+): Promise<void> {
+  const id = `watch-failed:${record.id}`;
+  if (store.getOutbox(id)) return;
+  store.enqueueOutbox({
+    id,
+    botUid: record.botUid,
+    channelType: record.target.channelType,
+    channelId: record.target.channelId,
+    taskId: null,
+    kind: "text",
+    text,
+    path: null,
+    fileKind: null,
+    clientMsgNo: id,
+  });
+}
+
 test("immediate successful check publishes one stable match and queues only an independent wake", async () => {
   const root = await tempRoot();
   const store = await openChannelStore(root);
@@ -91,6 +121,7 @@ test("immediate successful check publishes one stable match and queues only an i
       deliveredSignal.resolve();
       return "wake-task-1";
     },
+    notifyFailure: async () => undefined,
     acquireUse: async () => {
       acquisitions += 1;
       return () => { releases += 1; };
@@ -134,6 +165,7 @@ test("stop revokes before abort; a late successful check cannot match or release
     judge: async () => ({ kind: "judgment", choice: "satisfied", probability: 0.99 }),
     permitted: () => true,
     deliver: async () => { deliveries += 1; return "wake-task-1"; },
+    notifyFailure: async () => undefined,
     acquireUse: async () => () => { releases += 1; },
     now: () => 1_000,
   });
@@ -173,6 +205,7 @@ test("disabled startup recovers persisted checks before returning and launches n
     judge: undefined,
     permitted: () => true,
     deliver: async () => "unexpected-task",
+    notifyFailure: async () => undefined,
     acquireUse: async () => () => undefined,
     now: () => 2_000,
   });
@@ -214,6 +247,7 @@ test("deadline expiry is durable before an in-flight collector is aborted", asyn
     judge: async () => ({ kind: "judgment", choice: "satisfied", probability: 0.99 }),
     permitted: () => true,
     deliver: async () => "unexpected-task",
+    notifyFailure: async () => undefined,
     acquireUse: async () => () => { releases += 1; },
     now: () => now,
   });
@@ -264,6 +298,7 @@ test("unidentified unknown result keeps cwd use blocked and is reacquired after 
     judge: undefined,
     permitted: () => true,
     deliver: async () => "unexpected-task",
+    notifyFailure: async () => undefined,
     acquireUse: async () => {
       acquisitions += 1;
       return () => { releases += 1; };
@@ -306,6 +341,7 @@ test("create uses native tool call identity idempotently and rejects watch wake 
     judge: async () => ({ kind: "judgment", choice: "not_satisfied", probability: 0.99 }),
     permitted: () => true,
     deliver: async () => null,
+    notifyFailure: async () => undefined,
     acquireUse: async () => () => undefined,
     now: () => 1_000,
   });
@@ -364,6 +400,7 @@ test("shutdown preserves an unaccepted match instead of marking its wake failed"
       dispatching.resolve();
       return delivered.promise;
     },
+    notifyFailure: async () => undefined,
     acquireUse: async () => () => undefined,
     now: () => 1_000,
   });
@@ -407,6 +444,7 @@ test("permission revocation durably stops a persisted watch before it can collec
     judge: undefined,
     permitted: () => false,
     deliver: async () => "unexpected-task",
+    notifyFailure: async () => undefined,
     acquireUse: async () => () => undefined,
     now: () => 1_000,
   });
@@ -417,6 +455,164 @@ test("permission revocation durably stops a persisted watch before it can collec
     await coordinator.stop();
     expect(collections).toBe(0);
     expect(store.getWatch(botUid, "watch-1")).toMatchObject({ state: "stopped", stopReason: "permission-revoked" });
+  } finally {
+    await coordinator.stop();
+    store.close();
+    await rm(root, { recursive: true, force: true });
+    vi.useRealTimers();
+  }
+});
+test("three consecutive failures persist one bounded chat notice without creating a wake", async () => {
+  vi.useFakeTimers();
+  const root = await tempRoot();
+  const store = await openChannelStore(root);
+  let now = 1_000;
+  let noticeCalls = 0;
+  let wakeCalls = 0;
+  let noticeText = "";
+  const options = {
+    store,
+    botUid: () => botUid,
+    enabled: () => true,
+    collect: async () => ({ kind: "failure" as const, code: "collector-failed" }),
+    judge: undefined,
+    permitted: () => true,
+    deliver: async () => { wakeCalls += 1; return "unexpected-task"; },
+    notifyFailure: async (record: WatchRecord, text: string) => {
+      noticeCalls += 1;
+      noticeText = text;
+      await persistFailureNotice(store, record, text);
+    },
+    acquireUse: async () => () => undefined,
+    now: () => now,
+  };
+  const coordinator = new WatchCoordinator(options);
+  try {
+    store.createWatch(watch({
+      spec: { argv: ["/usr/bin/true"], cwd: "/tmp", condition: "private condition", intervalMs: 1_000, timeoutMs: 8_000 },
+      createdAt: 1_000,
+      deadlineAt: 9_000,
+      nextAt: 1_000,
+      maxChecks: 8,
+    }));
+    await coordinator.start();
+    await advanceWatchTimersByTime(0);
+    for (const nextTime of [2_000, 3_000]) {
+      now = nextTime;
+      await advanceWatchTimersByTime(1_000);
+    }
+
+    expect(store.getWatch(botUid, "watch-1")).toMatchObject({
+      state: "failed",
+      failures: 3,
+      stopReason: "three-consecutive-failures",
+    });
+    expect(noticeCalls).toBe(1);
+    expect(wakeCalls).toBe(0);
+    expect(noticeText).toContain("watch:watch-1");
+    expect(noticeText).toContain("/watch watch-1");
+    expect(noticeText).not.toContain("private condition");
+    expect(noticeText).not.toContain("collector-failed");
+    expect(Buffer.byteLength(noticeText, "utf8")).toBeLessThan(256);
+    expect(store.getOutbox("watch-failed:watch-1")).toMatchObject({ taskId: null, text: noticeText });
+    expect(store.listWatchFailureNotices(botUid, 50)).toEqual([]);
+
+    await coordinator.stop();
+    const restarted = new WatchCoordinator(options);
+    await restarted.start();
+    await advanceWatchTimersByTime(0);
+    await restarted.stop();
+    expect(noticeCalls).toBe(1);
+  } finally {
+    await coordinator.stop();
+    store.close();
+    await rm(root, { recursive: true, force: true });
+    vi.useRealTimers();
+  }
+});
+
+test("restart recovery reaching the failure threshold emits the same durable notice", async () => {
+  vi.useFakeTimers();
+  const root = await tempRoot();
+  const store = await openChannelStore(root);
+  let noticeCalls = 0;
+  const options = {
+    store,
+    botUid: () => botUid,
+    enabled: () => true,
+    collect: async () => { throw new Error("recovered process must not be recollected"); },
+    judge: undefined,
+    permitted: () => true,
+    deliver: async () => null,
+    notifyFailure: async (record: WatchRecord, text: string) => {
+      noticeCalls += 1;
+      await persistFailureNotice(store, record, text);
+    },
+    acquireUse: async () => () => undefined,
+    now: () => 1_000,
+  };
+  const coordinator = new WatchCoordinator(options);
+  try {
+    store.createWatch(watch({ failures: 2, checks: 2 }));
+    const [claimed] = store.claimDueWatches(1_000, 2, botUid);
+    expect(claimed).toBeDefined();
+    expect(store.setWatchProcess(claimed!.id, claimed!.generation, {
+      pid: 2_147_483_000,
+      pgid: 2_147_483_000,
+      identity: "pid=2147483000;start=stale",
+      cwd: "/tmp",
+    })).toBe(true);
+
+    await coordinator.start();
+    await advanceWatchTimersByTime(0);
+    expect(store.getWatch(botUid, "watch-1")).toMatchObject({
+      state: "failed",
+      failures: 3,
+      stopReason: "three-consecutive-failures",
+      latest: { kind: "failure", code: "interrupted-by-restart" },
+    });
+    expect(noticeCalls).toBe(1);
+    expect(store.getOutbox("watch-failed:watch-1")).toMatchObject({ taskId: null });
+  } finally {
+    await coordinator.stop();
+    store.close();
+    await rm(root, { recursive: true, force: true });
+    vi.useRealTimers();
+  }
+});
+
+test("failure notices do not cross an authorization boundary", async () => {
+  vi.useFakeTimers();
+  const root = await tempRoot();
+  const store = await openChannelStore(root);
+  let noticeCalls = 0;
+  const deniedTarget = { channelType: 5 as const, channelId: "denied-chat" };
+  const coordinator = new WatchCoordinator({
+    store,
+    botUid: () => botUid,
+    enabled: () => true,
+    collect: async () => ({ kind: "failure", code: "unexpected" }),
+    judge: undefined,
+    permitted: () => false,
+    deliver: async () => null,
+    notifyFailure: async () => { noticeCalls += 1; },
+    acquireUse: async () => () => undefined,
+    now: () => 1_000,
+  });
+  try {
+    store.createWatch(watch({
+      target: deniedTarget,
+      state: "failed",
+      failures: 3,
+      stopReason: "three-consecutive-failures",
+      latest: { kind: "failure", collectedAt: 1_000, code: "collector-failed" },
+    }));
+    await coordinator.start();
+    await advanceWatchTimersByTime(0);
+    await coordinator.stop();
+    expect(noticeCalls).toBe(0);
+    expect(store.getWatch(botUid, "watch-1")?.state).toBe("failed");
+    expect(store.getOutbox("watch-failed:watch-1")).toBeNull();
   } finally {
     await coordinator.stop();
     store.close();

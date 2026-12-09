@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { ChannelTransport, ChatTarget, InboundMessage, ThreadSummary, WorkerFactory } from "../contracts.ts";
@@ -7,7 +7,7 @@ import { OctoError } from "../octo/error.ts";
 import { isTransientServerFailure } from "../errors.ts";
 import { loadValidatedSessionState } from "../session/project-session.ts";
 import type { ChannelStore } from "../store/index.ts";
-import type { TaskRecord, TanOperation, ThreadForkRecord, WorkerLedgerRecord } from "../store/store-records.ts";
+import type { QuestionRecord, TaskRecord, TanOperation, ThreadForkRecord, WorkerLedgerRecord } from "../store/store-records.ts";
 import type { DestructiveResourceLease, TaskScheduler } from "../tasks/task-scheduler.ts";
 import { targetKey, taskTarget } from "../target.ts";
 import { openTrackedWorker } from "../runtime/worker-lease.ts";
@@ -20,6 +20,9 @@ const FORK_UNCERTAIN_PREP_TEXT = "分叉准备进程退出结果未确认；候�
 const FORK_UNKNOWN_CREATE_TEXT = "远端子区创建结果不明；本次不会重复创建，目标保持不可用。";
 const FORK_KNOWN_CREATE_FAILURE_TEXT = "远端明确拒绝创建子区；本次不会自动重试。";
 const FORK_RECOVERY_TEXT = "分叉操作结果尚未确认；目标保持不可用，本次不会重复分叉或创建。";
+const FORK_OWNER_DUPLICATE_DISPOSITION_PREFIX = "owner-approved-duplicate-risk:";
+const FORK_DUPLICATE_APPROVE_LABEL = "我理解原结果未知，允许一次新的分叉";
+const FORK_DUPLICATE_REJECT_LABEL = "保持未知，不再创建";
 
 interface ForkSource {
   readonly target: ChatTarget & { channelType: 2 | 5 };
@@ -35,6 +38,66 @@ interface ActiveFork {
   readonly operation: Promise<unknown>;
 }
 
+interface ForkRemoteCandidate {
+  readonly channelId: string;
+  readonly shortId: string;
+  readonly groupId: string;
+  readonly name: string;
+}
+
+interface ForkDuplicateRiskAuthorization {
+  readonly original: ThreadForkRecord;
+  readonly planId: string;
+  readonly candidates: readonly ForkRemoteCandidate[];
+  readonly questionId: string;
+}
+
+interface ForkDuplicateRiskAssessment {
+  readonly snapshotHash: string;
+  readonly planId: string;
+  readonly candidates: readonly ForkRemoteCandidate[];
+  readonly question: string;
+  readonly sourceId: string;
+}
+
+function forkReconcileStableJson(value: unknown): string {
+  if (value === undefined || value === null || typeof value !== "object") {
+    return JSON.stringify(value) ?? "null";
+  }
+  if (Array.isArray(value)) return `[${value.map(forkReconcileStableJson).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).filter(key => record[key] !== undefined).sort();
+  return `{${keys.map(key => `${JSON.stringify(key)}:${forkReconcileStableJson(record[key])}`).join(",")}}`;
+}
+
+function forkReconcileHash(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function forkIdentitySnapshot(record: ThreadForkRecord): readonly unknown[] {
+  return [
+    record.id,
+    record.botUid,
+    record.sourceChannelType,
+    record.sourceChannelId,
+    record.sourceSessionId,
+    record.sourceSessionFile,
+    record.cwd,
+    record.groupId,
+    record.name,
+    record.preparationDir,
+    record.preparationStarted,
+    record.phase,
+    record.sessionId,
+    record.sessionFile,
+    record.thread,
+  ];
+}
+
+function boundedForkError(error: unknown): string {
+  return safeDisplayText(error instanceof Error ? error.message : String(error), 256) || "unknown error";
+}
+
 export interface ThreadForkControllerDeps {
   readonly store: Pick<
     ChannelStore,
@@ -42,6 +105,8 @@ export interface ThreadForkControllerDeps {
     | "saveThreadFork"
     | "getThreadFork"
     | "listThreadForks"
+    | "getOwnerId"
+    | "listTaskQuestions"
     | "saveThreadWorkspaceIntent"
     | "getThreadWorkspaceIntent"
     | "addThreadWorkspaceIntentChannel"
@@ -54,8 +119,15 @@ export interface ThreadForkControllerDeps {
   readonly workerFactory: WorkerFactory;
   readonly transport: Pick<
     ChannelTransport,
-    "getGroupInfo" | "getThread" | "createThread" | "updateGroupContext"
+    "getGroupInfo" | "getThread" | "listThreads" | "createThread" | "updateGroupContext"
   >;
+  readonly askQuestions: (
+    task: TaskRecord,
+    target: ChatTarget,
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+    toolCallId?: string,
+  ) => Promise<string>;
   readonly scheduler: Pick<TaskScheduler, "tryAcquireSharedResources">;
   readonly botUid: () => string | undefined;
   readonly stateDir: string;
@@ -140,6 +212,137 @@ export class ThreadForkController {
     }
     const name = this.readToolName(args);
     return this.start(taskTarget(task), `tool:${toolCallId}`, name, signal);
+  }
+  async reconcileTool(
+    task: TaskRecord,
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+    toolCallId?: string,
+  ): Promise<string> {
+    for (const key of Object.keys(args)) {
+      if (key !== "action" && key !== "mode" && key !== "operation_id" && key !== "plan_id") {
+        throw new Error(`thread-fork-reconcile 不接受参数 ${key}`);
+      }
+    }
+    const mode = args.mode;
+    const operationId = args.operation_id;
+    const planId = args.plan_id;
+    if (
+      args.action !== "thread-fork-reconcile"
+      || (mode !== "inspect" && mode !== "verify" && mode !== "preview" && mode !== "execute")
+      || typeof operationId !== "string"
+      || operationId.trim().length === 0
+      || (planId !== undefined && typeof planId !== "string")
+    ) throw new Error("thread-fork-reconcile requires a mode and exact operation_id");
+    if (mode === "execute") {
+      if (typeof planId !== "string" || planId.length === 0) throw new Error("execute requires plan_id");
+    } else if (planId !== undefined) {
+      throw new Error(`${mode} does not accept plan_id`);
+    }
+    const botUid = this.deps.botUid();
+    if (botUid === undefined || botUid !== task.botUid) {
+      return JSON.stringify({ mode, operation_id: operationId, state: "blocked", reason: "Bot identity does not match the task" });
+    }
+    const record = this.deps.store.getThreadFork(botUid, operationId);
+    if (
+      record === null
+      || record.botUid !== botUid
+      || (record.sourceChannelType === 2
+        ? record.groupId !== record.sourceChannelId
+        : threadParentGroupId(record.sourceChannelId) !== record.groupId)
+      || !this.taskCanReconcileFork(task, record)
+    ) {
+      return JSON.stringify({ mode, operation_id: operationId, state: "blocked", reason: "exact fork operation does not belong to the current group or source thread" });
+    }
+    if (mode === "inspect") {
+      const intent = this.deps.store.getThreadWorkspaceIntent(botUid, record.id);
+      return JSON.stringify({
+        mode,
+        operation: record,
+        workspace_intent: intent,
+        remote_identity: record.thread === null
+          ? "unknown; no exact server-returned target was durably recorded"
+          : { channel_id: record.thread.channelId, short_id: record.thread.shortId, group_id: record.thread.groupId },
+      });
+    }
+    if (mode === "verify") return await this.verifyRemoteFork(record, signal);
+    if (record.phase !== "creating" || record.thread !== null) {
+      return JSON.stringify({
+        mode,
+        operation_id: record.id,
+        state: "blocked",
+        reason: "duplicate-risk approval applies only to the exact unresolved remote-create operation with no persisted target identity",
+      });
+    }
+    try {
+      await this.validateSnapshot(record.sourceSessionFile, record.sourceSessionId, record.cwd);
+    } catch (error) {
+      return JSON.stringify({ mode, operation_id: record.id, state: "blocked", reason: `captured source session is no longer exact: ${boundedForkError(error)}` });
+    }
+    let candidates: ForkRemoteCandidate[];
+    try {
+      candidates = await this.sameNameRemoteCandidates(record.groupId, record.name, signal);
+    } catch (error) {
+      return JSON.stringify({ mode, operation_id: record.id, state: "blocked", reason: `cannot read current remote candidate snapshot: ${boundedForkError(error)}` });
+    }
+    const assessment = this.assessDuplicateRisk(task, record, candidates, mode === "execute" ? planId as string : undefined);
+    if (assessment === null) {
+      return JSON.stringify({ mode, operation_id: record.id, plan_id: planId, state: "stale", reason: "owner plan id does not match the exact current operation and same-name remote candidate snapshot" });
+    }
+    const ownerId = this.deps.store.getOwnerId(botUid);
+    if (ownerId === null || ownerId.length === 0) {
+      return JSON.stringify({ mode, operation_id: record.id, plan_id: assessment.planId, state: "blocked", reason: "persisted channel owner is unavailable" });
+    }
+    if (mode === "preview") {
+      await this.deps.askQuestions(
+        task,
+        { channelType: 2, channelId: record.groupId },
+        {
+          questions: [{
+            id: assessment.sourceId,
+            question: assessment.question,
+            options: [
+              { id: "1", label: FORK_DUPLICATE_APPROVE_LABEL },
+              { id: "2", label: FORK_DUPLICATE_REJECT_LABEL },
+            ],
+            multi: false,
+            allowFreeText: false,
+          }],
+        },
+        signal,
+        `${toolCallId ?? task.id}:fork-duplicate-risk:${assessment.planId}`,
+      );
+      const question = this.exactDuplicateRiskQuestion(task, record, assessment);
+      const authorized = question !== null
+        && question.state === "answered"
+        && question.answeredBy === ownerId
+        && question.answer === "1";
+      return JSON.stringify({
+        mode,
+        operation_id: record.id,
+        plan_id: assessment.planId,
+        state: authorized ? "owner-approved" : "previewed",
+        authorization: authorized ? "persisted channel owner answered the exact duplicate-risk plan" : "not authorized; only the persisted channel owner may approve",
+        same_name_candidates: assessment.candidates,
+        next: authorized ? "call mode=execute with this operation_id and plan_id" : "original result remains unknown; no create or bind was attempted",
+      });
+    }
+    const question = this.exactDuplicateRiskQuestion(task, record, assessment);
+    if (
+      question === null
+      || question.state !== "answered"
+      || question.answeredBy !== ownerId
+      || question.answer !== "1"
+    ) {
+      return JSON.stringify({ mode, operation_id: record.id, plan_id: assessment.planId, state: "blocked", reason: "no exact persisted owner approval for this operation and remote-list snapshot" });
+    }
+    const authorization: ForkDuplicateRiskAuthorization = {
+      original: record,
+      planId: assessment.planId,
+      candidates: assessment.candidates,
+      questionId: question.id,
+    };
+    return await this.startOwnerApprovedDuplicateFork(botUid, authorization, signal);
   }
 
   get running(): boolean {
@@ -288,6 +491,7 @@ export class ThreadForkController {
     signal: AbortSignal,
     capturedSource?: ForkSource,
     onIntentReady?: () => void,
+    duplicateRisk?: ForkDuplicateRiskAuthorization,
   ): Promise<string> {
     this.throwIfAborted(signal);
     // The durable identity lookup precedes source-binding validation: a redelivery after /new must
@@ -309,17 +513,19 @@ export class ThreadForkController {
           || existing.cwd !== await canonicalExistingDirectory(capturedSource.cwd)
         )
       ) {
-        throw new Error("TAN source snapshot does not match its durable fork operation");
+        throw new Error("fork source snapshot does not match its durable operation");
       }
       if (requestedName !== undefined && this.validateName(requestedName) !== existing.name) {
         throw new Error("同一分叉操作的子区名称不能更改");
       }
+      if (duplicateRisk !== undefined) this.disposeOriginalUnknownFork(botUid, id, duplicateRisk);
       onIntentReady?.();
-      return this.continueExisting(existing, signal);
+      return this.continueExisting(existing, signal, duplicateRisk);
     }
 
     const pendingFork = this.deps.store.listThreadForks(botUid)
       .some((fork) => fork.groupId === sourceLocation.groupId
+        && fork.id !== duplicateRisk?.original.id
         && this.deps.store.getThreadWorkspaceIntent(botUid, fork.id)?.status === "preparing");
     if (pendingFork) {
       throw new Error("该群已有未完成的分叉创建操作；先恢复或确认原操作，再发起新的分叉。");
@@ -391,12 +597,24 @@ export class ThreadForkController {
       this.releaseSharedLease(id);
       throw new Error(record.error!, { cause: error });
     }
+    if (duplicateRisk !== undefined) {
+      try {
+        this.disposeOriginalUnknownFork(botUid, id, duplicateRisk);
+      } catch (error) {
+        const failed = this.failBeforeRemote(record, boundedForkError(error), true);
+        throw new Error(this.formatPartialFailure(failed, FORK_RECOVERY_TEXT), { cause: error });
+      }
+    }
     onIntentReady?.();
     record = await this.prepare(record, signal);
-    return this.continueAfterPreparation(record, signal);
+    return this.continueAfterPreparation(record, signal, duplicateRisk);
   }
 
-  private async continueExisting(record: ThreadForkRecord, signal: AbortSignal): Promise<string> {
+  private async continueExisting(
+    record: ThreadForkRecord,
+    signal: AbortSignal,
+    duplicateRisk?: ForkDuplicateRiskAuthorization,
+  ): Promise<string> {
     if (record.phase === "ready") return this.formatReady(record);
     if (record.phase === "failed") {
       throw new Error(this.formatPartialFailure(record, record.error ?? FORK_RECOVERY_TEXT));
@@ -416,10 +634,14 @@ export class ThreadForkController {
       this.unpersistedRemoteResults.delete(record.id);
       this.deps.store.addThreadWorkspaceIntentChannel(record.botUid, record.id, thread.channelId);
     }
-    return this.continueAfterPreparation(record, signal);
+    return this.continueAfterPreparation(record, signal, duplicateRisk);
   }
 
-  private async continueAfterPreparation(record: ThreadForkRecord, signal: AbortSignal): Promise<string> {
+  private async continueAfterPreparation(
+    record: ThreadForkRecord,
+    signal: AbortSignal,
+    duplicateRisk?: ForkDuplicateRiskAuthorization,
+  ): Promise<string> {
     if (record.phase === "prepared") {
       await this.ensureSharedLease(record);
       if (signal.aborted) {
@@ -427,8 +649,28 @@ export class ThreadForkController {
         record = this.failBeforeRemote(record, "分叉操作已取消；未创建远端子区。", true);
         throw new Error(this.formatPartialFailure(record, record.error ?? "分叉操作已取消；未创建远端子区。"));
       }
+      if (duplicateRisk !== undefined) {
+        try {
+          const candidates = await this.sameNameRemoteCandidates(record.groupId, record.name, signal);
+          const originalNow = this.deps.store.getThreadFork(record.botUid, duplicateRisk.original.id);
+          if (
+            originalNow === null
+            || originalNow.phase !== "creating"
+            || originalNow.thread !== null
+            || forkReconcileStableJson(forkIdentitySnapshot(originalNow))
+              !== forkReconcileStableJson(forkIdentitySnapshot(duplicateRisk.original))
+            || forkReconcileStableJson(candidates) !== forkReconcileStableJson(duplicateRisk.candidates)
+          ) {
+            throw new Error("the original operation or same-name remote candidates changed after owner approval");
+          }
+        } catch (error) {
+          record = this.failBeforeRemote(record, `owner-approved duplicate-risk snapshot became stale: ${boundedForkError(error)}`, true);
+          throw new Error(this.formatPartialFailure(record, FORK_RECOVERY_TEXT), { cause: error });
+        }
+      }
       record = await this.createRemoteThread(record, signal);
     }
+
     if (record.phase === "remote-created") {
       record = await this.finishRemoteCreated(record, signal);
     }
@@ -715,6 +957,254 @@ export class ThreadForkController {
     }
     this.releaseSharedLease(record.id);
     return failed;
+  }
+
+  private taskCanReconcileFork(task: TaskRecord, record: ThreadForkRecord): boolean {
+    if (task.botUid !== record.botUid) return false;
+    const target = taskTarget(task);
+    return (target.channelType === 2 && target.channelId === record.groupId)
+      || (target.channelType === record.sourceChannelType && target.channelId === record.sourceChannelId);
+  }
+
+  private async verifyRemoteFork(record: ThreadForkRecord, signal: AbortSignal): Promise<string> {
+    if (record.thread !== null) {
+      try {
+        const remote = await this.deps.transport.getThread(record.groupId, record.thread.shortId, signal);
+        const exact = this.validRemoteThread(remote, record.groupId)
+          && remote.channelId === record.thread.channelId
+          && remote.shortId === record.thread.shortId;
+        return JSON.stringify({
+          mode: "verify",
+          operation_id: record.id,
+          state: exact ? "exact-target-present" : "identity-conflict",
+          exact_operation_target: exact ? remote : null,
+          stored_target: record.thread,
+          original_request_result: exact ? "identified by the exact target durably returned for this operation" : "unknown",
+          next: exact ? "continue recovery of this exact persisted target; do not create another" : "no target was claimed or changed",
+        });
+      } catch (error) {
+        return JSON.stringify({
+          mode: "verify",
+          operation_id: record.id,
+          state: "unknown",
+          stored_target: record.thread,
+          remote_read_error: boundedForkError(error),
+          next: "the exact persisted target could not be verified; no create or deletion was attempted",
+        });
+      }
+    }
+    try {
+      const candidates = await this.sameNameRemoteCandidates(record.groupId, record.name, signal);
+      return JSON.stringify({
+        mode: "verify",
+        operation_id: record.id,
+        state: "unknown",
+        exact_operation_target: null,
+        same_name_candidates: candidates,
+        next: "same-name results are observations, not proof of this operation; no candidate was claimed, deleted, or retried",
+      });
+    } catch (error) {
+      return JSON.stringify({
+        mode: "verify",
+        operation_id: record.id,
+        state: "unknown",
+        exact_operation_target: null,
+        remote_list_error: boundedForkError(error),
+        next: "no exact remote identity is persisted; do not infer absence or retry",
+      });
+    }
+  }
+
+  private async sameNameRemoteCandidates(
+    groupId: string,
+    name: string,
+    signal: AbortSignal,
+  ): Promise<ForkRemoteCandidate[]> {
+    const remote = await this.deps.transport.listThreads(groupId, signal);
+    const candidates: ForkRemoteCandidate[] = [];
+    for (const thread of remote) {
+      if (
+        thread === null
+        || typeof thread !== "object"
+        || typeof thread.groupId !== "string"
+        || typeof thread.name !== "string"
+      ) throw new Error("remote thread list contains an incomplete identity");
+      if (thread.groupId !== groupId || thread.name !== name) continue;
+      if (!this.validRemoteThread(thread, groupId)) {
+        throw new Error("same-name remote candidate has an incomplete or inconsistent thread identity");
+      }
+      candidates.push({
+        channelId: thread.channelId,
+        shortId: thread.shortId,
+        groupId: thread.groupId,
+        name: thread.name,
+      });
+    }
+    return candidates.sort((left, right) => left.channelId.localeCompare(right.channelId));
+  }
+
+  private assessDuplicateRisk(
+    task: TaskRecord,
+    record: ThreadForkRecord,
+    candidates: readonly ForkRemoteCandidate[],
+    requestedPlanId?: string,
+  ): ForkDuplicateRiskAssessment | null {
+    const snapshotHash = forkReconcileHash(forkReconcileStableJson([
+      task.botUid,
+      task.id,
+      forkIdentitySnapshot(record),
+      candidates,
+    ]));
+    const prefix = `fork-duplicate:${snapshotHash}:`;
+    const planId = requestedPlanId ?? `${prefix}${randomUUID()}`;
+    if (!planId.startsWith(prefix) || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(planId.slice(prefix.length))) {
+      return null;
+    }
+    const sourceId = `fork-duplicate:${forkReconcileHash(forkReconcileStableJson([
+      task.botUid,
+      task.id,
+      record.id,
+      planId,
+    ]))}`;
+    const shownCandidates = candidates.slice(0, 12).map(candidate =>
+      `${safeDisplayText(candidate.channelId, 96)} / ${safeDisplayText(candidate.shortId, 48)} / ${safeDisplayText(candidate.name, 120)}`);
+    const omitted = Math.max(0, candidates.length - shownCandidates.length);
+    const candidateText = candidates.length === 0
+      ? "当前精确同名列表为空（这仍不能证明原操作没有创建后又被移除）。"
+      : `当前精确同名候选（${candidates.length} 项）：
+${shownCandidates.map(candidate => `- ${candidate}`).join("\n")}${omitted > 0 ? `\n- 另有 ${omitted} 项未逐项显示；完整列表已绑定到 plan_id。` : ""}`;
+    const question = [
+      `原分叉 operation_id=${record.id} 的远端创建结果仍未知；没有原调用的权威远端请求身份/回执，任何同名子区都不会被认领或删除。`,
+      `如选择允许，只会从捕获的原 session_id=${safeDisplayText(record.sourceSessionId, 128)}、session_file=${safeDisplayText(record.sourceSessionFile, 320)}、cwd=${safeDisplayText(record.cwd, 320)}，为名称「${safeDisplayText(record.name, 120)}」发起一个新的分叉操作；它可能与原操作已创建的子区重复。原 operation 保持 unknown，不会重放原请求。`,
+      candidateText,
+      "此确认只适用于本精确 operation、源 session 和当前同名候选快照；任何变化都必须重新预览。拒绝则保持未知且不做创建。",
+    ].join("\n\n");
+    return { snapshotHash, planId, candidates: [...candidates], question, sourceId };
+  }
+
+  private exactDuplicateRiskQuestion(
+    task: TaskRecord,
+    record: ThreadForkRecord,
+    assessment: ForkDuplicateRiskAssessment,
+  ): QuestionRecord | null {
+    const botUid = this.deps.botUid();
+    if (botUid === undefined) return null;
+    const matches = this.deps.store.listTaskQuestions(task.id).filter((entry) => {
+      if (
+        entry.botUid !== botUid
+        || entry.taskId !== task.id
+        || entry.channelType !== 2
+        || entry.channelId !== record.groupId
+      ) return false;
+      try {
+        const payload = JSON.parse(entry.payload) as Record<string, unknown>;
+        const options = payload.options;
+        return payload.sourceId === assessment.sourceId
+          && payload.question === assessment.question
+          && payload.multi === false
+          && payload.allowFreeText === false
+          && Array.isArray(options)
+          && options.length === 2
+          && (options[0] as Record<string, unknown>)?.id === "1"
+          && (options[0] as Record<string, unknown>)?.label === FORK_DUPLICATE_APPROVE_LABEL
+          && (options[1] as Record<string, unknown>)?.id === "2"
+          && (options[1] as Record<string, unknown>)?.label === FORK_DUPLICATE_REJECT_LABEL;
+      } catch {
+        return false;
+      }
+    });
+    return matches.length === 1 ? matches[0]! : null;
+  }
+
+  private async startOwnerApprovedDuplicateFork(
+    botUid: string,
+    authorization: ForkDuplicateRiskAuthorization,
+    signal: AbortSignal,
+  ): Promise<string> {
+    const original = authorization.original;
+    const target: ChatTarget = {
+      channelType: original.sourceChannelType,
+      channelId: original.sourceChannelId,
+    };
+    const sourceLocation = this.sourceLocation(target);
+    if (!sourceLocation || sourceLocation.groupId !== original.groupId) {
+      return JSON.stringify({ state: "blocked", operation_id: original.id, reason: "captured source target no longer resolves to the exact parent group" });
+    }
+    const key = `owner-duplicate:${original.id}:${authorization.planId}`;
+    const id = this.operationId(botUid, target, key);
+    const capturedSource: ForkSource = {
+      target: sourceLocation.target,
+      groupId: original.groupId,
+      sessionId: original.sourceSessionId,
+      sessionFile: original.sourceSessionFile,
+      cwd: original.cwd,
+    };
+    const current = this.active.get(id);
+    const operation = current
+      ? current.operation as Promise<string>
+      : this.runActive<string>(id, target, signal, operationSignal =>
+          this.runById(
+            botUid,
+            sourceLocation,
+            id,
+            original.name,
+            operationSignal,
+            capturedSource,
+            undefined,
+            authorization,
+          ));
+    try {
+      const result = await operation;
+      return JSON.stringify({
+        state: "new-fork-operation",
+        original_operation_id: original.id,
+        original_result: "still unknown and unclaimed",
+        new_operation_id: id,
+        authorization_question_id: authorization.questionId,
+        result,
+      });
+    } catch (error) {
+      return JSON.stringify({
+        state: "new-fork-operation-stopped",
+        original_operation_id: original.id,
+        original_result: "still unknown and unclaimed",
+        new_operation_id: id,
+        authorization_question_id: authorization.questionId,
+        error: boundedForkError(error),
+        next: "inspect/verify this new operation; do not repeat it unless a fresh owner preview is required",
+      });
+    }
+  }
+
+  private disposeOriginalUnknownFork(
+    botUid: string,
+    newOperationId: string,
+    authorization: ForkDuplicateRiskAuthorization,
+  ): void {
+    const original = this.deps.store.getThreadFork(botUid, authorization.original.id);
+    if (
+      original === null
+      || original.phase !== "creating"
+      || original.thread !== null
+      || forkReconcileStableJson(forkIdentitySnapshot(original))
+        !== forkReconcileStableJson(forkIdentitySnapshot(authorization.original))
+    ) throw new Error("the exact original unknown fork changed; no new fork may be prepared");
+    const intent = this.deps.store.getThreadWorkspaceIntent(botUid, original.id);
+    if (intent === null) return;
+    if (intent.status === "preparing") {
+      const disposition = `${FORK_OWNER_DUPLICATE_DISPOSITION_PREFIX}${newOperationId}:plan=${authorization.planId}:question=${authorization.questionId}; original ${original.id} remains unknown and unclaimed`;
+      this.deps.store.failThreadWorkspaceIntent(botUid, original.id, disposition);
+      const settled = this.deps.store.getThreadWorkspaceIntent(botUid, original.id);
+      if (settled?.status !== "failed" || settled.error !== disposition) {
+        throw new Error("the exact original operation could not be durably dispositioned");
+      }
+      return;
+    }
+    if (
+      intent.status === "failed"
+      && intent.error?.startsWith(FORK_OWNER_DUPLICATE_DISPOSITION_PREFIX)
+    ) return;
+    throw new Error("the original operation is no longer the exact pending or owner-dispositioned unknown fork");
   }
 
   private async resolveSource(target: ChatTarget & { channelType: 2 | 5 }, groupId: string): Promise<ForkSource> {

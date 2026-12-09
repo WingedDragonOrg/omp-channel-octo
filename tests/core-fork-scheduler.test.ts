@@ -22,7 +22,7 @@ function schedulerFor(store: ChannelStore, overrides: Partial<TaskSchedulerDeps>
     shouldRunTaskBeforeRepositoryProbe: async () => false,
     runTask: async () => {},
     awaitStartReady: async () => {},
-    enqueueText: async () => {},
+    enqueueText: () => {},
     notifyThreadOutcome: async () => {},
     ...overrides,
   });

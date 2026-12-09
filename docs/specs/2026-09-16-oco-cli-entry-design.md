@@ -33,7 +33,8 @@ channel 的日常操作目前散落在四处：`bun run src/cli.ts serve --confi
 
 - `super add`/`super update` 不暴露按服务指定日志路径的参数（stack 里存在 `stdout_logfile`/`stderr_logfile` 字段，但默认 null），服务日志实际写在 `~/.super/logs/<id>.out|.err` 且不轮转；因此 oco 的日志读取只依赖自持文件，Super 那份捕获只是副产品。
 - 探测可用的 Super 数据面：`super export --format json` 给出全部程序的 `name`/`command`/`args`/`cwd`；`super info <program>` 给出 `State:`/`PID:`/`Full Cmd:`/`CWD:`；`super list` 给出程序名与 PID。三者都是本机 CLI 调用，没有稳定的 JSON 状态接口。
-- 同一 Bot 只允许一个实例（`CoreService` 抢 Bot 独占锁）；前台 `start`/`run` 与常驻实例并存时，第二个实例若先重新注册 Bot 就会中断在线会话，因此启动前先查该锁：锁由存活进程持有时直接报错退出，不注册 Bot。
+- 同一 Bot 只允许一个实例。`start`、`run` 与 `check` 在注册前经统一原子注册门协调；能由当前 token 的可信记录确定身份时，先独占该 Bot 再注册。身份未知时不猜测旧状态盘中的 uid，只有确认没有在线或状态不可判定的 Bot 锁，才允许在注册门内首次注册并保存真实身份。
+- 新版本 gate、可信绑定与稳定 UID 锁位于当前 OS 账号 canonical home 下的共享 `~/.oco/registration/`，通过系统账号 UID/euid 校验确定，不受 `HOME`/`TMPDIR` 影响。既有 `.oco` 仅验证 owner、非 symlink 且不允许 group/other 写（可保留 `0755`），不修改其权限；注册目录和 stable lock 子目录必须私有，缺失时按 `0700` 新建，既有权限不安全则拒绝。新版本同时持有当前进程 `TMPDIR` 下的旧版兼容锁，以保护同一旧临时目录中的可见实例；无法通过当前 `TMPDIR` 找到的旧版实例不作跨环境兼容承诺。
 - 服务运行期输出全部经 `console.log`/`console.error`；`src/omp/process.ts` 的 watchdog 直接写 `process.stdout`（协议标记），不得被日志层包装。
 - 配置含 `botToken` 时文件权限必须为 `0600`（现有 `loadConfig` 校验），迁移必须保持该权限。
 
@@ -44,7 +45,7 @@ channel 的日常操作目前散落在四处：`bun run src/cli.ts serve --confi
 | `oco` 归属 | `package.json` 的 `bin` 增加 `"oco": "src/cli.ts"`，安装用 `bun link` | 一个程序两个名字，零分叉；`~/.bun/bin` 已在 PATH；软链跟随工作树，与 Super 启动的是同一份代码 |
 | 守护进程识别 | 新增 `src/runtime/supervisor.ts`，`SupervisorTarget` 抽象 + 本期 `kind: "super"`；自动探测，不接受服务名参数、不读 channel 配置 | 部署姿势属于机器环境，不是 channel 配置；写进配置会让同一份代码换机器就要改配置 |
 | 启动动词 | `start` 是唯一的服务进程入口（原 `serve`），`run` 是不参与守护进程的调试入口 | 两个前台动词语义靠"是否参与守护进程"区分；守护进程 Stack 与 launchd 运行 `start`，调试用 `run` |
-| 重复启动 | 注册 Bot 之前检查 Bot 独占锁，被存活进程持有时报错退出 | 第二个实例的重新注册会切断在线实例的 WebSocket；用一个既有判据（锁）在动手之前拦住，而不是打完广告再失败 |
+| 重复启动 | 注册前取得共享注册门及已知 Bot 的原子独占锁；未知身份只能在没有活动或不确定 Bot 锁时建立身份 | 第二个实例的重新注册会切断在线实例的 WebSocket |
 | 日志归属 | 服务自持：`start`/`run` 把 `console` 输出同时写终端与 `~/.oco/logs/channel-YYYY-MM-DD.log` | 不依赖守护进程的日志实现；前台运行也有文件；14 天窗口与附件清理一致 |
 | `restart.command` | 删除 | 与自动探测重复；"未配置"分支不再有意义 |
 | 目录 | `~/.oco/{config,logs}` | 与 `~/.super`、`~/.omp` 同风格；token 不进仓库；跨 worktree 与 checkout 移动稳定 |
@@ -76,7 +77,7 @@ channel 的日常操作目前散落在四处：`bun run src/cli.ts serve --confi
 | `oco` / `oco help` | 打印帮助（按调用名渲染），列出全部命令 |
 | `oco start [--config PATH] [--omp-command PATH]` | 前台运行 channel 进程（原 `serve` 语义），守护进程 Stack 与 launchd 运行的就是它；启动文件日志；按自身 PID 探测守护进程，探测到即提供重启端口；Bot 独占锁被存活进程持有时报错退出（退出码 1） |
 | `oco run [--config PATH] [--omp-command PATH]` | 调试入口：同样前台运行 channel 进程，但不探测守护进程、不提供重启端口；其余行为（含重复启动拒绝、文件日志、steer/queue 等）与 `start` 相同 |
-| `oco check [--config PATH]` | 既有语义（注册 Bot 并起停 fresh worker，不调用模型） |
+| `oco check [--config PATH]` | 经同一注册门及 Bot 独占保护后注册 Bot 并起停 fresh worker，不调用模型；不能取得可靠独占时拒绝注册 |
 | `oco restart [--program NAME] [--timeout SECONDS]` | 探测守护程序 → `super -y restart --wait-healthy --timeout <N> <program>` → `super info <program>`，打印重启前后 PID 与状态；PID 未变化时追加一行告警。`N` 默认 60 |
 | `oco status` | 打印 oco 自己的摘要：守护类型、程序名、状态、PID、运行时长、配置路径、当前日志文件；无守护进程时说明未检测到并仍打印配置与日志路径 |
 | `oco logs [--tail N] [--follow\|-f]` | 读 `~/.oco/logs/` 最新日志文件末 N 行（默认 200）；`-f` 先输出尾部再跟随，跨天自动切到新文件 |
@@ -85,7 +86,7 @@ channel 的日常操作目前散落在四处：`bun run src/cli.ts serve --confi
 
 ### 服务进程：`start` 与 `run`
 
-两者执行同一段服务启动逻辑（构建 transport、worker factory、`CoreService`，装日志 tee，等待 SIGINT/SIGTERM），差别只有守护进程参与度。相同的启动顺序是：先按状态盘中持久化的 Bot uid 检查 Bot 独占锁——锁由存活进程持有时打印 `同一 Bot 已有 channel 实例运行（PID n）` 并以退出码 1 结束，不注册 Bot；锁不存在、或持有者进程已不存在（崩溃残留）时继续注册并写入自己的锁。
+两者执行同一段服务启动逻辑（构建 transport、worker factory、`CoreService`，装日志 tee，等待 SIGINT/SIGTERM），差别只有守护进程参与度。注册前先在经过 UID/euid 校验的当前 OS 账号 canonical home `~/.oco/registration/` 取得跨进程注册门；由先前实际注册结果与当前 token 关联的可信身份可预占 Bot 独占锁，锁持有至服务结束。当前 token 无可信身份时，仅在没有在线或不可判定的 Bot 锁时注册，并在注册门内锁定真实返回身份。可信身份的本协议残留锁仅在确认原进程已退出、配对记录和文件身份未变时回收；旧格式或归属不明的锁、注册结果未知的残留注册门保留并提示核查。
 
 - `start`：守护进程 Stack 与 launchd 运行的就是它。启动时以自身 PID 走一次守护进程探测；命中即注入重启端口，聊天内 `/restart` 与 `channel_control.restart` 因此可用（自迭代路径）；未命中则不注入端口，服务对这些请求回复"未检测到守护进程，无法重启 channel"。
 - `run`：不探测守护进程、不注入重启端口；重复启动拒绝、日志与锁行为与 `start` 相同。调试时不会因为一次 `/restart` 而重启生产实例。
@@ -127,7 +128,7 @@ channel 的日常操作目前散落在四处：`bun run src/cli.ts serve --confi
 | `oco logs` 无日志文件 | 提示日志目录与"尚未产生日志"，退出码 1 |
 | `.envrc` 缺失（`test --card`） | 按既有 acceptance 测试的环境校验报错，退出码透传 |
 | 日志目录不可写 | `start`/`run` 打印一行错误后继续运行 |
-| 前台 `start`/`run` 与常驻实例并存 | 注册 Bot 之前报错退出（退出码 1），在线实例不受影响；锁的持有者进程已不存在时按残留处理，正常启动 |
+| 前台 `start`/`run` 与常驻实例并存 | 注册 Bot 之前报错退出（退出码 1），在线实例不受影响；已知身份的本协议锁可在确认原进程退出后恢复，无法确认归属的残留锁或注册门须先核查 |
 
 ## 验收标准
 
@@ -141,7 +142,7 @@ channel 的日常操作目前散落在四处：`bun run src/cli.ts serve --confi
 8. 默认配置路径为 `~/.oco/config/config.json`；旧路径不再被读取；`config.example.json` 不含 `restart` 块；含 `botToken` 的配置文件仍要求 `0600`。
 9. `restart.sh` 已删除；`AGENTS.md`、主规格与运维 skill 不再引用它，且 `oco restart`/`oco status`/`oco logs` 为其记载的操作路径。
 10. `oco run` 启动的进程不提供重启端口：该实例里聊天内 `/restart` 与 `channel_control.restart` 回复"未检测到守护进程，无法重启 channel"；`oco start` 由守护进程拉起时同一请求可用。
-11. 常驻实例在跑时再执行 `oco start`：命令以退出码 1 结束并打印 `同一 Bot 已有 channel 实例运行（PID n）`，全过程不发生 Bot 注册，在线实例继续收发；常驻实例退出后（锁文件残留、进程已不存在）`oco start` 正常启动。
+11. 新版本常驻实例运行时，即使另一调用的 `HOME`/`TMPDIR` 不同，再执行 `oco start` 或 `oco check` 也必须在注册前拒绝；全过程不发生 Bot 重复注册，在线实例继续收发。常驻实例异常退出后，已知身份的本协议锁在确认进程退出且记录未变时可恢复启动。
 
 ## 未决事项
 

@@ -1525,12 +1525,23 @@ export function finishThreadWorkspaceOperation(
   publishBinding: boolean,
 ): ThreadWorkspaceOperationRecord | null {
   return transaction(db, () => {
+    const resolveUnknown = operation.status === "unknown"
+      && status === "failed"
+      && !publishCandidate
+      && !publishBinding;
+    const expectedStatus = resolveUnknown ? "unknown" : "running";
     const current = getThreadWorkspaceOperation(db, operation.botUid, operation.id);
     if (
       current === null
       || current.version !== operation.version
-      || current.status !== "running"
+      || operation.status !== expectedStatus
+      || current.status !== expectedStatus
     ) return null;
+    if (resolveUnknown) {
+      const target = { channelType: 5 as const, channelId: operation.channelId };
+      if (JSON.stringify(getThreadWorkspace(db, operation.botUid, target)) !== JSON.stringify(operation.expectedWorkspace)
+        || !sameOperationBinding(getBinding(db, operation.botUid, target), operation.expectedBinding)) return null;
+    }
 
     if (publishCandidate) {
       const currentWorkspace = getThreadWorkspace(
@@ -1572,7 +1583,7 @@ export function finishThreadWorkspaceOperation(
       `UPDATE thread_workspace_operations SET
          candidate_workspace_json = ?, candidate_binding_json = ?, phase = ?, status = ?,
          worker_ledger_id = ?, process_identity_json = ?, error = ?, version = ?, updated_at = ?
-       WHERE bot_uid = ? AND id = ? AND version = ? AND status = 'running'`,
+       WHERE bot_uid = ? AND id = ? AND version = ? AND status = ?`,
       [
         JSON.stringify(next.candidateWorkspace),
         JSON.stringify(next.candidateBinding),
@@ -1586,6 +1597,7 @@ export function finishThreadWorkspaceOperation(
         next.botUid,
         next.id,
         operation.version,
+        expectedStatus,
       ],
     );
     return result.changes === 1 ? next : null;

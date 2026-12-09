@@ -1,3 +1,4 @@
+import { sourceCliCommand } from "../fixtures/cli-process.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -367,7 +368,7 @@ async function launch(): Promise<void> {
     cancelTimeoutMs: 3_000,
     groupHistory: { enabled: false, maxMessages: 50 },
   }), { mode: 0o600 });
-  const cli = Bun.spawn([process.execPath, join(checkout, "src/cli.ts"), "run", "--config", configPath], {
+  const cli = Bun.spawn(sourceCliCommand(root, ["run", "--config", configPath]), {
     cwd: root,
     env: {
       HOME: root,

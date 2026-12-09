@@ -18,6 +18,7 @@ import {
   inbound,
   waitForIngressJob,
 } from "./fixtures/core-fakes.ts";
+import { createTestRegistrationGuard } from "./fixtures/test-registration-guard.ts";
 
 type HistoricalDecisionEvidence = ReferenceEvidence & { matchedHistory: readonly MatchedReferenceHistory[] };
 
@@ -317,6 +318,7 @@ for (const protocol of ["openai-decisions", "typesafe-systemone"] as const) {
       decisions: { enabled: true as const, protocol, baseUrl: "https://decision.example", model: "fixture-model", apiKeyEnv: "OMP_CHANNEL_OCTO_DECISION_KEY", apiKey: "fixture-decision-key" },
     };
     const options = { config, transport, workerFactory: workers,
+      botRegistration: createTestRegistrationGuard(),
       decisionsFetch: (input: string | URL | Request, init?: RequestInit) => fetch(`${server.url.origin}${new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url).pathname}`, init),
     };
     const service = await createChannelService(options);
@@ -434,6 +436,7 @@ test("only a durable assistant final enters reference judging, and its full URL 
     },
     transport,
     workerFactory: workers,
+    botRegistration: createTestRegistrationGuard(),
     decisionsFetch: (input, init) => fetch(
       `${server.url.origin}${new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url).pathname}`,
       init,
@@ -556,6 +559,7 @@ test("a plain pending-ask answer is judged once and only after its answer is dur
     },
     transport,
     workerFactory: workers,
+    botRegistration: createTestRegistrationGuard(),
     decisionsFetch: (input, init) => fetch(
       `${server.url.origin}${new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url).pathname}`,
       init,
@@ -654,6 +658,7 @@ test("commands, unauthorized input, and link-free turns are excluded; accepted r
     config: { ...decisionsConfig(root), attachments: { enabled: true, maxBytes: 4096 } },
     transport,
     workerFactory: workers,
+    botRegistration: createTestRegistrationGuard(),
     decisionsFetch: decisionFetchFor(server.url.origin),
   });
   const unauthorizedText = `Review this untrusted link: https://github.com/example/service/pull/901`;
@@ -769,6 +774,7 @@ test("a refused steer is judged once as a newly queued user handover", async () 
     config: decisionsConfig(root),
     transport,
     workerFactory: workers,
+    botRegistration: createTestRegistrationGuard(),
     decisionsFetch: decisionFetchFor(server.url.origin),
   });
   try {
@@ -859,6 +865,7 @@ test("a successfully steered visible user message joins the running task evidenc
     config: decisionsConfig(root),
     transport,
     workerFactory: workers,
+    botRegistration: createTestRegistrationGuard(),
     decisionsFetch: decisionFetchFor(server.url.origin),
   });
   try {
@@ -944,6 +951,7 @@ test("thread dispatch judges only the visible handover in the destination thread
     config: decisionsConfig(root),
     transport,
     workerFactory: workers,
+    botRegistration: createTestRegistrationGuard(),
     decisionsFetch: decisionFetchFor(server.url.origin),
   });
   try {
@@ -1032,6 +1040,7 @@ test("fresh sessions retain bound references, clear prior context, and keep sibl
     config: decisionsConfig(root),
     transport,
     workerFactory: workers,
+    botRegistration: createTestRegistrationGuard(),
     decisionsFetch: decisionFetchFor(server.url.origin),
   });
   try {
@@ -1235,6 +1244,7 @@ test("successful thread deletion tombstones references before failing workspace 
     config: decisionsConfig(root),
     transport,
     workerFactory: workers,
+    botRegistration: createTestRegistrationGuard(),
     worktrees,
     decisionsFetch: decisionFetchFor(server.url.origin),
   });
@@ -1305,6 +1315,7 @@ test("thread-info returns stored references even when decisions are disabled", a
     },
     transport,
     workerFactory: workers,
+    botRegistration: createTestRegistrationGuard(),
   });
   try {
     await service.start();
@@ -1372,6 +1383,7 @@ test("quoted text retains neutral provenance without sender or quoted attachment
     config: { ...decisionsConfig(root), attachments: { enabled: true, maxBytes: 4096 } },
     transport,
     workerFactory: workers,
+    botRegistration: createTestRegistrationGuard(),
     decisionsFetch: decisionFetchFor(server.url.origin),
   });
   try {
@@ -1608,6 +1620,7 @@ test("reopened reference judging restores exact-MR requirements and complete rep
     config: decisionsConfig(root),
     transport,
     workerFactory,
+    botRegistration: createTestRegistrationGuard(),
     decisionsFetch: decisionFetchFor(server.url.origin),
   });
   const submitTask = (

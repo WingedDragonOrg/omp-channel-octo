@@ -49,23 +49,6 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 4_000): Promise<v
   throw new Error(`condition was not met within ${timeoutMs}ms`);
 }
 
-function watchdogPidFor(workerPid: number, workerPgid: number): number | undefined {
-  const result = Bun.spawnSync(["/bin/ps", "-ww", "-axo", "pid=,pgid=,command="], {
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "ignore",
-  });
-  const lines = new TextDecoder().decode(result.stdout).split("\n");
-  for (const line of lines) {
-    if (!line.includes("__omp_watchdog_ready__") || !line.includes(String(workerPid))) continue;
-    const match = line.trim().match(/^(\d+)\s+(\d+)\s+/u);
-    if (!match) continue;
-    const pid = Number(match[1]);
-    const pgid = Number(match[2]);
-    if (pid > 1 && pid !== workerPid && pgid !== workerPgid) return pid;
-  }
-  return undefined;
-}
 
 async function main(): Promise<void> {
   const root = await realpath(await mkdtemp(join(tmpdir(), "native-commit-stop-settlement-")));
@@ -79,7 +62,6 @@ async function main(): Promise<void> {
   let processInfo: WorkerProcess | undefined;
   let runPromise: Promise<CommitResult> | undefined;
   let worker: Awaited<ReturnType<typeof createNativeCommitWorker>> | undefined;
-  let watchdogPid: number | undefined;
   let result: {
     stopResult: boolean;
     runStatus: "rejected";
@@ -121,9 +103,9 @@ async function main(): Promise<void> {
     assert.ok(processInfo);
     const groupAliveAfterStop = processHelpers.groupAlive(processInfo.pgid);
     assert.equal(groupAliveAfterStop, true);
-    watchdogPid = watchdogPidFor(processInfo.pid, processInfo.pgid);
-    assert.ok(watchdogPid, "the real parent-death watchdog should remain running after stop=false");
-    const watchdogAliveAfterStop = processHelpers.processAlive(watchdogPid);
+    const watchdog = watchdogs[0];
+    assert.ok(watchdog, "the real parent-death watchdog should remain running after stop=false");
+    const watchdogAliveAfterStop = processHelpers.processAlive(watchdog.pid);
     assert.equal(watchdogAliveAfterStop, true);
 
     const outcome = await Promise.race([

@@ -74,6 +74,29 @@ async function waitForTaskMessageState(
     store.close();
   }
 }
+async function waitForQuestionTextDelivery(harness: CoreHarness, target: ChatTarget): Promise<void> {
+  const store = await openChannelStore(harness.stateDir);
+  try {
+    const deadline = performance.now() + 3_000;
+    while (performance.now() < deadline) {
+      const pending = store.listPendingQuestions(harness.bot.uid, target);
+      const ids = pending.flatMap((question) => {
+        const payload = JSON.parse(question.payload) as { textOutboxIds?: unknown };
+        return Array.isArray(payload.textOutboxIds) ? payload.textOutboxIds : [];
+      });
+      if (
+        ids.length > 0
+        && ids.every((id) => typeof id === "string" && store.getOutbox(id)?.state === "sent")
+      ) return;
+      const next = Promise.withResolvers<void>();
+      setImmediate(next.resolve);
+      await next.promise;
+    }
+    throw new Error("question text outbox receipt was not committed");
+  } finally {
+    store.close();
+  }
+}
 
 async function waitForSteerFailureConsumption(harness: CoreHarness): Promise<void> {
   const deadline = performance.now() + 3_000;
@@ -561,6 +584,7 @@ test("a select without a free-text option rejects write-ins and stays pending", 
     );
     await harness.workers.waitForPromptCount(1);
     await waitForStatus(harness.service, target, (status) => status.pendingQuestionIds.length === 1);
+    await waitForQuestionTextDelivery(harness, target);
 
     await submitAndWaitForIngressHandoff(
       harness,
@@ -1096,6 +1120,7 @@ test("a failed card send falls back to the text question", async () => {
     const question = sentToChat(harness.transport, target).map(({ text }) => text).join("\n");
     expect(question).toContain("问题：Which deployment target?");
     expect(question).toContain("直接回复选项编号作为答案");
+    await waitForQuestionTextDelivery(harness, target);
 
     await harness.service.submitInbound(
       inbound({ messageId: "card-fallback-reply", ...target, text: "1" }),
@@ -1465,6 +1490,7 @@ test("a set without card support asks in text and one reply answers the rest", a
       && text.includes("问题 1/2：Which deployment target?"));
     expect(question.text).toContain("直接回复本消息即作为整组答案");
     expect(sentToChat(harness.transport, target)).toHaveLength(1);
+    await waitForQuestionTextDelivery(harness, target);
 
     await harness.service.submitInbound(
       inbound({ messageId: "set-plain-reply", ...target, text: "production, tonight" }),
@@ -2166,6 +2192,7 @@ test("a text fallback shows the editor value and lets the user confirm it", asyn
     const prompt = sentToChat(harness.transport, target).map(({ text }) => text).join("\n");
     expect(prompt).toContain('当前值："staging-west"');
     expect(prompt).toContain("回复原值可确认");
+    await waitForQuestionTextDelivery(harness, target);
 
     await harness.service.submitInbound(
       inbound({ messageId: "editor-text-confirm", ...target, text: "staging-west" }),
@@ -2198,6 +2225,7 @@ test("text fallback in an editor set shows and confirms each question's own defa
     expect(prompts).toHaveLength(1);
     expect(prompts[0]?.text).toContain('当前值："first old"');
     expect(prompts[0]?.text).toContain('当前值："second old"');
+    await waitForQuestionTextDelivery(harness, target);
 
     await harness.service.submitInbound(
       inbound({ messageId: "editor-set-text-confirm", ...target, text: "保持原值" }),
@@ -2238,6 +2266,7 @@ test("a text fallback accepts the explicit empty-string answer", async () => {
     await waitForStatus(harness.service, target, (status) => status.pendingQuestionIds.length === 1);
     const prompt = sentToChat(harness.transport, target).map(({ text }) => text).join("\n");
     expect(prompt).toContain('回复 "" 可提交空字符串');
+    await waitForQuestionTextDelivery(harness, target);
 
     await harness.service.submitInbound(
       inbound({ messageId: "editor-text-empty-reply", ...target, text: '""' }),
@@ -2281,6 +2310,7 @@ test.each([
     expect(prompt).toContain("保持原值 → \\保持原值");
     expect(prompt).toContain('"" → \\""');
     expect(prompt).toContain("额外加一条转义反斜线");
+    await waitForQuestionTextDelivery(harness, target);
 
     await harness.service.submitInbound(
       inbound({ messageId: "editor-escaped-literal-reply", ...target, text: reply }),
@@ -2310,6 +2340,7 @@ test.each(['""', "保持原值"] as const)("ordinary text asks keep %s as litera
     );
     await harness.workers.waitForPromptCount(1);
     await waitForStatus(harness.service, target, (status) => status.pendingQuestionIds.length === 1);
+    await waitForQuestionTextDelivery(harness, target);
 
     await harness.service.submitInbound(
       inbound({ messageId: "plain-reserved-reply", ...target, text: answer }),
@@ -2395,15 +2426,17 @@ test("a partial editor set keeps defaults and records an explicitly empty answer
 });
 
  
-test("a declined card does not fall back to re-asking an answer recorded during send", async () => {
+test("a text answer to a published card is not re-asked while its receipt binds", async () => {
   const sending = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const harness = await startAskHarness({ id: "fallback", question: "Pending fallback question?" }, {
     setup: (transport) => {
-      transport.sendCard = async () => {
+      const send = transport.sendCard.bind(transport);
+      transport.sendCard = async (...args) => {
+        const receipt = await send(...args);
         sending.resolve();
         await release.promise;
-        return null;
+        return receipt;
       };
     },
   });
@@ -2411,6 +2444,7 @@ test("a declined card does not fall back to re-asking an answer recorded during 
     const target: ChatTarget = { channelType: 1, channelId: "late-declined-card" };
     await submitAndWaitForIngressHandoff(harness, inbound({ ...target, text: "ask" }));
     await sending.promise;
+    expect(harness.transport.sentCards).toHaveLength(1);
     await submitAndWaitForIngressHandoff(harness, inbound({ ...target, text: "recorded-answer" }));
     release.resolve();
     await waitForStatus(harness.service, target, (status) => status.state === "completed");

@@ -7,6 +7,7 @@ import { createChannelService } from "../src/service.ts";
 import type { DecisionFetch, MatchedReferenceHistory, ReferenceEvidence } from "../src/references/types.ts";
 import { openChannelStore } from "../src/store/index.ts";
 import { assistantText, FakeTransport, FakeWorkerFactory, inbound } from "./fixtures/core-fakes.ts";
+import { createTestRegistrationGuard } from "./fixtures/test-registration-guard.ts";
 
 type DecisionEvidence = ReferenceEvidence & { matchedHistory: readonly MatchedReferenceHistory[] };
 
@@ -315,6 +316,7 @@ test("restores source task and assistant final for a multi-MR Decision after ser
     config,
     transport,
     workerFactory,
+    botRegistration: createTestRegistrationGuard(),
     decisionsFetch,
   });
 

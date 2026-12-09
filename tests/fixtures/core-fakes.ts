@@ -13,6 +13,7 @@ import type {
   BotEvent,
   BotEventFetch,
   BotIdentity,
+  BotRegistrationGuard,
   CardFrame,
   ChannelCommandHandler,
   ChannelServiceOptions,
@@ -82,6 +83,7 @@ import {
 } from "../../src/session/context-sidecar";
 import type { ProjectSessionState } from "../../src/session/project-session";
 import { createChannelService } from "../../src/service";
+import { createTestRegistrationGuard } from "./test-registration-guard.ts";
 
 type GroupContextInput = Omit<GroupContext, "present"> & Partial<Pick<GroupContext, "present">>;
 
@@ -2010,6 +2012,7 @@ export interface CoreHarnessOptions {
   bot?: BotIdentity;
   transport?: FakeTransport;
   workers?: FakeWorkerFactory;
+  registrationGuard?: BotRegistrationGuard;
   prompt?: FakePrompt;
   agentRuntime?: ChannelServiceOptions["agentRuntime"];
   startOnline?: boolean;
@@ -2095,6 +2098,7 @@ export async function createCoreHarness(options: CoreHarnessOptions = {}): Promi
   const service = await createChannelService({
     config,
     transport,
+    botRegistration: options.registrationGuard ?? createTestRegistrationGuard(),
     ...(options.decisionsFetch === undefined ? {} : { decisionsFetch: options.decisionsFetch }),
     ...(options.loop === undefined ? {} : { loop: options.loop }),
     ...(options.loopWebOrigin === undefined ? {} : { loopWebOrigin: options.loopWebOrigin }),

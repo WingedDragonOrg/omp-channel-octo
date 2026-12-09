@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, realpath, stat, symlink } from "node:fs/promises";
+import { lstat, mkdir, readlink, readdir, realpath, stat, symlink } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type {
   ChannelTransport,
@@ -16,6 +16,7 @@ import type { ChannelStore } from "../store/index.ts";
 import type {
   BindingRecord,
   OutboxInsert,
+  QuestionRecord,
   TaskRecord,
   ThreadWorkspaceOperationRecord,
   ThreadWorkspaceProjectRecord,
@@ -25,17 +26,27 @@ import { threadParentGroupId, threadShortId } from "../threads/thread-target.ts"
 import { isTransientServerFailure } from "../errors.ts";
 import { OctoError } from "../octo/error.ts";
 import { splitUtf8 } from "../outbox.ts";
+import { loadValidatedSessionState } from "../session/project-session.ts";
 import { runCommand } from "./worktrunk.ts";
-import { worktreeSlug } from "./worktree.ts";
+import {
+  threadWorkspaceCreateOperationReceiptMatches,
+  worktreeSlug,
+  writeThreadWorkspaceCreateOperationReceipt,
+  type ThreadWorkspaceCreateOperationReceipt,
+} from "./worktree.ts";
 
 const MAX_THREAD_NAME_CHARS = 200;
 const MAX_PROJECT_NAME_CHARS = 200;
 const MAX_NORMALIZED_SLUG_CHARS = 100;
 const MAX_BACKGROUND_CHARS = 500;
 const MAX_ERROR_CHARS = 200;
+const WORKSPACE_ABANDON_APPROVE_LABEL = "终止并保留现状";
+const WORKSPACE_ABANDON_REJECT_LABEL = "继续保持阻塞";
+const WORKSPACE_ABANDON_MAX_QUESTION_CHARS = 12_000;
 const INPUT_CHECK_TIMEOUT_MS = 10_000;
 const MAX_SHARED_SCOPE_OUTPUT_BYTES = 256 * 1024;
 const DEFAULT_BACKGROUND = "在所列项目工作区中处理相关工作。";
+const MAX_WORKSPACE_ABANDON_ENTRY_CHILDREN = 256;
 const sharedEntryAllocationTails = new Map<string, Promise<void>>();
 function definitiveThreadCreateRejection(error: unknown): boolean {
   return error instanceof OctoError
@@ -92,9 +103,32 @@ export interface ThreadWorkspaceOperationHost extends ThreadWorkspaceHost {
     workerLedgerId: string,
     signal: AbortSignal,
   ) => Promise<BindingRecord>;
+  readonly findConfirmedMovedSession: (
+    previous: BindingRecord,
+    targetCwd: string,
+  ) => Promise<{ sessionId: string; cwd: string; sessionFile: string | null } | undefined>;
   readonly scheduleThreadWorkspaceOperation: (operation: ThreadWorkspaceOperationRecord) => void;
   readonly blockOperationResources: (operation: ThreadWorkspaceOperationRecord) => void;
+  readonly releaseThreadWorkspaceOperationBlock: (operationId: string) => boolean;
 }
+
+export interface ThreadWorkspaceOperationReconciliationHost extends ThreadWorkspaceOperationHost {
+  readonly store: ThreadWorkspaceOperationHost["store"] & Pick<ChannelStore, "getOwnerId" | "listTaskQuestions">;
+  readonly askQuestions: (
+    task: TaskRecord,
+    target: ChatTarget,
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+    toolCallId?: string,
+  ) => Promise<string>;
+}
+
+export type ThreadWorkspaceOperationReconciliationRequest = {
+  readonly mode: "inspect" | "verify" | "preview" | "execute";
+  readonly operationId: string;
+  readonly planId?: string;
+  readonly toolCallId?: string;
+};
 
 export interface ThreadWorkspaceScope {
   bindingCwd: string;
@@ -1180,8 +1214,7 @@ export async function runThreadWorkspaceOperation(
     }
     if (operation.status !== "running") return;
     if (
-      operation.processIdentity !== null
-      || operation.phase === "entry-creating"
+      operation.phase === "entry-creating"
       || operation.phase === "alias-creating"
       || operation.phase === "entry-create-intent"
       || operation.phase === "project-creating"
@@ -1203,8 +1236,7 @@ export async function runThreadWorkspaceOperation(
         return;
       }
       operation = host.store.getThreadWorkspaceOperation(host.botUid, operation.id) ?? operation;
-      if (reconciled === "created") confirmedEffects = true;
-      else operation = updateWorkspaceOperation(host, operation, { phase: "project-not-started" });
+      confirmedEffects = true;
     }
     if (operation.phase === "move-confirmed") {
       const completed = host.store.finishThreadWorkspaceOperation(
@@ -1216,7 +1248,11 @@ export async function runThreadWorkspaceOperation(
         true,
         true,
       );
-      if (completed === null) markWorkspaceOperationUnknown(host, operation, "已确认的 /move 无法原子提交");
+      if (completed === null) {
+        markWorkspaceOperationUnknown(host, operation, "已确认的 /move 无法原子提交");
+      } else {
+        host.releaseThreadWorkspaceOperationBlock(operation.id);
+      }
       return;
     }
     finishWorkspaceOperation(host, operation, "cancelled", confirmedEffects, false, detail);
@@ -1243,8 +1279,7 @@ export async function runThreadWorkspaceOperation(
         return;
       }
       operation = host.store.getThreadWorkspaceOperation(host.botUid, operation.id) ?? operation;
-      if (reconciled === "created") confirmedEffects = true;
-      else operation = updateWorkspaceOperation(host, operation, { phase: "project-not-started" });
+      confirmedEffects = true;
     }
     if (
       host.store.getTask(operation.taskId)?.state === "cancelled"
@@ -1334,6 +1369,8 @@ export async function runThreadWorkspaceOperation(
     );
     if (completed === null) {
       markWorkspaceOperationUnknown(host, operation, "绑定或工作区所有权发生变化，无法原子发布");
+    } else {
+      host.releaseThreadWorkspaceOperationBlock(operation.id);
     }
   } catch (error) {
     const current = host.store.getThreadWorkspaceOperation(host.botUid, operation.id) ?? operation;
@@ -1350,10 +1387,6 @@ export async function runThreadWorkspaceOperation(
       || current.phase === "project-creating"
     ) {
       markWorkspaceOperationUnknown(host, current, "资源创建阶段中断，副作用结果未知");
-      return;
-    }
-    if ((aborted || userCancelled) && current.processIdentity !== null) {
-      markWorkspaceOperationUnknown(host, current, "操作取消时 worktree 子进程结果未知");
       return;
     }
     if (current.phase === "move-dispatch-intent" && current.workerLedgerId !== null) {
@@ -1377,12 +1410,8 @@ export async function runThreadWorkspaceOperation(
         markWorkspaceOperationUnknown(host, current, "worktree 进程已退出但创建结果无法确认");
         return;
       }
-      if (reconciled === "created") {
-        confirmedEffects = true;
-        operation = host.store.getThreadWorkspaceOperation(host.botUid, current.id) ?? current;
-      } else {
-        operation = updateWorkspaceOperation(host, current, { phase: "project-not-started" });
-      }
+      confirmedEffects = true;
+      operation = host.store.getThreadWorkspaceOperation(host.botUid, current.id) ?? current;
     }
     if (aborted) {
       updateWorkspaceOperation(host, operation, { status: "queued", error: null });
@@ -1406,6 +1435,7 @@ export async function runThreadWorkspaceOperation(
         false,
       );
       if (finalized === null) markWorkspaceOperationUnknown(host, operation, detail);
+      else host.releaseThreadWorkspaceOperationBlock(operation.id);
       return;
     }
     finishWorkspaceOperation(host, operation, "failed", false, false, detail);
@@ -1522,7 +1552,11 @@ async function createExpansionProjects(
     if (signal.aborted) throw signal.reason ?? new Error("workspace expansion aborted");
     if (project.path === null) throw new Error("候选 worktree 路径未持久化");
     const requestedPath = project.path;
-    operation = updateWorkspaceOperation(host, operation, { phase: "project-not-started" });
+    let createReturned = false;
+    operation = updateWorkspaceOperation(host, operation, {
+      phase: "project-not-started",
+      processIdentity: null,
+    });
     update(operation);
     const lifecycle: WorktreeCreateLifecycle = {
       beforeSpawn: cwd => {
@@ -1542,9 +1576,11 @@ async function createExpansionProjects(
         update(operation);
       },
       onConfirmedExit: () => {
+        if (operation.processIdentity === null) {
+          throw new Error("worktree exit lacks the exact spawned process identity");
+        }
         operation = updateWorkspaceOperation(host, operation, {
           phase: "project-process-exited",
-          processIdentity: null,
         });
         update(operation);
       },
@@ -1568,6 +1604,7 @@ async function createExpansionProjects(
       label: operation.worktreeNameSeed,
       threadId: shortId,
       path: requestedPath,
+      operationId: operation.id,
       ...(requested.base === undefined ? {} : { base: requested.base }),
       onPlanned: planned => {
         if (
@@ -1589,6 +1626,7 @@ async function createExpansionProjects(
     try {
       rejectRedirectedGitEnvironment();
       const created = await host.worktrees!.create(request, signal);
+      createReturned = true;
       const canonical = await realpath(created.cwd);
       const plannedProject = operation.candidateWorkspace.projects.find(item => item.name === requested.name);
       if (
@@ -1598,29 +1636,57 @@ async function createExpansionProjects(
         || created.branch.length === 0
         || (plannedProject.branch !== null && plannedProject.branch !== created.branch)
       ) throw new Error("WorktreePort 创建路径与已登记候选不一致");
-      await verifyOwnedProject({
+      if (
+        operation.phase !== "project-process-exited"
+        || operation.processIdentity === null
+        || operation.processIdentity.cwd !== requested.repo
+      ) throw new Error("worktree create returned without durable exact process-exit evidence");
+      const ownedProject = {
         ...plannedProject,
         path: canonical,
         branch: created.branch,
         created: true,
-      }, signal);
+      };
+      await verifyOwnedProject(ownedProject, signal);
+      const receipt: ThreadWorkspaceCreateOperationReceipt = {
+        version: 1,
+        operationId: operation.id,
+        repoRoot: requested.repo,
+        path: canonical,
+        branch: created.branch,
+        base: requested.base ?? null,
+        label: operation.worktreeNameSeed,
+        threadId: shortId,
+      };
+      await writeThreadWorkspaceCreateOperationReceipt(receipt);
+      if (!(await threadWorkspaceCreateOperationReceiptMatches(receipt))) {
+        throw new Error("exact workspace-add create receipt could not be verified");
+      }
+      await verifyOwnedProject(ownedProject, signal, receipt);
       const projects = operation.candidateWorkspace.projects.map(item => item.name === requested.name
         ? { ...item, path: canonical, branch: created.branch, created: true }
         : item);
       operation = updateWorkspaceOperation(host, operation, {
         candidateWorkspace: { ...operation.candidateWorkspace, projects },
         phase: "project-created",
-        processIdentity: null,
       });
       update(operation);
     } catch (error) {
       const current = host.store.getThreadWorkspaceOperation(host.botUid, operation.id) ?? operation;
-      if (current.status === "unknown" || current.processIdentity !== null) {
+      if (
+        current.status === "unknown"
+        || (current.processIdentity !== null && current.phase !== "project-process-exited")
+      ) {
         if (current.status !== "unknown") markWorkspaceOperationUnknown(host, current, "worktree create result is unknown");
         update(host.store.getThreadWorkspaceOperation(host.botUid, current.id) ?? {
           ...current,
           status: "unknown",
         });
+        return;
+      }
+      if (createReturned && current.phase !== "project-process-exited") {
+        markWorkspaceOperationUnknown(host, current, "worktree create returned without a reconcilable operation receipt");
+        update(host.store.getThreadWorkspaceOperation(host.botUid, current.id) ?? current);
         return;
       }
       if (current.phase === "project-process-exited") {
@@ -1645,20 +1711,34 @@ async function createExpansionProjects(
 async function reconcileExitedProject(
   host: ThreadWorkspaceOperationHost,
   operation: ThreadWorkspaceOperationRecord,
-): Promise<"created" | "absent" | "unknown"> {
+): Promise<"created" | "unknown"> {
   const project = operation.candidateWorkspace.projects.find(item =>
     operation.projects.some(requested => requested.name === item.name)
-  && !item.created
+    && !item.created
   );
-  if (project === undefined || project.path === null || project.branch === null) return "unknown";
+  if (
+    operation.phase !== "project-process-exited"
+    || operation.processIdentity === null
+    || operation.workerLedgerId !== null
+    || project === undefined
+    || project.path === null
+    || project.branch === null
+  ) return "unknown";
+  const requested = operation.projects.find(item => item.name === project.name);
+  const shortId = threadShortId(operation.channelId);
+  if (requested === undefined || shortId === null) return "unknown";
+  const receipt: ThreadWorkspaceCreateOperationReceipt = {
+    version: 1,
+    operationId: operation.id,
+    repoRoot: project.repo,
+    path: project.path,
+    branch: project.branch,
+    base: requested.base ?? null,
+    label: operation.worktreeNameSeed,
+    threadId: shortId,
+  };
   try {
-    const path = await realpath(project.path);
-    if (path !== project.path || !(await stat(path)).isDirectory()) return "unknown";
-  } catch (error) {
-    return errorCode(error) === "ENOENT" ? "absent" : "unknown";
-  }
-  try {
-    await verifyOwnedProject({ ...project, created: true }, new AbortController().signal);
+    await verifyOwnedProject({ ...project, created: true }, new AbortController().signal, receipt);
   } catch {
     return "unknown";
   }
@@ -1670,7 +1750,6 @@ async function reconcileExitedProject(
     candidateWorkspace: { ...operation.candidateWorkspace, projects },
     phase: "project-created",
     status: "running",
-    processIdentity: null,
   });
   if (next === null) return "unknown";
   return "created";
@@ -1679,6 +1758,7 @@ async function reconcileExitedProject(
 async function verifyOwnedProject(
   project: ThreadWorkspaceProjectRecord,
   signal: AbortSignal,
+  receipt?: ThreadWorkspaceCreateOperationReceipt,
 ): Promise<void> {
   rejectRedirectedGitEnvironment();
   if (project.path === null || project.branch === null || !isAbsolute(project.path)) {
@@ -1741,6 +1821,844 @@ async function verifyOwnedProject(
   if (await commonDir(path) !== await commonDir(project.repo)) {
     throw new Error("project worktree belongs to a different repository");
   }
+  if (
+    receipt !== undefined
+    && !(await threadWorkspaceCreateOperationReceiptMatches(receipt))
+  ) throw new Error("project lacks the exact workspace-add operation receipt");
+}
+
+interface WorkspaceOperationAbandonAssessment {
+  readonly plan: Record<string, unknown>;
+  readonly planId: string;
+  readonly question: string;
+  readonly resourceObservations: readonly Record<string, unknown>[];
+}
+
+function workspaceReconcileStableJson(value: unknown): string {
+  if (value === undefined || value === null || typeof value !== "object") {
+    return JSON.stringify(value) ?? "null";
+  }
+  if (Array.isArray(value)) return `[${value.map(workspaceReconcileStableJson).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).filter(key => record[key] !== undefined).sort();
+  return `{${keys.map(key => `${JSON.stringify(key)}:${workspaceReconcileStableJson(record[key])}`).join(",")}}`;
+}
+
+function workspaceReconcileHash(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function workspaceCreateReceipt(
+  operation: ThreadWorkspaceOperationRecord,
+  project: ThreadWorkspaceProjectRecord,
+): ThreadWorkspaceCreateOperationReceipt | null {
+  if (project.path === null || project.branch === null) return null;
+  const requested = operation.projects.find(item => item.name === project.name);
+  const shortId = threadShortId(operation.channelId);
+  if (requested === undefined || shortId === null) return null;
+  return {
+    version: 1,
+    operationId: operation.id,
+    repoRoot: project.repo,
+    path: project.path,
+    branch: project.branch,
+    base: requested.base ?? null,
+    label: operation.worktreeNameSeed,
+    threadId: shortId,
+  };
+}
+
+async function verifyCreatedExpansionProjects(
+  operation: ThreadWorkspaceOperationRecord,
+): Promise<boolean> {
+  for (const project of operation.candidateWorkspace.projects) {
+    if (
+      !project.created
+      || !operation.projects.some(requested => requested.name === project.name)
+    ) continue;
+    const receipt = workspaceCreateReceipt(operation, project);
+    if (receipt === null) return false;
+    try {
+      await verifyOwnedProject(project, new AbortController().signal, receipt);
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+interface WorkspaceAbandonPathSnapshot {
+  readonly path: string;
+  readonly state: "absent" | "present";
+  readonly kind?: "directory" | "symlink" | "file" | "other";
+  readonly dev?: string;
+  readonly ino?: string;
+  readonly mode?: string;
+  readonly size?: string;
+  readonly mtimeNs?: string;
+  readonly ctimeNs?: string;
+  readonly resolvedPath?: string | null;
+  readonly linkTarget?: string | null;
+  readonly summary: string;
+}
+
+interface WorkspaceAbandonBranchSnapshot {
+  readonly repo: string;
+  readonly branch: string;
+  readonly state: "absent" | "present";
+  readonly oid?: string;
+  readonly summary: string;
+}
+
+async function inspectWorkspacePathIdentity(path: string): Promise<WorkspaceAbandonPathSnapshot> {
+  if (!isAbsolute(path) || resolve(path) !== path) throw new Error("workspace path is not absolute and normalized");
+  let before;
+  try {
+    before = await lstat(path, { bigint: true });
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") {
+      return { path, state: "absent", summary: `${JSON.stringify(path)}: absent` };
+    }
+    throw error;
+  }
+  const kind: NonNullable<WorkspaceAbandonPathSnapshot["kind"]> = before.isDirectory()
+    ? "directory"
+    : before.isSymbolicLink()
+      ? "symlink"
+      : before.isFile()
+        ? "file"
+        : "other";
+  const linkTarget = before.isSymbolicLink() ? await readlink(path) : null;
+  let resolvedPath: string | null;
+  try {
+    resolvedPath = await realpath(path);
+  } catch (error) {
+    if (before.isSymbolicLink() && errorCode(error) === "ENOENT") resolvedPath = null;
+    else throw error;
+  }
+  const after = await lstat(path, { bigint: true });
+  if (
+    before.dev !== after.dev
+    || before.ino !== after.ino
+    || before.mode !== after.mode
+    || before.size !== after.size
+    || before.mtimeNs !== after.mtimeNs
+    || before.ctimeNs !== after.ctimeNs
+    || (linkTarget !== null && await readlink(path) !== linkTarget)
+  ) throw new Error("workspace path changed during exact snapshot");
+  const snapshot = {
+    path,
+    state: "present" as const,
+    kind,
+    dev: before.dev.toString(),
+    ino: before.ino.toString(),
+    mode: before.mode.toString(),
+    size: before.size.toString(),
+    mtimeNs: before.mtimeNs.toString(),
+    ctimeNs: before.ctimeNs.toString(),
+    resolvedPath,
+    linkTarget,
+  };
+  const link = linkTarget === null ? "" : ` link=${JSON.stringify(linkTarget)}`;
+  const resolved = resolvedPath === null || resolvedPath === path
+    ? ""
+    : ` resolves=${JSON.stringify(resolvedPath)}`;
+  return {
+    ...snapshot,
+    summary: `${JSON.stringify(path)}: present ${kind} dev=${snapshot.dev} ino=${snapshot.ino} mtime_ns=${snapshot.mtimeNs}${link}${resolved}`,
+  };
+}
+
+async function inspectLocalBranchIdentity(repo: string, branch: string): Promise<WorkspaceAbandonBranchSnapshot> {
+  const ref = `refs/heads/${branch}`;
+  const read = async (): Promise<string | null> => {
+    const result = await runCommand(
+      ["git", "-C", repo, "rev-parse", "--verify", "--quiet", ref],
+      {
+        env: gitProbeEnvironment(),
+        timeoutMs: INPUT_CHECK_TIMEOUT_MS,
+        maxOutputBytes: { stdout: 1_024, stderr: 1_024 },
+      },
+    );
+    if (result === null || result.timedOut || result.aborted || result.outputExceeded) {
+      throw new Error("cannot read exact local branch ref");
+    }
+    if (result.exitCode === 1) return null;
+    if (result.exitCode !== 0) throw new Error("cannot read exact local branch ref");
+    const oid = result.stdout.trim();
+    if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(oid)) throw new Error("local branch ref returned an invalid object id");
+    return oid;
+  };
+  const first = await read();
+  const second = await read();
+  if (first !== second) throw new Error("local branch ref changed during exact snapshot");
+  if (first === null) {
+    return { repo, branch, state: "absent", summary: `${JSON.stringify(repo)} ${ref}: absent` };
+  }
+  return {
+    repo,
+    branch,
+    state: "present",
+    oid: first,
+    summary: `${JSON.stringify(repo)} ${ref}: present oid=${first}`,
+  };
+}
+
+async function inspectWorkspaceDirectoryContents(
+  path: string,
+): Promise<{ readonly directory: WorkspaceAbandonPathSnapshot; readonly entries: readonly WorkspaceAbandonPathSnapshot[] }> {
+  const directory = await inspectWorkspacePathIdentity(path);
+  if (directory.state !== "present" || directory.kind !== "directory" || directory.resolvedPath !== path) {
+    throw new Error("candidate shared entry is not the recorded canonical directory");
+  }
+  const names = (await readdir(path)).sort();
+  if (names.length > MAX_WORKSPACE_ABANDON_ENTRY_CHILDREN) {
+    throw new Error("candidate shared entry has too many direct children for a bounded owner review");
+  }
+  if (names.some(name => name.includes("\uFFFD"))) {
+    throw new Error("candidate shared entry contains a filename that cannot be represented exactly");
+  }
+  const entries = await Promise.all(names.map(async name => {
+    const child = await inspectWorkspacePathIdentity(join(path, name));
+    if (child.state !== "present") throw new Error("candidate shared entry changed during exact snapshot");
+    return child;
+  }));
+  const afterNames = (await readdir(path)).sort();
+  const afterDirectory = await inspectWorkspacePathIdentity(path);
+  if (
+    workspaceReconcileStableJson(names) !== workspaceReconcileStableJson(afterNames)
+    || workspaceReconcileStableJson(directory) !== workspaceReconcileStableJson(afterDirectory)
+  ) throw new Error("candidate shared entry changed during exact snapshot");
+  return { directory, entries };
+}
+
+function directChildPath(parent: string, child: string): boolean {
+  const childRelative = relative(parent, child);
+  return childRelative !== ""
+    && !isAbsolute(childRelative)
+    && childRelative !== ".."
+    && !childRelative.startsWith(`..${sep}`)
+    && !childRelative.includes(sep);
+}
+
+interface WorkspaceAbandonAliasSnapshot {
+  readonly project: string;
+  readonly link: WorkspaceAbandonPathSnapshot;
+  readonly target: WorkspaceAbandonPathSnapshot;
+}
+
+interface WorkspaceAbandonLayoutSnapshot {
+  readonly root: WorkspaceAbandonPathSnapshot;
+  readonly entry: WorkspaceAbandonPathSnapshot;
+  readonly entryChildren: readonly WorkspaceAbandonPathSnapshot[];
+  readonly aliases: readonly WorkspaceAbandonAliasSnapshot[];
+}
+
+async function inspectWorkspaceAbandonLayout(
+  host: ThreadWorkspaceOperationReconciliationHost,
+  operation: ThreadWorkspaceOperationRecord,
+): Promise<WorkspaceAbandonLayoutSnapshot> {
+  const workspace = operation.candidateWorkspace;
+  const rootPath = workspace.workspaceRoot;
+  const entryPath = workspace.entryPath;
+  if (rootPath == null || entryPath == null) {
+    throw new Error("candidate shared root/entry is not fully recorded");
+  }
+  const stateDir = await realpath(host.stateDir);
+  if (
+    resolve(rootPath) !== rootPath
+    || resolve(entryPath) !== entryPath
+    || dirname(rootPath) !== join(stateDir, "thread-workspaces")
+    || dirname(entryPath) !== rootPath
+  ) throw new Error("candidate shared root/entry does not match the recorded safe layout");
+  const root = await inspectWorkspacePathIdentity(rootPath);
+  if (root.state !== "present" || root.kind !== "directory" || root.resolvedPath !== rootPath) {
+    throw new Error("candidate shared root is missing or replaced");
+  }
+  const entry = await inspectWorkspaceDirectoryContents(entryPath);
+  const entryChildren = new Map(entry.entries.map(child => [child.path, child]));
+  const aliases: WorkspaceAbandonAliasSnapshot[] = [];
+  for (const project of workspace.projects) {
+    const accessPath = project.accessPath;
+    const accessTarget = project.accessTarget;
+    if ((accessPath === undefined) !== (accessTarget === undefined)) {
+      throw new Error(`${project.name}: recorded alias path/target is incomplete`);
+    }
+    if (accessPath === undefined || accessTarget === undefined) {
+      if (project.path !== null && !directChildPath(entryPath, project.path)) {
+        throw new Error(`${project.name}: candidate project path is outside the recorded shared entry`);
+      }
+      continue;
+    }
+    if (project.path === null || project.path !== accessTarget || !directChildPath(entryPath, accessPath)) {
+      throw new Error(`${project.name}: recorded alias target/path is inconsistent`);
+    }
+    const link = await inspectWorkspacePathIdentity(accessPath);
+    const target = await inspectWorkspacePathIdentity(accessTarget);
+    if (
+      link.state !== "present"
+      || link.kind !== "symlink"
+      || typeof link.linkTarget !== "string"
+      || resolve(dirname(accessPath), link.linkTarget) !== accessTarget
+      || target.state !== "present"
+      || target.kind !== "directory"
+      || target.resolvedPath !== accessTarget
+    ) throw new Error(`${project.name}: candidate alias or original worktree target changed`);
+    const listedLink = entryChildren.get(accessPath);
+    if (listedLink === undefined || workspaceReconcileStableJson(listedLink) !== workspaceReconcileStableJson(link)) {
+      throw new Error(`${project.name}: candidate alias changed during exact snapshot`);
+    }
+    aliases.push({ project: project.name, link, target });
+  }
+  return {
+    root,
+    entry: entry.directory,
+    entryChildren: entry.entries,
+    aliases,
+  };
+}
+
+function validExitedWorkspaceCreateIdentity(
+  operation: ThreadWorkspaceOperationRecord,
+  expectedCwd: string,
+): boolean {
+  const process = operation.processIdentity;
+  return operation.phase === "project-process-exited"
+    && process !== null
+    && Number.isSafeInteger(process.pid)
+    && process.pid > 1
+    && Number.isSafeInteger(process.pgid)
+    && process.pgid > 1
+    && process.identity.length > 0
+    && process.cwd === expectedCwd;
+}
+
+function workspaceTaskMatchesOperation(task: TaskRecord, operation: ThreadWorkspaceOperationRecord): boolean {
+  return task.botUid === operation.botUid
+    && (
+      (task.channelType === 2 && task.channelId === operation.groupId)
+      || (task.channelType === 5 && task.channelId === operation.channelId)
+    );
+}
+
+async function assessWorkspaceOperationAbandon(
+  host: ThreadWorkspaceOperationReconciliationHost,
+  task: TaskRecord,
+  target: ChatTarget,
+  operation: ThreadWorkspaceOperationRecord,
+): Promise<WorkspaceOperationAbandonAssessment | { readonly reason: string }> {
+  if (operation.status !== "unknown") return { reason: `operation status is ${operation.status}, not unknown` };
+  if (target.channelType !== 5 || target.channelId !== operation.channelId) {
+    return { reason: "operation does not belong to the selected child thread" };
+  }
+  if (!workspaceTaskMatchesOperation(task, operation)) return { reason: "approval task is outside the source group/thread" };
+  if (
+    operation.phase !== "project-process-exited"
+    || operation.workerLedgerId !== null
+    || !["single", "shared"].includes(operation.expectedWorkspace.layout)
+    || operation.candidateWorkspace.layout !== "shared"
+  ) return { reason: "only a stopped shared-workspace project add with no session move can be safely abandoned" };
+  const pending = operation.candidateWorkspace.projects.find(project =>
+    operation.projects.some(requested => requested.name === project.name) && !project.created
+  );
+  if (
+    pending === undefined
+    || pending.path === null
+    || pending.branch === null
+    || !validExitedWorkspaceCreateIdentity(operation, pending.repo)
+  ) return { reason: "exact stopped worktree process identity and planned path/branch are not all present" };
+  if (!sameWorkspaceBinding(operation.candidateBinding, operation.expectedBinding)) {
+    return { reason: "candidate session binding differs from the original binding" };
+  }
+  try {
+    assertWorkspaceOperationSnapshot(host, operation);
+  } catch (error) {
+    return { reason: boundedError(error, "original workspace/binding snapshot changed") };
+  }
+  if (operation.expectedBinding.sessionFile !== null) {
+    try {
+      const session = await loadValidatedSessionState(
+        operation.expectedBinding.sessionFile,
+        operation.expectedBinding.sessionId,
+      );
+      if (session.state.sessionFile !== operation.expectedBinding.sessionFile
+        || session.state.cwd !== operation.expectedBinding.cwd) {
+        return { reason: "original session file or cwd no longer matches the binding" };
+      }
+    } catch (error) {
+      return { reason: boundedError(error, "original session could not be verified") };
+    }
+  }
+  const pendingReceipt = workspaceCreateReceipt(operation, pending);
+  if (pendingReceipt === null) return { reason: "exact create receipt identity is incomplete" };
+  if (await threadWorkspaceCreateOperationReceiptMatches(pendingReceipt)) {
+    return { reason: "an exact operation receipt exists; verify the original result instead of terminating it" };
+  }
+  if (!(await verifyCreatedExpansionProjects(operation))) {
+    return { reason: "a previously created project lacks a matching operation receipt; ownership remains unknown" };
+  }
+
+  const requestedByOperation = new Set(operation.projects.map(project => project.name));
+  const projectObservations: Array<Record<string, unknown>> = [];
+  const resourceObservations: Array<Record<string, unknown>> = [];
+  let layout: WorkspaceAbandonLayoutSnapshot;
+  try {
+    layout = await inspectWorkspaceAbandonLayout(host, operation);
+    resourceObservations.push(
+      { ...layout.root, pathKind: layout.root.kind, kind: "candidate-shared-root" },
+      { ...layout.entry, pathKind: layout.entry.kind, kind: "candidate-shared-entry" },
+      ...layout.entryChildren.map(child => ({ ...child, pathKind: child.kind, kind: "candidate-entry-child" })),
+    );
+    for (const alias of layout.aliases) {
+      const existingProject = operation.candidateWorkspace.projects.find(project => project.name === alias.project);
+      if (existingProject === undefined) throw new Error(`${alias.project}: alias does not map to a recorded project`);
+      await verifyOwnedProject(existingProject, new AbortController().signal);
+      resourceObservations.push(
+        { ...alias.link, pathKind: alias.link.kind, kind: "candidate-alias", project: alias.project },
+        { ...alias.target, pathKind: alias.target.kind, kind: "alias-target", project: alias.project },
+      );
+    }
+    for (const project of operation.expectedWorkspace.projects) {
+      await verifyOwnedProject(project, new AbortController().signal);
+    }
+    for (const project of operation.candidateWorkspace.projects) {
+      if (project.created) {
+        if (project.path === null || project.branch === null) {
+          throw new Error(`${project.name}: confirmed project identity is incomplete`);
+        }
+        if (requestedByOperation.has(project.name)) {
+          if (!directChildPath(operation.candidateWorkspace.entryPath!, project.path)) {
+            throw new Error(`${project.name}: confirmed operation project is outside the candidate entry`);
+          }
+          projectObservations.push({
+            project: project.name,
+            path: project.path,
+            branch: project.branch,
+            state: "exact create receipt and worktree identity verified; retained as the existing confirmed project",
+            summary: `${project.name}: exact operation receipt verified; no ownership change`,
+          });
+        } else {
+          projectObservations.push({
+            project: project.name,
+            path: project.path,
+            branch: project.branch,
+            state: "original workspace project verified; original ownership and binding remain unchanged",
+            summary: `${project.name}: pre-existing project verified and retained`,
+          });
+        }
+        continue;
+      }
+      if (!requestedByOperation.has(project.name) || project.path === null) {
+        throw new Error(`${project.name}: uncreated project has no exact operation path`);
+      }
+      if (!directChildPath(operation.candidateWorkspace.entryPath!, project.path)) {
+        throw new Error(`${project.name}: uncreated project path is outside the recorded candidate entry`);
+      }
+      const pathSnapshot = await inspectWorkspacePathIdentity(project.path);
+      const listedPath = layout.entryChildren.find(child => child.path === project.path);
+      if (
+        (pathSnapshot.state === "present"
+          && (listedPath === undefined || workspaceReconcileStableJson(listedPath) !== workspaceReconcileStableJson(pathSnapshot)))
+        || (pathSnapshot.state === "absent" && listedPath !== undefined)
+      ) throw new Error(`${project.name}: candidate path changed during exact snapshot`);
+      const branchSnapshot = project.branch === null
+        ? { state: "not-planned" as const, summary: "branch was not planned or dispatched for this project" }
+        : await inspectLocalBranchIdentity(project.repo, project.branch);
+      const isUnknownResult = project.name === pending.name;
+      const state = isUnknownResult
+        ? "create result remains unknown; this observed path/ref is unclaimed and will be retained without retry or deletion"
+        : "project process was not dispatched; recorded candidate path is observed and will be retained unclaimed";
+      const summary = [
+        `${project.name}: ${pathSnapshot.summary}`,
+        branchSnapshot.summary,
+        "no exact create receipt; unclaimed and retained",
+      ].join("; ");
+      const observation = {
+        project: project.name,
+        path: project.path,
+        branch: project.branch,
+        pathSnapshot,
+        branchSnapshot,
+        state,
+        summary,
+      };
+      projectObservations.push(observation);
+      resourceObservations.push({ kind: "unclaimed-project-candidate", ...observation });
+    }
+  } catch (error) {
+    return { reason: boundedError(error, "exact shared-entry/path/ref snapshot could not be verified") };
+  }
+
+  const layoutSummaries = [
+    `candidate shared root: ${layout.root.summary}`,
+    `candidate shared entry: ${layout.entry.summary}`,
+    `candidate entry children (${layout.entryChildren.length}): ${
+      layout.entryChildren.length === 0 ? "empty" : layout.entryChildren.map(child => child.summary).join(" | ")
+    }`,
+    ...layout.aliases.map(alias =>
+      `candidate alias for ${alias.project}: ${alias.link.summary}; target=${alias.target.summary}`,
+    ),
+  ];
+  const plan = {
+    version: 2,
+    botUid: operation.botUid,
+    taskId: task.id,
+    operation,
+    currentWorkspace: host.store.getThreadWorkspace(host.botUid, target),
+    currentBinding: host.store.getBinding(host.botUid, target),
+    layoutObservation: layout,
+    projectObservations,
+  };
+  const planJson = workspaceReconcileStableJson(plan);
+  const planId = `workspace-abandon:${workspaceReconcileHash(planJson)}`;
+  const process = operation.processIdentity!;
+  const question = [
+    `确认只终止 workspace-add operation ${operation.id}，目标子区 ${operation.channelId}。`,
+    `原 binding/session 保持不变：session_id=${operation.expectedBinding.sessionId}；cwd=${operation.expectedBinding.cwd}；session_file=${operation.expectedBinding.sessionFile ?? "null"}。候选布局 ${operation.expectedWorkspace.layout} → shared 不会发布或绑定。`,
+    `原 worktree 创建进程组已有持久退出证据：pid=${process.pid}；pgid=${process.pgid}；identity=${process.identity}；cwd=${process.cwd}。退出不等于创建成功或失败。`,
+    ...layoutSummaries,
+    ...projectObservations.map(item => `资源 ${String(item.project ?? "workspace")}: ${String(item.summary ?? item.state)}`),
+    "本处置不会重试、删除、迁移、绑定或认领任何 worktree/session；仅将此 exact operation 终结为 failed，并请求宿主仅释放它自己的 blocker contribution。其他 worker/operation 的阻塞必须保留。候选共享入口、alias 与未确认 path/ref 均按上述 exact snapshot 保留；状态变化、权限不足或证据不完整时执行会拒绝。",
+  ].join("\n");
+  if (question.length > WORKSPACE_ABANDON_MAX_QUESTION_CHARS) {
+    return { reason: "owner approval question exceeds the bounded safe length" };
+  }
+  return { plan, planId, question, resourceObservations };
+}
+
+function parsedQuestionPayload(question: QuestionRecord): Record<string, unknown> | null {
+  try {
+    const value: unknown = JSON.parse(question.payload);
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+    return value as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function exactWorkspaceAbandonQuestion(
+  host: ThreadWorkspaceOperationReconciliationHost,
+  task: TaskRecord,
+  sourceId: string,
+  text: string,
+): QuestionRecord | null {
+  const matches = host.store.listTaskQuestions(task.id).filter(question =>
+    parsedQuestionPayload(question)?.sourceId === sourceId
+  );
+  if (matches.length !== 1) return null;
+  const question = matches[0]!;
+  const payload = parsedQuestionPayload(question);
+  const options = payload?.options;
+  const approvalGroupId = task.channelType === 2
+    ? task.channelId
+    : task.channelType === 5
+      ? threadParentGroupId(task.channelId)
+      : null;
+  if (
+    approvalGroupId === null
+    || question.botUid !== host.botUid
+    || question.taskId !== task.id
+    || question.channelType !== 2
+    || question.channelId !== approvalGroupId
+    || payload?.question !== text
+    || payload?.multi !== false
+    || payload?.allowFreeText !== false
+    || !Array.isArray(options)
+    || options.length !== 2
+  ) return null;
+  const [approve, reject] = options as Array<Record<string, unknown>>;
+  if (
+    approve?.id !== "1"
+    || approve?.label !== WORKSPACE_ABANDON_APPROVE_LABEL
+    || reject?.id !== "2"
+    || reject?.label !== WORKSPACE_ABANDON_REJECT_LABEL
+  ) return null;
+  return question;
+}
+
+async function verifyWorkspaceMoveResult(
+  host: ThreadWorkspaceOperationReconciliationHost,
+  operation: ThreadWorkspaceOperationRecord,
+): Promise<ThreadWorkspaceOperationRecord | null> {
+  if (
+    operation.phase !== "move-dispatch-intent"
+    || operation.workerLedgerId === null
+    || operation.candidateWorkspace.entryPath === null
+  ) return null;
+  const ledger = host.store.getWorkerLedger(host.botUid, operation.workerLedgerId);
+  if (
+    ledger === null
+    || ledger.id !== operation.workerLedgerId
+    || ledger.botUid !== operation.botUid
+    || ledger.state !== "stopped"
+    || ledger.cwd !== operation.expectedBinding.cwd
+    || ledger.sessionId !== operation.expectedBinding.sessionId
+    || ledger.sessionFile !== operation.expectedBinding.sessionFile
+    || ledger.moveTargetCwd !== operation.candidateWorkspace.entryPath
+  ) return null;
+  const currentBinding = host.store.getBinding(host.botUid, {
+    channelType: 5,
+    channelId: operation.channelId,
+  });
+  if (!sameWorkspaceBinding(currentBinding, operation.expectedBinding)) return null;
+  const moved = await host.findConfirmedMovedSession(
+    operation.expectedBinding,
+    operation.candidateWorkspace.entryPath,
+  );
+  if (
+    moved === undefined
+    || moved.sessionId !== operation.expectedBinding.sessionId
+    || moved.cwd !== operation.candidateWorkspace.entryPath
+    || moved.sessionFile === null
+  ) return null;
+  const candidateBinding: BindingRecord = {
+    ...operation.expectedBinding,
+    sessionId: moved.sessionId,
+    cwd: moved.cwd,
+    sessionFile: moved.sessionFile,
+    cwdPinned: true,
+  };
+  return host.store.updateThreadWorkspaceOperation({
+    ...operation,
+    candidateBinding,
+    phase: "move-confirmed",
+    status: "queued",
+    workerLedgerId: null,
+    error: null,
+  });
+}
+
+function scheduleVerifiedWorkspaceOperation(
+  host: ThreadWorkspaceOperationReconciliationHost,
+  operation: ThreadWorkspaceOperationRecord,
+): ThreadWorkspaceOperationRecord | null {
+  const queued = host.store.updateThreadWorkspaceOperation({
+    ...operation,
+    status: "queued",
+    error: null,
+  });
+  if (queued === null) return null;
+  host.scheduleThreadWorkspaceOperation(queued);
+  return queued;
+}
+
+export async function reconcileThreadWorkspaceOperation(
+  host: ThreadWorkspaceOperationReconciliationHost,
+  task: TaskRecord,
+  target: ChatTarget,
+  request: ThreadWorkspaceOperationReconciliationRequest,
+  signal: AbortSignal,
+): Promise<string> {
+  const operation = host.store.getThreadWorkspaceOperation(host.botUid, request.operationId);
+  if (
+    operation === null
+    || operation.botUid !== host.botUid
+    || operation.groupId !== threadParentGroupId(operation.channelId)
+    || operation.channelType !== target.channelType
+    || operation.channelId !== target.channelId
+  ) {
+    return JSON.stringify({ mode: request.mode, operation_id: request.operationId, state: "blocked", reason: "exact operation does not belong to the selected child thread" });
+  }
+  if (!workspaceTaskMatchesOperation(task, operation)) {
+    return JSON.stringify({ mode: request.mode, operation_id: operation.id, state: "blocked", reason: "current task is outside the operation's source group/thread" });
+  }
+  if (request.mode === "inspect") {
+    return JSON.stringify({
+      mode: "inspect",
+      operation,
+      current_workspace: host.store.getThreadWorkspace(host.botUid, target),
+      current_binding: host.store.getBinding(host.botUid, target),
+      worker_ledger: operation.workerLedgerId === null
+        ? null
+        : host.store.getWorkerLedger(host.botUid, operation.workerLedgerId),
+    });
+  }
+  if (request.mode === "verify") {
+    if (operation.status !== "unknown") {
+      return JSON.stringify({ mode: "verify", operation_id: operation.id, state: operation.status, phase: operation.phase, changed: false });
+    }
+    try {
+      assertWorkspaceOperationSnapshot(host, operation);
+    } catch (error) {
+      return JSON.stringify({ mode: "verify", operation_id: operation.id, state: "unknown", reason: boundedError(error, "original workspace/binding snapshot changed") });
+    }
+    let recovered: ThreadWorkspaceOperationRecord | null = null;
+    if (operation.phase === "project-process-exited") {
+      if (await verifyCreatedExpansionProjects(operation)) {
+        const reconciled = await reconcileExitedProject(host, operation);
+        if (reconciled === "created") {
+          const current = host.store.getThreadWorkspaceOperation(host.botUid, operation.id);
+          if (current !== null) recovered = scheduleVerifiedWorkspaceOperation(host, current);
+        }
+      }
+    } else if (operation.phase === "move-dispatch-intent") {
+      recovered = await verifyWorkspaceMoveResult(host, operation);
+      if (recovered !== null) host.scheduleThreadWorkspaceOperation(recovered);
+    } else if (operation.phase === "move-confirmed") {
+      const targetCwd = operation.candidateWorkspace.entryPath;
+      const currentBinding = host.store.getBinding(host.botUid, target);
+      const moved = targetCwd === null
+        ? undefined
+        : await host.findConfirmedMovedSession(operation.expectedBinding, targetCwd);
+      if (
+        sameWorkspaceBinding(currentBinding, operation.expectedBinding)
+        && sameWorkspaceBinding(operation.candidateBinding, {
+          ...operation.expectedBinding,
+          ...(moved ?? {}),
+          cwdPinned: true,
+        })
+        && moved !== undefined
+        && moved.sessionFile !== null
+        && moved.sessionId === operation.expectedBinding.sessionId
+        && moved.cwd === targetCwd
+        && await verifyCreatedExpansionProjects(operation)
+      ) {
+        recovered = scheduleVerifiedWorkspaceOperation(host, operation);
+      }
+    } else if (operation.phase === "accepted" || operation.phase === "project-not-started") {
+      if (
+        operation.processIdentity === null
+        && operation.workerLedgerId === null
+        && await verifyCreatedExpansionProjects(operation)
+      ) recovered = scheduleVerifiedWorkspaceOperation(host, operation);
+    } else if (
+      operation.phase === "project-created"
+      && await verifyCreatedExpansionProjects(operation)
+    ) {
+      recovered = scheduleVerifiedWorkspaceOperation(host, operation);
+    }
+    if (recovered !== null) {
+      return JSON.stringify({
+        mode: "verify",
+        operation_id: operation.id,
+        state: "queued",
+        phase: recovered.phase,
+        changed: true,
+        evidence: "the exact original operation receipt/process ledger/session identity was verified; only this same durable operation was scheduled",
+      });
+    }
+    const abandon = await assessWorkspaceOperationAbandon(host, task, target, operation);
+    return JSON.stringify({
+      mode: "verify",
+      operation_id: operation.id,
+      state: "unknown",
+      phase: operation.phase,
+      changed: false,
+      reason: "reason" in abandon ? abandon.reason : "no operation-specific result proves completion or safe non-dispatch",
+      owner_disposition: "preview is available only for an exact project-process-exited operation with no live worker ledger, unchanged original binding, and no session move; the recorded shared root/entry/aliases plus each path/ref snapshot are shown, retained unclaimed, and rechecked before terminalizing only this operation",
+      owner_disposition_available: !("reason" in abandon),
+      ...("reason" in abandon
+        ? { owner_disposition_blocked_reason: abandon.reason }
+        : { resource_observations: abandon.resourceObservations }),
+    });
+  }
+  if (request.mode === "preview") {
+    const assessment = await assessWorkspaceOperationAbandon(host, task, target, operation);
+    if ("reason" in assessment) {
+      return JSON.stringify({ mode: "preview", operation_id: operation.id, state: "blocked", reason: assessment.reason });
+    }
+    const ownerId = host.store.getOwnerId(host.botUid);
+    if (ownerId === null || ownerId.length === 0) {
+      return JSON.stringify({
+        mode: "preview",
+        operation_id: operation.id,
+        plan_id: assessment.planId,
+        state: "blocked",
+        reason: "persisted channel owner is unavailable",
+        resource_observations: assessment.resourceObservations,
+      });
+    }
+    const sourceId = `workspace-operation-abandon:${workspaceReconcileHash(JSON.stringify([host.botUid, task.id, operation.id, assessment.planId]))}`;
+    await host.askQuestions(
+      task,
+      { channelType: 2, channelId: operation.groupId },
+      {
+        questions: [{
+          id: sourceId,
+          question: assessment.question,
+          options: [
+            { id: "1", label: WORKSPACE_ABANDON_APPROVE_LABEL },
+            { id: "2", label: WORKSPACE_ABANDON_REJECT_LABEL },
+          ],
+          multi: false,
+          allowFreeText: false,
+        }],
+      },
+      signal,
+      `${request.toolCallId ?? task.id}:workspace-abandon:${assessment.planId}`,
+    );
+    const question = exactWorkspaceAbandonQuestion(host, task, sourceId, assessment.question);
+    const authorized = question !== null
+      && question.state === "answered"
+      && question.answeredBy === ownerId
+      && question.answer === "1";
+    return JSON.stringify({
+      mode: "preview",
+      operation_id: operation.id,
+      plan_id: assessment.planId,
+      state: authorized ? "owner-approved" : "previewed",
+      authorization: authorized ? "persisted channel owner answered the exact plan" : "not authorized; only the persisted channel owner may approve",
+      resource_observations: assessment.resourceObservations,
+      next: authorized ? "call mode=execute with this operation_id and plan_id" : "no blocker or resource state was changed",
+    });
+  }
+
+  if (request.mode !== "execute" || request.planId === undefined) {
+    return JSON.stringify({ mode: "execute", operation_id: operation.id, state: "blocked", reason: "execute requires operation_id and plan_id" });
+  }
+  const assessment = await assessWorkspaceOperationAbandon(host, task, target, operation);
+  if ("reason" in assessment || request.planId !== assessment.planId) {
+    return JSON.stringify({
+      mode: "execute",
+      operation_id: operation.id,
+      plan_id: request.planId,
+      state: "stale",
+      reason: "the exact operation, binding, process-exit evidence, or resource snapshot changed after preview",
+      ...("reason" in assessment ? {} : { current_resource_observations: assessment.resourceObservations }),
+    });
+  }
+  const ownerId = host.store.getOwnerId(host.botUid);
+  if (ownerId === null || ownerId.length === 0) {
+    return JSON.stringify({ mode: "execute", operation_id: operation.id, plan_id: request.planId, state: "blocked", reason: "persisted channel owner is unavailable" });
+  }
+  const sourceId = `workspace-operation-abandon:${workspaceReconcileHash(JSON.stringify([host.botUid, task.id, operation.id, assessment.planId]))}`;
+  const question = exactWorkspaceAbandonQuestion(host, task, sourceId, assessment.question);
+  if (
+    question === null
+    || question.state !== "answered"
+    || question.answeredBy !== ownerId
+    || question.answer !== "1"
+  ) {
+    return JSON.stringify({ mode: "execute", operation_id: operation.id, plan_id: request.planId, state: "blocked", reason: "no exact persisted owner approval for this operation snapshot" });
+  }
+  const detail = "owner-approved terminalization; candidate residuals were retained unclaimed without retry, publication, or deletion";
+  const terminal = host.store.finishThreadWorkspaceOperation(
+    {
+      ...operation,
+      candidateWorkspace: { ...operation.candidateWorkspace, status: "failed", error: detail },
+      error: detail,
+    },
+    "failed",
+    false,
+    false,
+  );
+  if (terminal === null) {
+    return JSON.stringify({ mode: "execute", operation_id: operation.id, plan_id: request.planId, state: "stale", reason: "terminal CAS failed; blocker remains" });
+  }
+  const released = host.releaseThreadWorkspaceOperationBlock(operation.id);
+  return JSON.stringify({
+    mode: "execute",
+    operation_id: operation.id,
+    plan_id: request.planId,
+    state: "failed",
+    blocker_released: released,
+    resources_deleted: false,
+    binding_changed: false,
+    resource_observations: assessment.resourceObservations,
+    reason: released
+      ? detail
+      : "operation is terminal, but the host did not confirm releasing this operation's blocker contribution",
+  });
 }
 
 function assertWorkspaceOperationSnapshot(
@@ -1826,6 +2744,7 @@ function finishWorkspaceOperation(
     publishBinding,
   );
   if (finished === null) markWorkspaceOperationUnknown(host, operation, "operation finalization CAS failed");
+  else host.releaseThreadWorkspaceOperationBlock(operation.id);
 }
 
 function projectDirectoryName(project: Pick<ThreadWorkspaceProjectRecord, "name">): string {

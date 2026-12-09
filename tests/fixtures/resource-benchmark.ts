@@ -9,6 +9,7 @@ import {
   inbound,
   submitAndWaitForIngressHandoff,
 } from "./core-fakes.ts";
+import { createTestRegistrationGuard } from "./test-registration-guard.ts";
 
 // Measures channel retention, not the installed OMP runtime's memory footprint.
 // Fixed 3-second observation window, 30 samples; no live transport or model.
@@ -26,6 +27,7 @@ await mkdir(join(root, "state"));
 const service = await createChannelService({
   config: { ownerId: "owner-1", allowedGroupIds: [], stateDir: join(root, "state"), homeDir: root },
   transport,
+  botRegistration: createTestRegistrationGuard(),
   workerFactory: {
     recover: (info) => factory.recover(info),
     sessionRootsFor: async () => [],

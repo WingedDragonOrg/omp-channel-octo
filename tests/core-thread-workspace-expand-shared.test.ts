@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type {
   ChatTarget,
   HostTool,
+  InboundMessage,
   ThreadSummary,
   ThreadWorkspace,
   WorktreeRemovalOutcome,
@@ -13,13 +14,15 @@ import type {
   ThreadWorkspaceRequest,
 } from "../src/contracts.ts";
 import { ChannelStore } from "../src/store/index.ts";
-import type { ThreadWorkspaceRecord } from "../src/store/store-records.ts";
+import type { ThreadWorkspaceOperationRecord, ThreadWorkspaceRecord, TaskRecord } from "../src/store/store-records.ts";
+import { createWorktreePort } from "../src/workspace/worktree.ts";
 import {
   FakeTransport,
   closeCoreHarness,
   createCoreHarness,
   FakeWorktrees,
   inbound,
+  submitAndWaitForIngressHandoff,
   waitForStatus,
   type CoreHarness,
 } from "./fixtures/core-fakes.ts";
@@ -34,6 +37,118 @@ const SHORT_ID = "shared-expand";
 const THREAD = { channelId: `${GROUP_ID}____${SHORT_ID}`, channelType: 5 as const };
 const INITIAL_PROJECT_NAME = "api";
 const INITIAL_PROJECT_BRANCH = "existing-api-branch";
+
+async function submitTaskAndWaitForHandoff(
+  harness: CoreHarness,
+  message: InboundMessage,
+): Promise<string> {
+  const ingress = await submitAndWaitForIngressHandoff(harness, message);
+  if (ingress.consumerKind !== "task" || ingress.consumerId === null) {
+    throw new Error(`inbound ${message.messageId} was not handed to its exact task`);
+  }
+  return ingress.consumerId;
+}
+
+async function waitForTaskCompletion(harness: CoreHarness, taskId: string): Promise<TaskRecord> {
+  const store = await ChannelStore.open(join(harness.stateDir, "channel.sqlite"));
+  try {
+    const deadline = performance.now() + 15_000;
+    while (performance.now() < deadline) {
+      const task = store.getTask(taskId);
+      if (task?.state === "completed") return task;
+      if (task?.state === "failed" || task?.state === "cancelled") {
+        throw new Error(`task ${taskId} settled ${task.state}: ${task.errorText ?? "no task error"}`);
+      }
+      const turn = Promise.withResolvers<void>();
+      setImmediate(turn.resolve);
+      await turn.promise;
+    }
+    throw new Error(`task ${taskId} did not complete: ${JSON.stringify(store.getTask(taskId))}`);
+  } finally {
+    store.close();
+  }
+}
+
+async function waitForTaskQuestionDelivery(harness: CoreHarness, taskId: string): Promise<string[]> {
+  const store = await ChannelStore.open(join(harness.stateDir, "channel.sqlite"));
+  try {
+    const deadline = performance.now() + 15_000;
+    while (performance.now() < deadline) {
+      const task = store.getTask(taskId);
+      if (task === null) throw new Error(`task ${taskId} disappeared before question delivery`);
+      if (task.state === "failed" || task.state === "cancelled") {
+        throw new Error(`task ${taskId} settled ${task.state} before question delivery: ${task.errorText ?? "no task error"}`);
+      }
+      if (task.state === "completed") {
+        throw new Error(`task ${taskId} completed without a delivered pending question`);
+      }
+      const questions = store.listTaskQuestions(taskId).filter(question => question.state === "pending");
+      if (questions.length > 0 && questions.every(question => {
+        if (question.cardMessageId !== null) return true;
+        const payload = JSON.parse(question.payload) as { textOutboxIds?: unknown };
+        const ids = payload.textOutboxIds;
+        return Array.isArray(ids) && ids.length > 0 && ids.every(id => {
+          if (typeof id !== "string") return false;
+          const outbox = store.getOutbox(id);
+          return outbox !== null
+            && outbox.state === "sent"
+            && outbox.botUid === question.botUid
+            && outbox.channelType === question.channelType
+            && outbox.channelId === question.channelId
+            && outbox.taskId === question.taskId
+            && outbox.kind === "text"
+            && outbox.clientMsgNo === id;
+        });
+      })) return questions.map(question => question.id);
+      const turn = Promise.withResolvers<void>();
+      setImmediate(turn.resolve);
+      await turn.promise;
+    }
+    throw new Error(`task ${taskId} question was not bound to a sent card or text outbox`);
+  } finally {
+    store.close();
+  }
+}
+
+async function submitTaskQuestionAnswerAndWait(
+  harness: CoreHarness,
+  taskId: string,
+  questionIds: readonly string[],
+  message: InboundMessage,
+): Promise<void> {
+  const ingress = await submitAndWaitForIngressHandoff(harness, message);
+  if (ingress.consumerKind !== "ask") {
+    throw new Error(`answer ${message.messageId} was not handed to the question consumer`);
+  }
+
+  const store = await ChannelStore.open(join(harness.stateDir, "channel.sqlite"));
+  try {
+    const deadline = performance.now() + 15_000;
+    while (performance.now() < deadline) {
+      const questions = questionIds.map(id => store.getQuestion(id));
+      if (questions.some(question => question === null)) {
+        throw new Error(`answer ${message.messageId} lost a question from task ${taskId}`);
+      }
+      if (questions.every(question =>
+        question!.taskId === taskId
+        && question!.channelType === message.channelType
+        && question!.channelId === message.channelId
+        && question!.state === "answered"
+        && question!.answer === message.text.trim()
+        && question!.answeredBy === message.senderId
+      )) return;
+      if (questions.some(question => question!.state !== "pending" && question!.state !== "answered")) {
+        throw new Error(`answer ${message.messageId} closed a question without consuming it`);
+      }
+      const turn = Promise.withResolvers<void>();
+      setImmediate(turn.resolve);
+      await turn.promise;
+    }
+    throw new Error(`answer ${message.messageId} was not consumed by task ${taskId}`);
+  } finally {
+    store.close();
+  }
+}
 
 type PromptGate = {
   started: Promise<void>;
@@ -244,6 +359,35 @@ class RealGitWorktrees extends FakeWorktrees {
   }
 }
 
+class ExitedNoEffectWorktrees extends FakeWorktrees {
+  override async create(request: ThreadWorkspaceRequest): Promise<ThreadWorkspace> {
+    const { onPlanned, ...recordedRequest } = request;
+    this.requests.push({ ...recordedRequest });
+    if (!request.path) throw new Error("the fixture requires an exact planned path");
+    const repo = await realpath(request.baseDir);
+    const cwd = request.path;
+    const branch = request.label;
+    onPlanned?.({ cwd, branch, repo });
+    request.lifecycle?.beforeSpawn(repo);
+    const child = Bun.spawn([process.execPath, "-e", "process.exit(0)"], {
+      detached: true,
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    request.lifecycle?.onSpawn({
+      pid: child.pid,
+      pgid: child.pid,
+      identity: `fixture-no-effect-${child.pid}`,
+      cwd: repo,
+    });
+    const exitCode = await child.exited;
+    request.lifecycle?.onConfirmedExit();
+    if (exitCode !== 0) throw new Error(`fixture no-op child exited ${exitCode}`);
+    throw new Error("worktree result was lost after a no-op child exited");
+  }
+}
+
 class ControlledCancellationWorktrees extends FakeWorktrees {
   readonly createStarted = Promise.withResolvers<string>();
   readonly releaseCreate = Promise.withResolvers<void>();
@@ -414,6 +558,126 @@ async function seedExistingSharedWorkspace(
     store.close();
   }
   return { workspaceRoot, entryPath, existingProjectPath, initialProject };
+}
+
+async function createUnknownWorkspaceAdd(
+  root: string,
+  mutateAfterPreview?: (
+    harness: CoreHarness,
+    operationId: string,
+    fixture: SharedWorkspaceFixture,
+    repo: string,
+  ) => Promise<void>,
+  suppliedWorktrees: FakeWorktrees = new ExitedNoEffectWorktrees(root),
+  prepareWorkspace?: (harness: CoreHarness, fixture: SharedWorkspaceFixture) => Promise<void>,
+) {
+  const bot = fixtureBot();
+  const workspaceName = "operation-reconcile-fixture";
+  const existingRepo = join(root, "repos", "api");
+  const newRepo = join(root, "repos", "web");
+  const addText = "create unknown workspace operation";
+  const reconcileText = "owner-confirm workspace operation disposition";
+  const worktrees = suppliedWorktrees;
+  let harness!: CoreHarness;
+  let operationId: string | undefined;
+  let preview: { state?: string; plan_id?: string; resource_observations?: Array<Record<string, unknown>> } | undefined;
+  let execution: {
+    state?: string;
+    blocker_released?: boolean;
+    resources_deleted?: boolean;
+    resource_observations?: Array<Record<string, unknown>>;
+  } | undefined;
+  harness = await createCoreHarness({
+    root,
+    bot,
+    allowedGroupIds: [GROUP_ID],
+    worktrees,
+    prompt: async ({ promptContext, text }) => {
+      if (text !== addText && text !== reconcileText) return;
+      const management = managementTool(promptContext);
+      const signal = new AbortController().signal;
+      if (text === addText) {
+        const result = JSON.parse(await management.execute({
+          action: "thread-workspace-add",
+          short_id: SHORT_ID,
+          worktree_name: workspaceName,
+          projects: [{ name: "web", repo: newRepo }],
+        }, signal)) as { operation_id?: string };
+        operationId = result.operation_id;
+        return;
+      }
+      if (operationId === undefined) throw new Error("workspace operation identity missing");
+      const base = {
+        action: "thread-workspace-reconcile",
+        short_id: SHORT_ID,
+        operation_id: operationId,
+      };
+      const previewResult = JSON.parse(
+        await management.execute({ ...base, mode: "preview" }, signal),
+      ) as NonNullable<typeof preview>;
+      preview = previewResult;
+      if (typeof previewResult.plan_id !== "string") {
+        throw new Error(`workspace reconciliation preview did not produce a plan: ${JSON.stringify(previewResult)}`);
+      }
+      await mutateAfterPreview?.(harness, operationId, fixture, newRepo);
+      execution = JSON.parse(await management.execute({
+        ...base,
+        mode: "execute",
+        plan_id: previewResult.plan_id,
+      }, signal));
+    },
+  });
+  const fixture = await seedExistingSharedWorkspace(harness, workspaceName, existingRepo, newRepo);
+  await prepareWorkspace?.(harness, fixture);
+  const addTaskId = await submitTaskAndWaitForHandoff(harness, inbound({
+    ...GROUP_TARGET,
+    messageId: `workspace-add-unknown-${randomUUID()}`,
+    senderId: "owner-1",
+    text: addText,
+    mentionedUserIds: [harness.bot.uid],
+  }));
+  await waitForTaskCompletion(harness, addTaskId);
+  if (operationId === undefined) throw new Error("workspace add did not return its exact operation identity");
+  const store = await ChannelStore.open(join(harness.stateDir, "channel.sqlite"));
+  let operation: ThreadWorkspaceOperationRecord | null;
+  try {
+    const deadline = performance.now() + 15_000;
+    do {
+      operation = store.getThreadWorkspaceOperation(harness.bot.uid, operationId);
+      if (operation === null || (operation.status !== "queued" && operation.status !== "running")) break;
+      const turn = Promise.withResolvers<void>();
+      setImmediate(turn.resolve);
+      await turn.promise;
+    } while (performance.now() < deadline);
+  } finally {
+    store.close();
+  }
+  if (operation === null || operation === undefined) throw new Error("workspace add operation was not persisted");
+  if (operation.status !== "unknown") {
+    throw new Error(`workspace add did not reach an unknown terminal outcome: ${JSON.stringify(operation)}`);
+  }
+  const project = operation.candidateWorkspace.projects.find(item => item.name === "web");
+  if (!project?.path || !project.branch) throw new Error("workspace add did not persist its planned path and branch");
+  return {
+    harness,
+    bot,
+    fixture,
+    operationId,
+    operation,
+    project,
+    existingRepo,
+    repo: newRepo,
+    worktrees,
+    preview: () => preview,
+    execution: () => execution,
+    startReconcile: () => submitTaskAndWaitForHandoff(harness, inbound({
+      ...GROUP_TARGET,
+      messageId: `workspace-reconcile-${randomUUID()}`,
+      senderId: "owner-1",
+      text: reconcileText,
+      mentionedUserIds: [harness.bot.uid],
+    })),
+  };
 }
 
 test("thread-workspace-add appends a project to an owned shared workspace and thread-info reports the same ownership", async () => {
@@ -1117,6 +1381,569 @@ test("a cancelled safe workspace expansion is not replayed after restart", async
     if (childStderr) await childStderr.catch(() => "");
     if (restarted) await closeCoreHarness(restarted, { remove: false });
     if (setup) await closeCoreHarness(setup, { remove: false });
+    await rm(root, { recursive: true, force: true });
+  }
+}, { timeout: 30_000 });
+test("workspace-add verify does not claim a worktree from matching Git identity without its operation receipt", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "omp-core-thread-workspace-operation-reconcile-")));
+  const bot = fixtureBot();
+  const workspaceName = "expand-reconcile-fixture";
+  const existingRepo = join(root, "repos", "api");
+  const newRepo = join(root, "repos", "web");
+  const addText = "add web with a lost workspace-add response";
+  const verifyText = "verify the exact workspace-add operation";
+  const worktrees = new RealGitWorktrees(root);
+  worktrees.afterCreate = async () => {
+    throw new Error("worktree exists but the operation-specific receipt was never returned");
+  };
+  let harness: CoreHarness | undefined;
+  let operationId: string | undefined;
+  let verification: string | undefined;
+
+  try {
+    harness = await createCoreHarness({
+      root,
+      bot,
+      allowedGroupIds: [GROUP_ID],
+      worktrees,
+      prompt: async ({ promptContext, text }) => {
+        if (text !== addText && text !== verifyText) return;
+        const management = managementTool(promptContext);
+        if (text === addText) {
+          const result = JSON.parse(await management.execute({
+            action: "thread-workspace-add",
+            short_id: SHORT_ID,
+            worktree_name: workspaceName,
+            projects: [{ name: "web", repo: newRepo }],
+          }, new AbortController().signal)) as { operation_id?: string };
+          operationId = result.operation_id;
+        } else {
+          if (operationId === undefined) throw new Error("workspace operation identity missing");
+          verification = await management.execute({
+            action: "thread-workspace-reconcile",
+            short_id: SHORT_ID,
+            mode: "verify",
+            operation_id: operationId,
+          }, new AbortController().signal);
+        }
+      },
+    });
+    const fixture = await seedExistingSharedWorkspace(harness, workspaceName, existingRepo, newRepo);
+    const addTaskId = await submitTaskAndWaitForHandoff(harness, inbound({
+      ...GROUP_TARGET,
+      messageId: "workspace-add-without-receipt",
+      senderId: "owner-1",
+      text: addText,
+      mentionedUserIds: [harness.bot.uid],
+    }));
+    await waitForTaskCompletion(harness, addTaskId);
+    if (operationId === undefined) throw new Error("workspace-add did not return its operation identity");
+
+    const store = await ChannelStore.open(join(harness.stateDir, "channel.sqlite"));
+    let operation = store.getThreadWorkspaceOperation(harness.bot.uid, operationId);
+    try {
+      const deadline = performance.now() + 15_000;
+      while (performance.now() < deadline && operation?.status !== "unknown") {
+        const turn = Promise.withResolvers<void>();
+        setImmediate(turn.resolve);
+        await turn.promise;
+        operation = store.getThreadWorkspaceOperation(harness.bot.uid, operationId);
+      }
+    } finally {
+      store.close();
+    }
+    const project = operation?.candidateWorkspace.projects.find(item => item.name === "web");
+    if (project?.path === null || project?.branch === null || project === undefined) {
+      throw new Error("unknown workspace operation lost its exact planned path or branch");
+    }
+    expect(operation).toMatchObject({
+      status: "unknown",
+      phase: "project-process-exited",
+      processIdentity: { cwd: newRepo },
+    });
+    expect(project).toMatchObject({ repo: newRepo, created: false });
+    expect(project.path).toBe(join(fixture.entryPath, "web"));
+    expect(await pathExists(project.path)).toBe(true);
+    expect(await gitOutput(newRepo, ["show-ref", "--verify", "--quiet", `refs/heads/${project.branch}`]).then(() => true))
+      .toBe(true);
+
+    const verifyTaskId = await submitTaskAndWaitForHandoff(harness, inbound({
+      ...GROUP_TARGET,
+      messageId: "verify-workspace-add-without-receipt",
+      senderId: "owner-1",
+      text: verifyText,
+      mentionedUserIds: [harness.bot.uid],
+    }));
+    await waitForTaskCompletion(harness, verifyTaskId);
+    expect(verification).toBeDefined();
+    expect(JSON.parse(verification!)).toMatchObject({
+      mode: "verify",
+      operation_id: operationId,
+      state: "unknown",
+      changed: false,
+    });
+    expect(worktrees.requests).toHaveLength(1);
+    expect(worktrees.removals).toEqual([]);
+  } finally {
+    if (harness) await closeCoreHarness(harness, { remove: false });
+    await rm(root, { recursive: true, force: true });
+  }
+}, { timeout: 30_000 });
+
+test("an unknown workspace add with a missing path does not block an unrelated repository commit", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "omp-workspace-unrelated-commit-")));
+  let harness: CoreHarness | undefined;
+  try {
+    const setup = await createUnknownWorkspaceAdd(root);
+    harness = setup.harness;
+    expect(setup.operation.status).toBe("unknown");
+    expect(await pathExists(setup.project.path!)).toBe(false);
+    const repo = join(root, "independent-repo");
+    await createGitRepo(repo, "independent");
+    const head = await gitOutput(repo, ["rev-parse", "HEAD"]);
+    const target = { channelType: 1 as const, channelId: "owner-1" };
+    const store = await ChannelStore.open(join(harness.stateDir, "channel.sqlite"));
+    try {
+      store.ensureBinding({
+        botUid: harness.bot.uid,
+        ...target,
+        sessionId: "independent-commit-session",
+        sessionFile: null,
+        cwd: repo,
+      });
+    } finally {
+      store.close();
+    }
+    let starts = 0;
+    harness.workers.createCommit = async options => {
+      starts += 1;
+      options.onSpawn({ pid: 900_099, pgid: 900_099, identity: "independent-commit", cwd: options.cwd });
+      return {
+        run: async () => {
+          options.onExecutionGateOpen?.();
+          return { exitCode: 0, headBefore: head, headAfter: head };
+        },
+        stop: async () => true,
+      };
+    };
+    await harness.service.submitInbound(inbound({
+      ...target,
+      messageId: "independent-commit-during-unknown-workspace-add",
+      senderId: "owner-1",
+      text: "/commit",
+    }));
+    const status = await waitForStatus(harness.service, target, state => state.state === "completed" || state.state === "failed");
+    expect(status.state).toBe("completed");
+    expect(starts).toBe(1);
+    expect(setup.worktrees.requests).toHaveLength(1);
+  } finally {
+    if (harness) await closeCoreHarness(harness, { remove: false });
+    await rm(root, { recursive: true, force: true });
+  }
+}, { timeout: 30_000 });
+
+test("workspace-add owner disposition releases only the operation blocker and retains the verified workspace", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "omp-core-thread-workspace-safe-abandon-")));
+  let fixtureHarness: CoreHarness | undefined;
+  try {
+    const setup = await createUnknownWorkspaceAdd(root);
+    fixtureHarness = setup.harness;
+    const taskId = await setup.startReconcile();
+    const questionIds = await waitForTaskQuestionDelivery(setup.harness, taskId);
+    await submitTaskQuestionAnswerAndWait(setup.harness, taskId, questionIds, inbound({
+      ...GROUP_TARGET,
+      messageId: "workspace-abandon-owner-approval",
+      senderId: "owner-1",
+      text: "1",
+      mentionedUserIds: [setup.bot.uid],
+    }));
+    await waitForTaskCompletion(setup.harness, taskId);
+
+    expect(setup.preview()).toMatchObject({ state: "owner-approved" });
+    expect(setup.execution()).toMatchObject({
+      state: "failed",
+      blocker_released: true,
+      resources_deleted: false,
+    });
+    expect(await pathExists(setup.project.path!)).toBe(false);
+    expect(await gitOutput(setup.repo, ["branch", "--list", setup.project.branch!])).toBe("");
+    expect(await pathExists(setup.fixture.existingProjectPath)).toBe(true);
+    expect(await gitOutput(setup.fixture.existingProjectPath, ["branch", "--show-current"])).toBe(INITIAL_PROJECT_BRANCH);
+    expect(setup.worktrees.requests).toHaveLength(1);
+    expect(setup.worktrees.removals).toEqual([]);
+
+    const store = await ChannelStore.open(join(setup.harness.stateDir, "channel.sqlite"));
+    try {
+      expect(store.getThreadWorkspaceOperation(setup.bot.uid, setup.operationId)).toMatchObject({
+        status: "failed",
+        phase: "project-process-exited",
+        processIdentity: { identity: expect.stringContaining("fixture-no-effect-") },
+      });
+      expect(store.getThreadWorkspace(setup.bot.uid, THREAD)).toMatchObject({
+        status: "ready",
+        entryPath: setup.fixture.entryPath,
+        projects: [setup.fixture.initialProject],
+      });
+      expect(store.isThreadWorkspaceOperationBlocked(setup.bot.uid, THREAD)).toBe(false);
+    } finally {
+      store.close();
+    }
+  } finally {
+    if (fixtureHarness) await closeCoreHarness(fixtureHarness, { remove: false });
+    await rm(root, { recursive: true, force: true });
+  }
+}, { timeout: 30_000 });
+
+test("owner disposition shows and preserves an extant unreceipted path/ref through later shared cleanup", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "omp-core-thread-workspace-retained-residue-")));
+  let fixtureHarness: CoreHarness | undefined;
+  const worktrees = new class extends RealGitWorktrees {
+    private readonly cleanup = createWorktreePort({ command: "/no/omp", worktrunkCandidates: [] });
+    override async remove(request: WorktreeRemovalRequest): Promise<WorktreeRemovalOutcome> {
+      this.removals.push({ ...request });
+      return await this.cleanup.remove(request);
+    }
+  }(root);
+  worktrees.afterCreate = async () => {
+    throw new Error("worktree completed but no operation receipt was returned");
+  };
+  try {
+    const setup = await createUnknownWorkspaceAdd(root, undefined, worktrees);
+    fixtureHarness = setup.harness;
+    const branchRef = `refs/heads/${setup.project.branch!}`;
+    const branchOid = await gitOutput(setup.repo, ["show-ref", "--verify", "--hash", branchRef]);
+    expect(await pathExists(setup.project.path!)).toBe(true);
+
+    const taskId = await setup.startReconcile();
+    const questionIds = await waitForTaskQuestionDelivery(setup.harness, taskId);
+    await submitTaskQuestionAnswerAndWait(setup.harness, taskId, questionIds, inbound({
+      ...GROUP_TARGET,
+      messageId: "workspace-residue-owner-approval",
+      senderId: "owner-1",
+      text: "1",
+      mentionedUserIds: [setup.bot.uid],
+    }));
+    await waitForTaskCompletion(setup.harness, taskId);
+
+    expect(setup.preview()).toMatchObject({ state: "owner-approved" });
+    const observed = setup.preview()?.resource_observations?.find(item =>
+      item.kind === "unclaimed-project-candidate" && item.project === "web");
+    expect(observed?.pathSnapshot).toMatchObject({
+      path: setup.project.path,
+      state: "present",
+      kind: "directory",
+    });
+    expect(observed?.branchSnapshot).toMatchObject({
+      repo: setup.repo,
+      branch: setup.project.branch,
+      state: "present",
+      oid: branchOid,
+    });
+    expect(setup.execution()).toMatchObject({
+      state: "failed",
+      blocker_released: true,
+      resources_deleted: false,
+    });
+    expect(await pathExists(setup.project.path!)).toBe(true);
+    expect(await gitOutput(setup.repo, ["show-ref", "--verify", "--hash", branchRef])).toBe(branchOid);
+    expect(setup.worktrees.requests).toHaveLength(1);
+    expect(setup.worktrees.removals).toEqual([]);
+
+    const removalReceipt = setup.harness.transport.waitForRemoteText(({ target, text }) =>
+      target.channelType === THREAD.channelType
+      && target.channelId === THREAD.channelId
+      && text.startsWith("本地工作区清理未完整完成"),
+    );
+    await setup.harness.service.submitInbound(inbound({
+      ...THREAD,
+      messageId: "remove-thread-with-unclaimed-residue",
+      senderId: "owner-1",
+      text: "/thread remove",
+      mentionedUserIds: [setup.bot.uid],
+    }));
+    const receipt = await removalReceipt;
+    expect(receipt.text).toContain("共享入口仍含有未登记内容，已保留");
+    expect(await pathExists(setup.project.path!)).toBe(true);
+    expect(await gitOutput(setup.repo, ["show-ref", "--verify", "--hash", branchRef])).toBe(branchOid);
+    expect(await pathExists(setup.fixture.existingProjectPath)).toBe(false);
+    expect(setup.worktrees.requests).toHaveLength(1);
+    expect(setup.worktrees.removals.map(item => item.path)).toEqual([setup.fixture.existingProjectPath]);
+    expect(setup.harness.transport.managementCalls.filter(call => call.action === "thread-archive")).toHaveLength(0);
+
+    const store = await ChannelStore.open(join(setup.harness.stateDir, "channel.sqlite"));
+    try {
+      expect(store.getThreadWorkspaceOperation(setup.bot.uid, setup.operationId)?.status).toBe("failed");
+      expect(store.getThreadWorkspace(setup.bot.uid, THREAD)).toMatchObject({
+        status: "failed",
+        entryPath: setup.fixture.entryPath,
+        projects: [{ name: INITIAL_PROJECT_NAME, created: false, path: null, branch: null }],
+      });
+      expect(store.getThreadWorkspace(setup.bot.uid, THREAD)?.projects.some(item => item.path === setup.project.path)).toBe(false);
+      expect(store.isThreadWorkspaceOperationBlocked(setup.bot.uid, THREAD)).toBe(false);
+    } finally {
+      store.close();
+    }
+    expect((await setup.harness.transport.listThreads(GROUP_ID)).find(item => item.channelId === THREAD.channelId)?.status).toBe(1);
+  } finally {
+    if (fixtureHarness) await closeCoreHarness(fixtureHarness, { remove: false });
+    await rm(root, { recursive: true, force: true });
+  }
+}, { timeout: 45_000 });
+
+test("owner approval becomes stale when an extant unclaimed project path changes after preview", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "omp-core-thread-workspace-stale-residue-")));
+  let fixtureHarness: CoreHarness | undefined;
+  const worktrees = new RealGitWorktrees(root);
+  worktrees.afterCreate = async () => {
+    throw new Error("worktree completed but no operation receipt was returned");
+  };
+  try {
+    const setup = await createUnknownWorkspaceAdd(
+      root,
+      async (_harness, _operationId, fixture) => {
+        await writeFile(join(fixture.entryPath, "web", "owner-note.txt"), "changed after exact preview\n");
+      },
+      worktrees,
+    );
+    fixtureHarness = setup.harness;
+    const taskId = await setup.startReconcile();
+    const questionIds = await waitForTaskQuestionDelivery(setup.harness, taskId);
+    await submitTaskQuestionAnswerAndWait(setup.harness, taskId, questionIds, inbound({
+      ...GROUP_TARGET,
+      messageId: "workspace-stale-residue-owner-approval",
+      senderId: "owner-1",
+      text: "1",
+      mentionedUserIds: [setup.bot.uid],
+    }));
+    await waitForTaskCompletion(setup.harness, taskId);
+
+    expect(setup.preview()).toMatchObject({ state: "owner-approved" });
+    expect(setup.execution()).toMatchObject({ state: "stale" });
+    expect(await pathExists(setup.project.path!)).toBe(true);
+    expect(await gitOutput(setup.repo, ["show-ref", "--verify", "--quiet", `refs/heads/${setup.project.branch}`]).then(() => true))
+      .toBe(true);
+    expect(setup.worktrees.requests).toHaveLength(1);
+    expect(setup.worktrees.removals).toEqual([]);
+    const store = await ChannelStore.open(join(setup.harness.stateDir, "channel.sqlite"));
+    try {
+      expect(store.getThreadWorkspaceOperation(setup.bot.uid, setup.operationId)?.status).toBe("unknown");
+      expect(store.isThreadWorkspaceOperationBlocked(setup.bot.uid, THREAD)).toBe(true);
+    } finally {
+      store.close();
+    }
+  } finally {
+    if (fixtureHarness) await closeCoreHarness(fixtureHarness, { remove: false });
+    await rm(root, { recursive: true, force: true });
+  }
+}, { timeout: 45_000 });
+
+test("owner disposition preserves an unclaimed residue after a stopped single-to-shared conversion", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "omp-core-thread-workspace-single-abandon-")));
+  let fixtureHarness: CoreHarness | undefined;
+  const worktrees = new RealGitWorktrees(root);
+  worktrees.afterCreate = async () => {
+    throw new Error("worktree completed but no operation receipt was returned");
+  };
+  try {
+    const setup = await createUnknownWorkspaceAdd(
+      root,
+      undefined,
+      worktrees,
+      async (harness, fixture) => {
+        const store = await ChannelStore.open(join(harness.stateDir, "channel.sqlite"));
+        try {
+          const workspace = store.getThreadWorkspace(harness.bot.uid, THREAD);
+          if (workspace === null) throw new Error("single workspace fixture is missing");
+          store.saveThreadWorkspace({ ...workspace, layout: "single", workspaceRoot: null, entryPath: null });
+          store.ensureBinding({
+            botUid: harness.bot.uid,
+            channelId: THREAD.channelId,
+            channelType: THREAD.channelType,
+            sessionId: "existing-single-session",
+            cwd: fixture.existingProjectPath,
+            sessionFile: null,
+            cwdPinned: true,
+          });
+        } finally {
+          store.close();
+        }
+      },
+    );
+    fixtureHarness = setup.harness;
+    expect(setup.operation.expectedWorkspace.layout).toBe("single");
+    const project = setup.operation.candidateWorkspace.projects.find(item => item.name === "web");
+    const original = setup.operation.candidateWorkspace.projects.find(item => item.name === INITIAL_PROJECT_NAME);
+    if (!project?.path || !project.branch || !original?.accessPath) throw new Error("conversion candidate lacked its exact project/alias identity");
+    const branchRef = `refs/heads/${project.branch}`;
+    const branchOid = await gitOutput(setup.repo, ["show-ref", "--verify", "--hash", branchRef]);
+
+    const taskId = await setup.startReconcile();
+    const questionIds = await waitForTaskQuestionDelivery(setup.harness, taskId);
+    await submitTaskQuestionAnswerAndWait(setup.harness, taskId, questionIds, inbound({
+      ...GROUP_TARGET,
+      messageId: "workspace-single-abandon-owner-approval",
+      senderId: "owner-1",
+      text: "1",
+      mentionedUserIds: [setup.bot.uid],
+    }));
+    await waitForTaskCompletion(setup.harness, taskId);
+
+    expect(setup.preview()).toMatchObject({ state: "owner-approved" });
+    expect(setup.preview()?.resource_observations?.some(item =>
+      item.kind === "candidate-alias" && item.project === INITIAL_PROJECT_NAME && item.path === original.accessPath))
+      .toBe(true);
+    expect(setup.execution()).toMatchObject({
+      state: "failed",
+      blocker_released: true,
+      resources_deleted: false,
+    });
+    expect(await pathExists(project.path)).toBe(true);
+    expect(await gitOutput(setup.repo, ["show-ref", "--verify", "--hash", branchRef])).toBe(branchOid);
+    expect(await pathExists(original.accessPath)).toBe(true);
+    expect(setup.worktrees.requests).toHaveLength(1);
+    expect(setup.worktrees.removals).toEqual([]);
+    const store = await ChannelStore.open(join(setup.harness.stateDir, "channel.sqlite"));
+    try {
+      expect(store.getThreadWorkspace(setup.bot.uid, THREAD)).toMatchObject({
+        layout: "single",
+        status: "ready",
+        workspaceRoot: null,
+        entryPath: null,
+        projects: [setup.fixture.initialProject],
+      });
+      expect(store.getBinding(setup.bot.uid, THREAD)).toMatchObject({
+        sessionId: "existing-single-session",
+        cwd: setup.fixture.existingProjectPath,
+      });
+      expect(store.isThreadWorkspaceOperationBlocked(setup.bot.uid, THREAD)).toBe(false);
+    } finally {
+      store.close();
+    }
+  } finally {
+    if (fixtureHarness) await closeCoreHarness(fixtureHarness, { remove: false });
+    await rm(root, { recursive: true, force: true });
+  }
+}, { timeout: 45_000 });
+
+test("workspace-add refuses owner disposition after process, binding, or resource evidence changes", async () => {
+  for (const scenario of ["process", "binding", "path", "session"] as const) {
+    const root = await realpath(await mkdtemp(join(tmpdir(), `omp-core-thread-workspace-stale-${scenario}-`)));
+    let fixtureHarness: CoreHarness | undefined;
+    try {
+      const setup = await createUnknownWorkspaceAdd(root, async (harness, operationId, fixture) => {
+        if (scenario === "path") {
+          await mkdir(join(fixture.entryPath, "web"), { recursive: true });
+          return;
+        }
+        if (scenario === "session") {
+          await writeFile(join(root, "original-session.jsonl"), `${JSON.stringify({
+            type: "session", id: "changed-session", cwd: fixture.entryPath,
+          })}\n`);
+          return;
+        }
+        const store = await ChannelStore.open(join(harness.stateDir, "channel.sqlite"));
+        try {
+          const operation = store.getThreadWorkspaceOperation(harness.bot.uid, operationId);
+          if (!operation) throw new Error("workspace operation vanished during owner preview");
+          if (scenario === "process") {
+            expect(store.updateThreadWorkspaceOperation({ ...operation, processIdentity: null })).not.toBeNull();
+          } else {
+            store.ensureBinding({
+              botUid: harness.bot.uid,
+              channelId: THREAD.channelId,
+              channelType: 5,
+              sessionId: "changed-session-after-preview",
+              cwd: fixture.entryPath,
+              sessionFile: null,
+              cwdPinned: true,
+            });
+          }
+        } finally {
+          store.close();
+        }
+      }, undefined, async (harness, fixture) => {
+        if (scenario !== "session") return;
+        const sessionFile = join(root, "original-session.jsonl");
+        await writeFile(sessionFile, `${JSON.stringify({
+          type: "session", id: "existing-shared-session", cwd: fixture.entryPath,
+        })}\n`);
+        const store = await ChannelStore.open(join(harness.stateDir, "channel.sqlite"));
+        try {
+          store.ensureBinding({
+            botUid: harness.bot.uid,
+            ...THREAD,
+            sessionId: "existing-shared-session",
+            cwd: fixture.entryPath,
+            sessionFile,
+            cwdPinned: true,
+          });
+        } finally {
+          store.close();
+        }
+      });
+      fixtureHarness = setup.harness;
+      const taskId = await setup.startReconcile();
+      const questionIds = await waitForTaskQuestionDelivery(setup.harness, taskId);
+      await submitTaskQuestionAnswerAndWait(setup.harness, taskId, questionIds, inbound({
+        ...GROUP_TARGET,
+        messageId: `workspace-stale-owner-${scenario}`,
+        senderId: "owner-1",
+        text: "1",
+        mentionedUserIds: [setup.bot.uid],
+      }));
+      await waitForTaskCompletion(setup.harness, taskId);
+
+      expect(setup.preview()).toMatchObject({ state: "owner-approved" });
+      expect(setup.execution()).toMatchObject({ state: "stale" });
+      expect(await pathExists(setup.project.path!)).toBe(scenario === "path");
+      expect(setup.worktrees.requests).toHaveLength(1);
+      expect(setup.worktrees.removals).toEqual([]);
+      const store = await ChannelStore.open(join(setup.harness.stateDir, "channel.sqlite"));
+      try {
+        expect(store.getThreadWorkspaceOperation(setup.bot.uid, setup.operationId)?.status).toBe("unknown");
+        expect(store.isThreadWorkspaceOperationBlocked(setup.bot.uid, THREAD)).toBe(true);
+        if (scenario === "binding") {
+          expect(store.getBinding(setup.bot.uid, THREAD)?.sessionId).toBe("changed-session-after-preview");
+        }
+      } finally {
+        store.close();
+      }
+    } finally {
+      if (fixtureHarness) await closeCoreHarness(fixtureHarness, { remove: false });
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+}, { timeout: 60_000 });
+
+test("workspace-add owner disposition cannot be authorized by a group member", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "omp-core-thread-workspace-non-owner-")));
+  let fixtureHarness: CoreHarness | undefined;
+  try {
+    const setup = await createUnknownWorkspaceAdd(root);
+    fixtureHarness = setup.harness;
+    const taskId = await setup.startReconcile();
+    const questionIds = await waitForTaskQuestionDelivery(setup.harness, taskId);
+    await submitTaskQuestionAnswerAndWait(setup.harness, taskId, questionIds, inbound({
+      ...GROUP_TARGET,
+      messageId: "workspace-abandon-member-answer",
+      senderId: "member-2",
+      text: "1",
+      mentionedUserIds: [setup.bot.uid],
+    }));
+    await waitForTaskCompletion(setup.harness, taskId);
+
+    expect(setup.preview()).toMatchObject({ state: "previewed" });
+    expect(setup.execution()).toMatchObject({ state: "blocked" });
+    expect(setup.worktrees.removals).toEqual([]);
+    const store = await ChannelStore.open(join(setup.harness.stateDir, "channel.sqlite"));
+    try {
+      expect(store.getThreadWorkspaceOperation(setup.bot.uid, setup.operationId)?.status).toBe("unknown");
+      expect(store.isThreadWorkspaceOperationBlocked(setup.bot.uid, THREAD)).toBe(true);
+    } finally {
+      store.close();
+    }
+  } finally {
+    if (fixtureHarness) await closeCoreHarness(fixtureHarness, { remove: false });
     await rm(root, { recursive: true, force: true });
   }
 }, { timeout: 30_000 });

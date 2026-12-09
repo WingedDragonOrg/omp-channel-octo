@@ -1,3 +1,4 @@
+import { sourceCliCommand } from "../fixtures/cli-process.ts";
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
@@ -134,7 +135,6 @@ function proposeCommitToolCall(body: Record<string, unknown>, scenario: Scenario
   const parameters = isRecord(fn.parameters) ? fn.parameters : {};
   const properties = isRecord(parameters.properties) ? parameters.properties : {};
   const args: Record<string, unknown> = {
-    i: `Proposing fixture commit for ${scenario.name}`,
     type: "chore",
     scope: null,
     summary: `updated ${scenario.name} thread merge fixture`,
@@ -318,7 +318,7 @@ async function waitForWorkersStopped(): Promise<void> {
 }
 
 async function startChannel(): Promise<void> {
-  const launched = Bun.spawn([process.execPath, join(checkout, "src/cli.ts"), "start", "--config", configPath], {
+  const launched = Bun.spawn(sourceCliCommand(root, ["start", "--config", configPath]), {
     cwd: root,
     env: isolatedEnv,
     stdin: "ignore",
@@ -390,8 +390,8 @@ async function runScenario(world: MergeWorld, mode: ScenarioMode): Promise<Scena
     assert.equal(invocation[0]!.status, "", "Worktrunk started while OMP left staged, unstaged, or untracked changes");
     assert.equal(await git(world.repo, "show", `main:${world.filename}`), world.content.trimEnd(), "merged target omitted the untracked input file");
     assert.notEqual(await git(world.repo, "rev-parse", "main"), world.baselineHead, "successful merge did not advance the target branch");
+    await wait("real Worktrunk did not finish removing the merged source worktree", () => !existsSync(world.worktree));
     assert.equal(await git(world.repo, "branch", "--list", world.branch), "", "real Worktrunk did not remove the merged source branch");
-    assert.equal(existsSync(world.worktree), false, "real Worktrunk did not remove the merged source worktree");
     assert.ok(run.requests.length >= 1, "OMP never reached the localhost model");
     console.log(`CASE commit-then-real-wt-merge ${JSON.stringify({ branch: world.branch, headAtWtStart: invocation[0]!.head, cleanAtWtStart: true, targetFile: world.filename, wtBinary: realWt })}`);
   } else if (mode === "hook-failure") {
@@ -459,10 +459,11 @@ try {
     port: 0,
     async fetch(request) {
       const url = new URL(request.url);
-      if (request.method !== "POST" || url.hostname !== "127.0.0.1") {
+      if (url.hostname !== "127.0.0.1") {
         modelError = `unexpected non-loopback model request ${request.method} ${request.url}`;
         return new Response(modelError, { status: 400 });
       }
+      if (request.method !== "POST") return new Response("not found", { status: 404 });
       if (url.pathname !== "/v1/chat/completions") {
         modelError = `unexpected local model route ${request.method} ${url.pathname}`;
         return new Response(modelError, { status: 404 });

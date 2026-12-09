@@ -78,6 +78,8 @@ export interface WatchStore {
   getTask(taskId: string): TaskRecord | null;
   listWatches(botUid: string, target: ChatTarget, limit: number, offset: number): WatchListItem[];
   listWatchRecords(botUid?: string): WatchRecord[];
+  listWatchFailureNotices(botUid: string, limit: number, afterId?: string): WatchRecord[];
+  isCurrentWatchFailureNotice(botUid: string, target: ChatTarget, watchId: string): boolean;
   listActiveWatchRecords(botUid?: string): WatchRecord[];
   listWatchProcessRecords(botUid?: string): WatchRecord[];
   markWatchUnknown(id: string, generation: number, reason: string, now: number): boolean;
@@ -111,6 +113,8 @@ export interface WatchCoordinatorOptions {
   judge: WatchJudge | undefined;
   permitted: (target: ChatTarget) => boolean;
   deliver: (record: WatchRecord, text: string) => Promise<string | null>;
+  /** Resolves once durably enqueued as `watch-failed:<id>`; outbox delivery is independent. */
+  notifyFailure: (record: WatchRecord, text: string) => Promise<void>;
   acquireUse: (record: WatchRecord) => Promise<(() => void) | undefined>;
   now?: () => number;
 }

@@ -43,7 +43,6 @@ async function sleep(ms: number): Promise<void> {
   await promise;
 }
 
-
 export interface FixtureConnectPacket {
   version: number;
   deviceFlag: number;
@@ -195,11 +194,32 @@ export interface FixtureTranscriptionRequest {
   body: Buffer;
 }
 
+export interface FixtureRegistrationBarrier {
+  readonly entered: Promise<void>;
+  wait(): Promise<void>;
+  release(): void;
+}
+
+export function createFixtureRegistrationBarrier(): FixtureRegistrationBarrier {
+  const entered = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<void>();
+  return {
+    entered: entered.promise,
+    wait: async () => {
+      entered.resolve();
+      await released.promise;
+    },
+    release: () => released.resolve(),
+  };
+}
+
 export interface OctoProtocolFixtureOptions {
   /** HTTP response statuses for successive register calls. */
   registerStatuses?: number[];
   /** One status used when registerStatuses is exhausted. */
   registerStatus?: number;
+  /** Hold registration responses until the test explicitly releases them. */
+  registrationBarrier?: FixtureRegistrationBarrier;
   /** Tokens issued by successive successful registrations. */
   registrationTokens?: string[];
   /** CONNACK reason codes for successive WebSocket connections. */
@@ -1003,6 +1023,7 @@ export class OctoProtocolFixture {
     if (request.method === "POST" && url.pathname === "/v1/bot/register") {
       this.registerRequests.push({ path: `${url.pathname}${url.search}`, authorization, body: parsedBody });
       this.registerCount += 1;
+      await this.options.registrationBarrier?.wait();
       const status = authorization === `Bearer ${BOT_TOKEN}`
         ? this.options.registerStatuses?.[this.registerCount - 1]
           ?? this.options.registerStatus

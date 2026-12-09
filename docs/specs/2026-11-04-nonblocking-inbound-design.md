@@ -190,6 +190,8 @@ interface InboundReceipt {
 
 `accepted/preparing` 尚不允许非幂等原生动作。进入 native RPC、远端创建、Git 写进程等既有副作用边界前，先持久 `dispatch-intent`，并按具体领域协议建立 ledger/消费身份。状态不明时不重跑原始命令。
 
+已 ACK 但尚未交接的后台处理异常必须收敛：只有持久状态能证明未发生副作用时才恢复原操作或交付可操作的稳定失败回执；派发或结果不明时保留原操作身份，告知用户核对，不自动重放。
+
 ### 5.2 媒体与 ACK 的可恢复条件
 
 不假设附件 URL 的有效期，也不增加刷新 URL 的推测路径。凡既有物化流程需要下载、转写或历史媒体关联，均在后台完成正文准备；本地文件确认落盘、`prepared_text/spool_paths_json` 与 `ack_ready=true` 提交后才允许 ACK。等待下载不会挡住其他接收或控制输入。

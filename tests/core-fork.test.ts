@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { mkdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
-import type { ChatTarget, PromptContext } from "../src/contracts.ts";
-import type { ThreadForkRecord } from "../src/store/store-records.ts";
-import { createCoreHarness, closeCoreHarness, readText, waitForStatus, submitAndWaitForIngressHandoff, waitForIngressJob, type CoreHarness } from "./fixtures/core-fakes.ts";
+import type { InboundMessage, ChatTarget, PromptContext } from "../src/contracts.ts";
+import type { QuestionRecord, ThreadForkRecord } from "../src/store/store-records.ts";
+import { createCoreHarness, closeCoreHarness, readText, waitForStatus, submitAndWaitForIngressHandoff, waitForIngressJob, type CoreHarness, type FakePrompt } from "./fixtures/core-fakes.ts";
 import {
   FORK_DM,
   FORK_GROUP,
@@ -21,6 +21,8 @@ const sourceThread: ChatTarget & { channelType: 5 } = {
   channelId: `${FORK_GROUP.channelId}____source-topic`,
   channelType: 5,
 };
+const FORK_RECONCILE_WAIT_TIMEOUT_MS = 10_000;
+
 
 const textFor = (harness: CoreHarness, target: ChatTarget): string[] =>
   harness.transport.sent
@@ -32,7 +34,8 @@ async function waitForForkRecord(
   harness: CoreHarness,
   predicate: (record: ThreadForkRecord) => boolean,
 ): Promise<ThreadForkRecord> {
-  for (let attempt = 0; attempt < 10_000; attempt += 1) {
+  const deadline = performance.now() + FORK_RECONCILE_WAIT_TIMEOUT_MS;
+  while (performance.now() < deadline) {
     const record = await withStore(harness, store =>
       store.listThreadForks(harness.bot.uid).find(predicate));
     if (record !== undefined) return record;
@@ -44,7 +47,8 @@ async function waitForForkRecord(
 }
 
 async function waitForSentOutbox(harness: CoreHarness, id: string) {
-  for (let attempt = 0; attempt < 10_000; attempt += 1) {
+  const deadline = performance.now() + FORK_RECONCILE_WAIT_TIMEOUT_MS;
+  while (performance.now() < deadline) {
     const receipt = await withStore(harness, store => store.getOutbox(id));
     if (receipt?.state === "sent") return receipt;
     const turn = Promise.withResolvers<void>();
@@ -54,9 +58,365 @@ async function waitForSentOutbox(harness: CoreHarness, id: string) {
   throw new Error(`outbox receipt ${id} was not sent`);
 }
 
+async function waitForTaskIdForMessage(harness: CoreHarness, message: InboundMessage): Promise<string> {
+  const job = await waitForIngressJob(harness, message, {
+    predicate: candidate => candidate.consumerKind === "task" && candidate.consumerId !== null,
+    description: `task handoff for ${message.messageId}`,
+    timeoutMs: FORK_RECONCILE_WAIT_TIMEOUT_MS,
+  });
+  if (job.consumerKind !== "task" || job.consumerId === null) {
+    throw new Error(`inbound ${message.messageId} did not hand off to its task`);
+  }
+  return job.consumerId;
+}
+
+async function waitForTaskCompletion(harness: CoreHarness, taskId: string): Promise<void> {
+  const deadline = performance.now() + FORK_RECONCILE_WAIT_TIMEOUT_MS;
+  while (performance.now() < deadline) {
+    const task = await withStore(harness, store => store.getTask(taskId));
+    if (task?.state === "completed") return;
+    if (task?.state === "failed" || task?.state === "cancelled" || task?.state === "interrupted") {
+      throw new Error(`task ${taskId} ended as ${task.state}: ${task.errorText ?? "no error detail"}`);
+    }
+    const turn = Promise.withResolvers<void>();
+    setImmediate(turn.resolve);
+    await turn.promise;
+  }
+  throw new Error(`task ${taskId} did not complete`);
+}
+
+async function waitForTaskQuestion(
+  harness: CoreHarness,
+  taskId: string,
+  predicate: (question: QuestionRecord) => boolean = question => question.state === "pending",
+): Promise<QuestionRecord> {
+  const deadline = performance.now() + FORK_RECONCILE_WAIT_TIMEOUT_MS;
+  while (performance.now() < deadline) {
+    const question = await withStore(harness, store => store.listTaskQuestions(taskId).find(predicate));
+    if (question !== undefined && question.state !== "pending") return question;
+    if (question?.state === "pending") {
+      const cardWasSent = question.cardMessageId !== null
+        && harness.transport.sentCards.some(card =>
+          card.messageId === question.cardMessageId
+          && card.target.channelType === question.channelType
+          && card.target.channelId === question.channelId);
+      const payload = JSON.parse(question.payload) as { textOutboxIds?: unknown };
+      const textOutboxIds = Array.isArray(payload.textOutboxIds)
+        && payload.textOutboxIds.length > 0
+        && payload.textOutboxIds.every((id): id is string => typeof id === "string")
+        ? payload.textOutboxIds
+        : null;
+      const textWasSent = textOutboxIds !== null && await withStore(harness, store =>
+        textOutboxIds.every(id => {
+          const receipt = store.getOutbox(id);
+          return receipt?.state === "sent"
+            && receipt.botUid === question.botUid
+            && receipt.taskId === taskId
+            && receipt.channelType === question.channelType
+            && receipt.channelId === question.channelId;
+        }));
+      if (cardWasSent || textWasSent) return question;
+    }
+    const turn = Promise.withResolvers<void>();
+    setImmediate(turn.resolve);
+    await turn.promise;
+  }
+  throw new Error(`task ${taskId} did not reach a delivered ask-question state`);
+}
+
+async function submitAndWaitForExactQuestionAnswer(
+  harness: CoreHarness,
+  message: InboundMessage,
+  taskId: string,
+  question: QuestionRecord,
+) {
+  const submission = harness.service.submitInbound(message);
+  const consumerPrefix = `questions:${JSON.stringify([question.id])}:`;
+  await waitForIngressJob(harness, message, {
+    predicate: job =>
+      job.state === "handed-off"
+      && job.consumerKind === "ask"
+      && job.consumerId?.startsWith(consumerPrefix) === true,
+    description: `consumption of exact ask question ${question.id}`,
+    timeoutMs: FORK_RECONCILE_WAIT_TIMEOUT_MS,
+  });
+  const answered = await waitForTaskQuestion(
+    harness,
+    taskId,
+    candidate => candidate.id === question.id && candidate.state === "answered",
+  );
+  await submission;
+  return answered;
+}
+
+function ownerAnswer(
+  harness: CoreHarness,
+  messageId: string,
+  answer: string,
+): InboundMessage {
+  return ownerMessage(harness, FORK_GROUP, messageId, answer);
+}
+
 function toolsOf(context: PromptContext | undefined) {
   return context?.tools ?? [];
 }
+
+async function createUnknownForkHarness(prompt: FakePrompt): Promise<{
+  readonly harness: CoreHarness;
+  readonly transport: ForkTestTransport;
+  readonly original: ThreadForkRecord;
+}> {
+  const transport = new ForkTestTransport();
+  transport.afterCreateFailure = new Error("server committed but the response was lost");
+  const harness = await createCoreHarness({
+    transport,
+    workers: new ForkTestWorkerFactory(prompt),
+    allowedGroupIds: [FORK_GROUP.channelId],
+  });
+  const sourceMessage = ownerMessage(
+    harness,
+    FORK_GROUP,
+    "fork-reconcile-source",
+    "prepare a source session for fork reconciliation",
+  );
+  await harness.service.submitInbound(sourceMessage);
+  const sourceTaskId = await waitForTaskIdForMessage(harness, sourceMessage);
+  await waitForTaskCompletion(harness, sourceTaskId);
+
+  const forkMessage = ownerMessage(harness, FORK_GROUP, "fork-reconcile-unknown", "/fork incident review");
+  await harness.service.submitInbound(forkMessage);
+  const forkJob = await waitForIngressJob(harness, forkMessage, {
+    predicate: job => job.state === "handed-off" && job.consumerKind === "operation",
+    description: `fork operation handoff for ${forkMessage.messageId}`,
+    timeoutMs: FORK_RECONCILE_WAIT_TIMEOUT_MS,
+  });
+  const original = await waitForForkRecord(
+    harness,
+    record => record.phase === "creating" && record.thread === null,
+  );
+  await waitForSentOutbox(harness, `ingress:${forkJob.id}:receipt:0`);
+  return { harness, transport, original };
+}
+// fork reconciliation owner-approval regressions
+
+test("thread-fork-reconcile does not accept a duplicate-risk answer from a non-owner", async () => {
+  const actionText = "preview duplicate fork risk";
+  let harness: CoreHarness | undefined;
+  let transport: ForkTestTransport | undefined;
+  let original: ThreadForkRecord | undefined;
+  let preview: { state?: string; plan_id?: string } | undefined;
+  let execution: { state?: string } | undefined;
+  const prompt: FakePrompt = async ({ promptContext, text }) => {
+    if (!text.includes(actionText)) return;
+    const management = toolsOf(promptContext).find(({ name }) => name === "octo_management");
+    if (!management || !transport || !original) throw new Error("fork reconciliation fixture is incomplete");
+    const signal = new AbortController().signal;
+    const base = { action: "thread-fork-reconcile", operation_id: original.id };
+    preview = JSON.parse(await management.execute({ ...base, mode: "preview" }, signal));
+    execution = JSON.parse(await management.execute({
+      ...base,
+      mode: "execute",
+      plan_id: preview!.plan_id,
+    }, signal));
+  };
+
+  try {
+    const prepared = await createUnknownForkHarness(prompt);
+    harness = prepared.harness;
+    transport = prepared.transport;
+    original = prepared.original;
+    const actionMessage = ownerMessage(harness, FORK_GROUP, "fork-reconcile-non-owner", actionText);
+    const task = harness.service.submitInbound(actionMessage);
+    const taskId = await waitForTaskIdForMessage(harness, actionMessage);
+    const question = await waitForTaskQuestion(harness, taskId);
+    const memberAnswer = {
+      ...ownerMessage(harness, FORK_GROUP, "fork-reconcile-member-answer", "1"),
+      senderId: "member-2",
+    };
+    const answered = await submitAndWaitForExactQuestionAnswer(harness, memberAnswer, taskId, question);
+    expect(answered).toMatchObject({ answeredBy: "member-2", answer: "1" });
+    await task;
+    await waitForTaskCompletion(harness, taskId);
+
+    expect(preview).toMatchObject({ state: "previewed" });
+    expect(execution).toMatchObject({ state: "blocked" });
+    expect(transport.createAttempts).toBe(1);
+    expect(await withStore(harness, store => store.getThreadFork(harness!.bot.uid, original!.id)))
+      .toMatchObject({ phase: "creating", thread: null });
+  } finally {
+    if (harness) await closeCoreHarness(harness);
+  }
+}, 120_000);
+
+test("thread-fork-reconcile uses one owner-approved new operation and rejects replay of its stale snapshot", async () => {
+  const actionText = "preview owner-approved duplicate fork";
+  let harness: CoreHarness | undefined;
+  let transport: ForkTestTransport | undefined;
+  let original: ThreadForkRecord | undefined;
+  let preview: { state?: string; plan_id?: string } | undefined;
+  let executions: Array<{ state?: string; new_operation_id?: string }> = [];
+  let replay: { state?: string } | undefined;
+  const prompt: FakePrompt = async ({ promptContext, text }) => {
+    if (!text.includes(actionText)) return;
+    const management = toolsOf(promptContext).find(({ name }) => name === "octo_management");
+    if (!management || !original) throw new Error("fork reconciliation tool or operation identity missing");
+    const signal = new AbortController().signal;
+    const base = { action: "thread-fork-reconcile", operation_id: original.id };
+    preview = JSON.parse(await management.execute({ ...base, mode: "preview" }, signal));
+    const executeArgs = { ...base, mode: "execute", plan_id: preview!.plan_id };
+    executions = await Promise.all([
+      management.execute(executeArgs, signal).then(JSON.parse),
+      management.execute(executeArgs, signal).then(JSON.parse),
+    ]);
+    replay = JSON.parse(await management.execute(executeArgs, signal));
+  };
+
+  try {
+    const prepared = await createUnknownForkHarness(prompt);
+    harness = prepared.harness;
+    transport = prepared.transport;
+    original = prepared.original;
+    transport.holdCreateThread = true;
+    const actionMessage = ownerMessage(harness, FORK_GROUP, "fork-reconcile-owner", actionText);
+    const task = harness.service.submitInbound(actionMessage);
+    const taskId = await waitForTaskIdForMessage(harness, actionMessage);
+    const question = await waitForTaskQuestion(harness, taskId);
+    const answered = await submitAndWaitForExactQuestionAnswer(
+      harness,
+      ownerAnswer(harness, "fork-reconcile-owner-answer", "1"),
+      taskId,
+      question,
+    );
+    expect(answered).toMatchObject({ answeredBy: "owner-1", answer: "1" });
+    await waitForForkBoundary(transport.createThreadStarted.promise, "owner-approved new fork create");
+    expect(transport.createAttempts).toBe(2);
+    transport.releaseCreateThread.resolve();
+    await task;
+    await waitForTaskCompletion(harness, taskId);
+
+    expect(preview).toMatchObject({ state: "owner-approved" });
+    expect(executions).toHaveLength(2);
+    expect(executions.some(result => result.state === "new-fork-operation")).toBe(true);
+    const records = await withStore(harness, store => store.listThreadForks(harness!.bot.uid));
+    const newRecord = records.find(record => record.id !== original!.id);
+    expect(newRecord).toBeDefined();
+    expect(newRecord?.id).not.toBe(original.id);
+    expect(newRecord?.phase).toBe("ready");
+    expect(replay).toMatchObject({ state: "stale" });
+    expect(transport.createAttempts).toBe(2);
+    expect(await withStore(harness, store => store.getThreadFork(harness!.bot.uid, original!.id)))
+      .toMatchObject({ phase: "creating", thread: null });
+  } finally {
+    if (transport) transport.releaseCreateThread.resolve();
+    if (harness) await closeCoreHarness(harness);
+  }
+}, 120_000);
+
+test("thread-fork-reconcile requires a fresh preview when the remote candidate list changes", async () => {
+  const actionText = "preview then change fork candidates";
+  let harness: CoreHarness | undefined;
+  let transport: ForkTestTransport | undefined;
+  let original: ThreadForkRecord | undefined;
+  let execution: { state?: string } | undefined;
+  const prompt: FakePrompt = async ({ promptContext, text }) => {
+    if (!text.includes(actionText)) return;
+    const management = toolsOf(promptContext).find(({ name }) => name === "octo_management");
+    if (!management || !transport || !original) throw new Error("fork reconciliation fixture is incomplete");
+    const signal = new AbortController().signal;
+    const base = { action: "thread-fork-reconcile", operation_id: original.id };
+    const preview = JSON.parse(await management.execute({ ...base, mode: "preview" }, signal)) as { plan_id: string };
+    const candidates = await transport.listThreads(FORK_GROUP.channelId);
+    transport.setThreads(FORK_GROUP.channelId, [
+      ...candidates,
+      threadSummary(FORK_GROUP.channelId, "late-same-name-candidate", original.name),
+    ]);
+    execution = JSON.parse(await management.execute({
+      ...base,
+      mode: "execute",
+      plan_id: preview.plan_id,
+    }, signal));
+  };
+
+  try {
+    const prepared = await createUnknownForkHarness(prompt);
+    harness = prepared.harness;
+    transport = prepared.transport;
+    original = prepared.original;
+    const actionMessage = ownerMessage(harness, FORK_GROUP, "fork-reconcile-stale-candidates", actionText);
+    const task = harness.service.submitInbound(actionMessage);
+    const taskId = await waitForTaskIdForMessage(harness, actionMessage);
+    const question = await waitForTaskQuestion(harness, taskId);
+    const answered = await submitAndWaitForExactQuestionAnswer(
+      harness,
+      ownerAnswer(harness, "fork-reconcile-stale-candidate-owner", "1"),
+      taskId,
+      question,
+    );
+    expect(answered).toMatchObject({ answeredBy: "owner-1", answer: "1" });
+    await task;
+    await waitForTaskCompletion(harness, taskId);
+
+    expect(execution).toMatchObject({ state: "stale" });
+    expect(transport.createAttempts).toBe(1);
+    expect(await withStore(harness, store => store.getThreadFork(harness!.bot.uid, original!.id)))
+      .toMatchObject({ phase: "creating", thread: null });
+  } finally {
+    if (harness) await closeCoreHarness(harness);
+  }
+}, 120_000);
+
+test("thread-fork-reconcile rejects approval when the original operation changes after preview", async () => {
+  const actionText = "preview then change original fork operation";
+  let harness: CoreHarness | undefined;
+  let transport: ForkTestTransport | undefined;
+  let original: ThreadForkRecord | undefined;
+  let execution: { state?: string } | undefined;
+  const prompt: FakePrompt = async ({ promptContext, text }) => {
+    if (!text.includes(actionText)) return;
+    const management = toolsOf(promptContext).find(({ name }) => name === "octo_management");
+    if (!management || !harness || !original) throw new Error("fork reconciliation fixture is incomplete");
+    const signal = new AbortController().signal;
+    const base = { action: "thread-fork-reconcile", operation_id: original.id };
+    const preview = JSON.parse(await management.execute({ ...base, mode: "preview" }, signal)) as { plan_id: string };
+    await withStore(harness, store => store.saveThreadFork({
+      ...original!,
+      phase: "failed",
+      error: "operation changed after preview",
+    }));
+    execution = JSON.parse(await management.execute({
+      ...base,
+      mode: "execute",
+      plan_id: preview.plan_id,
+    }, signal));
+  };
+
+  try {
+    const prepared = await createUnknownForkHarness(prompt);
+    harness = prepared.harness;
+    transport = prepared.transport;
+    original = prepared.original;
+    const actionMessage = ownerMessage(harness, FORK_GROUP, "fork-reconcile-original-change", actionText);
+    const task = harness.service.submitInbound(actionMessage);
+    const taskId = await waitForTaskIdForMessage(harness, actionMessage);
+    const question = await waitForTaskQuestion(harness, taskId);
+    const answered = await submitAndWaitForExactQuestionAnswer(
+      harness,
+      ownerAnswer(harness, "fork-reconcile-original-owner", "1"),
+      taskId,
+      question,
+    );
+    expect(answered).toMatchObject({ answeredBy: "owner-1", answer: "1" });
+    await task;
+    await waitForTaskCompletion(harness, taskId);
+
+    expect(execution).toMatchObject({ state: "blocked" });
+    expect(transport.createAttempts).toBe(1);
+    expect(await withStore(harness, store => store.getThreadFork(harness!.bot.uid, original!.id)))
+      .toMatchObject({ phase: "failed", error: "operation changed after preview", thread: null });
+  } finally {
+    if (harness) await closeCoreHarness(harness);
+  }
+}, 120_000);
 
 test("/fork snapshots a held source immediately, then the new thread resumes without replaying the command", async () => {
   const sourceStarted = gate();
@@ -521,6 +881,66 @@ test("an unknown Loop allocation with a preparing workspace intent does not bloc
   }
 });
 
+
+test("thread-fork-reconcile keeps an unknown result unknown when the server lists a same-name child", async () => {
+  let harness: CoreHarness | undefined;
+  let transport: ForkTestTransport | undefined;
+  let originalOperationId: string | undefined;
+  let reconciliation: string | undefined;
+
+  try {
+    const prepared = await createUnknownForkHarness(async ({ promptContext, text }) => {
+      if (!text.includes("inspect the unknown fork result")) return;
+      const management = toolsOf(promptContext).find(({ name }) => name === "octo_management");
+      if (!management || originalOperationId === undefined) throw new Error("fork reconciliation tool or operation identity missing");
+      reconciliation = await management.execute({
+        action: "thread-fork-reconcile",
+        mode: "verify",
+        operation_id: originalOperationId,
+      }, new AbortController().signal);
+    });
+    harness = prepared.harness;
+    transport = prepared.transport;
+    const original = prepared.original;
+    originalOperationId = original.id;
+    expect(transport.createAttempts).toBe(1);
+    expect((await transport.listThreads(FORK_GROUP.channelId)).filter(thread => thread.name === original.name))
+      .toHaveLength(1);
+
+    const inspectMessage = ownerMessage(
+      harness,
+      FORK_GROUP,
+      "fork-reconcile-inspect",
+      "inspect the unknown fork result",
+    );
+    await harness.service.submitInbound(inspectMessage);
+    const inspectTaskId = await waitForTaskIdForMessage(harness, inspectMessage);
+    await waitForTaskCompletion(harness, inspectTaskId);
+
+    expect(reconciliation).toBeDefined();
+    const result = JSON.parse(reconciliation!) as {
+      mode: string;
+      operation_id: string;
+      state: string;
+      exact_operation_target: unknown;
+      same_name_candidates: Array<{ channelId: string; name: string }>;
+    };
+    expect(result).toMatchObject({
+      mode: "verify",
+      operation_id: original.id,
+      state: "unknown",
+      exact_operation_target: null,
+    });
+    expect(result.same_name_candidates).toHaveLength(1);
+    expect(result.same_name_candidates[0]).toMatchObject({ name: original.name });
+    expect(result.same_name_candidates[0]?.channelId).not.toBe(original.id);
+    expect(transport.createAttempts).toBe(1);
+    const stored = await withStore(harness, store => store.getThreadFork(harness!.bot.uid, original.id));
+    expect(stored).toMatchObject({ phase: "creating", thread: null });
+  } finally {
+    if (harness) await closeCoreHarness(harness);
+  }
+}, 120_000);
 
 test("a detached fork tool releases a deferred restart after its source turn has already settled", async () => {
   const forkCallStarted = gate();

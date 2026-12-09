@@ -588,6 +588,12 @@ export interface CommitWorkerOptions {
    * throwing consumer must not affect pipe draining, the CLI exit code, or the real Git result.
    */
   onProgress?: (event: Extract<ExecutionEvent, { type: "commit_progress" }>) => void;
+  /**
+   * Durable marker written immediately before the native CLI execution gate is opened. If it
+   * cannot be persisted, the gate must remain closed; once written, restart recovery treats the
+   * outcome conservatively as unknown.
+   */
+  onExecutionGateOpen?: () => void;
 }
 
 /** One managed native `omp commit` operation, kept separate from the chat's RPC session. */
@@ -1189,6 +1195,27 @@ export interface ChannelCommandHandler {
   handle(context: ChannelCommandContext): Promise<void> | void;
 }
 
+/** Strict UID lock acquired while the shared cross-process registration gate is held. */
+export interface BotRegistrationLock {
+  release(): Promise<void>;
+}
+
+/** Registration identity and gate passed from the CLI to CoreService. */
+export interface BotRegistrationGuard {
+  /** UID bound to this token and API source by a prior real registration response. */
+  readonly trustedBotUid: string | undefined;
+  /** Prelock a trusted UID, or prove that no Bot lock exists before an unknown-identity bootstrap. */
+  prepareRegistration(): Promise<BotRegistrationLock | undefined>;
+  /** Must be called immediately before initialize; an error after this point is an unknown outcome. */
+  beginRegistration(): void;
+  /** Strictly acquire the returned UID; trusted UID mismatch is refused without touching its lock. */
+  acquireBotLock(botUid: string): Promise<BotRegistrationLock>;
+  /** Atomically persists only a UID returned by the current registration call. */
+  rememberBotUid(botUid: string): Promise<void>;
+  /** Releases the gate only before registration starts or after lock and binding are durable. */
+  releaseGate(): Promise<void>;
+}
+
 export interface ChannelServiceOptions {
   config: CoreServiceConfig;
   transport: ChannelTransport;
@@ -1201,8 +1228,10 @@ export interface ChannelServiceOptions {
     cancelTimeoutMs?: number;
   };
   loopWebOrigin?: string;
-  /** Bot lock held by state migration and transferred to CoreService for this start. */
+  /** Legacy state-migration lock, released on shutdown; never authorizes Bot registration. */
   migrationLock?: { botUid: string; lock: LockHandle };
+  /** Required before startup transport initialization; state UIDs and migration locks are not identity proof. */
+  botRegistration?: BotRegistrationGuard;
   commandHandlers?: readonly ChannelCommandHandler[];
   /** HTTP seam for the explicitly configured reference decision provider. */
   decisionsFetch?: DecisionFetch;
@@ -1270,6 +1299,8 @@ export interface ThreadWorkspaceRequest {
   base?: string;
   /** Synchronize only a thread-created workspace from its source branch's fetched upstream. */
   sync?: boolean;
+  /** Durable identity for a workspace-add create receipt; omitted for ordinary thread creation. */
+  operationId?: string;
   /** Persist planned ownership before the worktree creation command can have side effects. */
   onPlanned?: (workspace: { cwd: string; branch: string; repo: string }) => void;
   /** Durable process ownership for a create whose result may survive cancellation or restart. */

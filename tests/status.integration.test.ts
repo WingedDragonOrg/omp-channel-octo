@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { cliEnvironment, observeCli, type ObservedCli } from "./fixtures/cli-process.ts";
+import { join } from "node:path";
+import { cliEnvironment, observeCli, sourceCliCommand, type ObservedCli } from "./fixtures/cli-process.ts";
 import {
   createOctoProtocolFixture,
   type FixtureCardProfile,
@@ -84,7 +84,7 @@ async function runStatusWithProfile(elements: string[], cardVersion = "1.5"): Pr
     }), { encoding: "utf8", mode: 0o600 });
 
     const spawned = Bun.spawn(
-      [process.execPath, resolve(import.meta.dir, "../src/cli.ts"), "run", "--config", configPath],
+      sourceCliCommand(root, ["run", "--config", configPath]),
       {
         stdout: "pipe",
         stderr: "pipe",

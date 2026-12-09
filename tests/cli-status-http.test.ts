@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { cliEnvironment } from "./fixtures/cli-process.ts";
+import { cliEnvironment, sourceCliCommand } from "./fixtures/cli-process.ts";
 import {
   createOctoProtocolFixture,
   waitForFixture,
@@ -56,7 +56,7 @@ async function startCliRun(
   await chmod(configPath, 0o600);
 
   const child = Bun.spawn(
-    [process.execPath, resolve(import.meta.dir, "../src/cli.ts"), "run", "--config", configPath],
+    sourceCliCommand(home, ["run", "--config", configPath]),
     {
       cwd: CHECKOUT_ROOT,
       stdout: "pipe",

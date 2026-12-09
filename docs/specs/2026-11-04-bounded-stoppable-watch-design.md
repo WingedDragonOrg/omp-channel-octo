@@ -71,6 +71,8 @@ operator 在 `decisions` 中统一配置 `typesafe-systemone|openai-decisions`�
 
 每轮最多一次 provider 请求，总预算 3 秒，响应体最多 64 KiB，禁止 HTTP redirect，SDK retry=0、日志关闭、压缩关闭。失败、超时、拒绝、畸形/缺答/重复答案与证据不足有不同结果。失败只在下一个正常周期再检查，不立即重发；每次尝试都消耗预算，无法确认上游接受也不退还。连续三轮采集/判定失败终止 failed；正常有效判定（含证据不足）重置失败计数。
 
+连续三次失败终止后，向该 watch 的归属聊天持久排入一次有界提示，不创建任务、不回答待答问题；服务重启后补投未入队的提示。入队与发送前重新核验 watch、聊天权限和删除状态，失效时不投递；普通 outbox 负责有界重试。
+
 ### Operator 启用
 
 启用 `decisions` 后即可使用 watch，省略 `watch` 块时跟随 Decisions。例如：

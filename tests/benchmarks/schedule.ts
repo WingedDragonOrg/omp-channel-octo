@@ -1,3 +1,4 @@
+import { sourceCliCommand } from "../fixtures/cli-process.ts";
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
@@ -371,7 +372,7 @@ async function exit(child: Bun.Subprocess): Promise<number> {
 }
 
 async function launch(): Promise<Bun.Subprocess> {
-  const child = Bun.spawn([process.execPath, join(checkout, "src/cli.ts"), "run", "--config", configPath], {
+  const child = Bun.spawn(sourceCliCommand(root, ["run", "--config", configPath]), {
     cwd: root,
     env: {
       HOME: root,

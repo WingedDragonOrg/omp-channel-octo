@@ -10,6 +10,7 @@ import { createWorktreePort } from "../src/workspace/worktree.ts";
 import { FakeWorkerFactory, inbound } from "./fixtures/core-fakes.ts";
 import { waitForStatus } from "./fixtures/core-fakes.ts";
 import { createOctoProtocolFixture } from "./fixtures/octo-protocol-server.ts";
+import { createTestRegistrationGuard } from "./fixtures/test-registration-guard.ts";
 
 async function git(cwd: string, ...args: string[]): Promise<string> {
   const child = Bun.spawn(["git", "-C", cwd, ...args], {
@@ -48,6 +49,7 @@ test("thread-delete uses the local Octo transport and recorded real Git worktree
     config: { ownerId: fixture.ownerUid, allowedGroupIds: ["delete-group"], stateDir, homeDir: root },
     transport,
     workerFactory: workers,
+    botRegistration: createTestRegistrationGuard(),
     worktrees: createWorktreePort({ command: "/no/omp", worktrunkCandidates: [] }),
   });
   let store: ChannelStore | undefined;
@@ -126,7 +128,7 @@ test("lost HTTP delete receipt survives restart without blocking an unrelated se
   });
   const config = { ownerId: fixture.ownerUid, allowedGroupIds: ["delete-group", "independent"], stateDir, homeDir: root };
   const worktrees = createWorktreePort({ command: "/no/omp", worktrunkCandidates: [] });
-  const first = await createChannelService({ config, transport, workerFactory: firstWorkers, worktrees });
+  const first = await createChannelService({ config, transport, workerFactory: firstWorkers, worktrees, botRegistration: createTestRegistrationGuard() });
   let second: typeof first | undefined;
   let store: ChannelStore | undefined;
   try {
@@ -181,7 +183,7 @@ test("lost HTTP delete receipt survives restart without blocking an unrelated se
       }
     });
     const resumedWire = createOctoTransport({ apiUrl: fixture.apiUrl, botToken: fixture.botToken });
-    second = await createChannelService({ config, transport: resumedWire, workerFactory: secondWorkers, worktrees });
+    second = await createChannelService({ config, transport: resumedWire, workerFactory: secondWorkers, worktrees, botRegistration: createTestRegistrationGuard() });
     await second.start();
     const independentGroup = { channelType: 2 as const, channelId: "independent" };
     await second.submitInbound(inbound({ ...independentGroup, senderId: fixture.ownerUid, messageId: "lost-2",

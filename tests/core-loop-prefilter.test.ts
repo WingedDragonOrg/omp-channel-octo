@@ -757,6 +757,7 @@ test("an assignment change during asynchronous target validation blocks acceptan
       deliver: durableStoreDelivery(store, root, deliveryStats),
       isStopping: () => false,
       notifyFault: async () => {},
+      notifyScanFault: async () => {},
     });
     store.setOwnerId(BOT_UID, OWNER_UID);
     try {
@@ -820,6 +821,7 @@ test("a route added during main-baseline validation blocks acceptance and is dur
       deliver: durableStoreDelivery(store, root, deliveryStats),
       isStopping: () => false,
       notifyFault: async () => {},
+      notifyScanFault: async () => {},
     });
     store.setOwnerId(BOT_UID, OWNER_UID);
     try {

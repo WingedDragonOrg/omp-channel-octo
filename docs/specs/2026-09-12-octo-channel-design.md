@@ -13,6 +13,9 @@
 包含个人单 Bot、单服务实例、文本指令与回复、执行状态、新建会话、指定目录、取消、会话恢复、消息去重和连接重建。支持私聊、指定群及 CommunityTopic 线程（channelType=5）内明确 @Bot 的指令；支持群/线程共享说明、线程默认继承父群工作目录、群/线程对话历史的增量上下文注入（详细设计见 `docs/specs/2026-09-16-group-history-context-design.md`）、线程隔离工作区的 Worktrunk 生命周期（详细设计见 `docs/specs/2026-09-17-thread-worktrunk-design.md`）、任务启动失败的分类报错与可观测性（详细设计见 `docs/specs/2026-09-17-task-startup-failure-design.md`）、常见入站消息类型的内容提取与附件接收（详细设计见 `docs/specs/2026-09-16-inbound-message-content-design.md`）、子区级回传监听（`listen=off|merge|task`，详细设计见 `docs/specs/2026-09-17-thread-completion-notify-design.md`）、出站文件和持久化问答、已开通群/子区内成员的消息驱动与 ask 卡片作答（命令仍仅 owner；详细设计见 `docs/specs/2026-09-17-group-member-participation-design.md`）、子区归档与合并后自动归档（详细设计见 `docs/specs/2026-09-17-thread-archive-design.md`）。
 
 包含已创建子区的受管项目追加：shared 工作区追加 worktree；单项目工作区转换为 shared 时保留原项目路径、分支和会话。持久归属、原生会话迁移、操作恢复及清理契约见 `docs/specs/2026-11-10-thread-workspace-expansion-design.md`。
+
+工作区追加结果未知时，`thread-workspace-reconcile` 按 operation ID 核查受管进程、路径、仓库、分支、操作回执和 session；已证明的结果按原身份恢复。无法证明时保留未知，不猜认或盲删；符合安全条件的终结处置须由持久 owner 明确确认，并只解除该操作自身的阻塞。
+
 子区创建前按项目同步当前分支 upstream、在新 worktree 整合并对明确失败回退和通知；显式 base 保持指定起点。同步范围、源工作区保护及故障契约见 `docs/specs/2026-11-20-thread-worktree-sync-design.md`。
 
 包含发给当前 owner 私聊的服务启动就绪与正常停机通知：覆盖 Super、`oco` 和聊天命令最终触发的同一服务生命周期，按事件做有界发送，不承担异常离线监控。
@@ -81,7 +84,7 @@ OctoBuddy 增强器提供当前聊天会话的只读 Agent Hub，展示 agent �
 | 成员上下文 | 新任务与 steering 查询当前聊天成员；首次及语义变化时随对应用户输入持久保存 | 相同成员不重复，历史不移动，API 顺序不构成变化 |
 | Mention 投递 | 助手以 `@[uid:显示名]` 表达点名，宿主增量转换并在同一消息流式发送结构化 mention | 保持回复连贯、流式可见及真实 @提醒 |
 | CLI 能力入口 | 固定 system 提供业务能力摘要、当前 bot/聊天身份与 skills/schema 发现路径 | 普通回合、工具续调、原生 retry/恢复位置一致；CLI 真实就绪状态可变化 |
-| 入站内容 | 按已确认类型表提取文本；媒体附件下载到状态目录后以本机绝对路径交给 Agent；回复消息按同一张表读取客户端内联的被引用 payload（文本进引用块、媒体并入本条附件——被引用的是无正文媒体时以 `[引用 <发送者>]` 标题注明来源）；群/线程中受权消息本身无附件、无可用引用时，按「同一发送者、10 分钟窗口、唯一一条带附件消息」做「这个」关联取回（歧义/跨发送者/超窗一律不关联，详见 `2026-09-16-group-history-context-design.md`）；贴纸、系统与 CMD 等仍明确告知不支持 | 让常见消息真正可驱动 Agent，同时保持权限门、单一体积上限和可解释的拒绝行为 |
+| 入站内容 | 按已确认类型表提取文本；媒体附件下载到状态目录后以本机绝对路径交给 Agent；回复消息按同一张表读取客户端内联的被引用 payload（文本进引用块、媒体并入本条附件——被引用的是无正文媒体时以 `[引用 <发送者>]` 标题注明来源）；群/线程中受权的普通消息本身无附件、无可用引用时，按「同一发送者、10 分钟窗口、唯一一条带附件消息」做「这个」关联取回，已路由命令不关联旧附件（歧义/跨发送者/超窗一律不关联，详见 `2026-09-16-group-history-context-design.md`）；贴纸、系统与 CMD 等仍明确告知不支持 | 让常见消息真正可驱动 Agent，同时保持权限门、单一体积上限和可解释的拒绝行为 |
 | 群自助开通 | 允许列表 = 配置 `allowedGroupIds` ∪ 状态盘 `allowed_chats`；owner 在未开通群/子区 @Bot 时收到节流的开通确认卡，交互卡不可用时使用固定口令 `开通本群`（状态盘持久，配置文件同步追加） | owner 现场把 bot 拉进新群后无需改配置或重启；非 owner 与非 @Bot 的入站消息保持静默拒绝，开通动作只归 owner |
 
 ## 设计
@@ -91,6 +94,8 @@ OctoBuddy 增强器提供当前聊天会话的只读 Agent Hub，展示 agent �
 `CoreService` 负责入站、任务与服务生命周期的编排，通过明确的类型化端口调用职责模块。`inbound/history-coordinator.ts` 独占每个聊天的历史覆盖 buffer，负责有界回填及 ledger prepare/commit；权限门之前的记录和 prompt 结束后的提交时点由服务保持。`commands/model-controller.ts` 负责模型命令、聊天模型持久化及临时探测 worker 的完整生命周期，服务只提供活 worker、目录解析、出站投递和目录阻塞端口。模块不依赖 `CoreService` 实例，也不共享其可变状态集合。
 
 `inbound/ingress-coordinator.ts` 独占同步 receive 之后的投递登记、后台授权、短持久受理、`ordered`/`control` 入口及恢复。receive callback 只做有界内存登记并同步返回 `InboundReceipt { ackReady }`；`submitInbound` 只等待持久受理，不等待任务、模型、Git、回执发送或归档完成。`inbound/chat-authorization.ts` 独占权限判定、免@查询缓存、运行时开通及节流通知；`inbound/inbound-materializer.ts` 负责唯一的正文资源组装入口，持有每次下载预算和本次新建文件清单，统一处理失败回滚。完整权限门通过前不持久正文；已授权且需要媒体的输入在正文与 spool 可恢复落盘后才完成逐消息 `ackReady`。三者通过同一个服务 shutdown signal 取消在途 I/O，共用 `errors.ts` 的 `InboundShutdownError`；服务继续拥有领域业务编排与受管后台 operation。
+
+已 ACK 的入站工作若在交接前异常，按持久状态收敛到可操作回执；仅凭证据恢复确定未产生副作用的阶段，已确认结果按原身份补发，派发未知不自动重放。
 
 `cards/progress-cards.ts` 统一拥有进度卡的持久恢复与每任务轮次状态。服务将已归一化的 `ExecutionEvent` 交给每任务的 `TaskProgress`；研究帧自身可以开卡，其最近快照在同一任务滚卡时结转，新任务独立开始。队列 tail 仍登记到服务关停排空集合，子区归档前读取并等待当前 tail。`session/session-lifecycle.ts` 负责会话身份/cwd 校验、目录回退、`/new` 和原生 `/move`；它通过 `TaskScheduler` 取得聊天/会话租约，blocked 集合继续由服务单点拥有，源、目标目录仅检查未确认退出的 worker 阻塞。
 
@@ -102,6 +107,8 @@ OctoBuddy 增强器提供当前聊天会话的只读 Agent Hub，展示 agent �
 `commands/thread-commands.ts` 负责 `/thread` 的任务交接及 `/thread merge` 的宿主优先编排，命令去重仍在服务入口完成。命令与工具复用 `threads/thread-merge.ts` 的合并核心；只有真实 merge 执行失败生成稳定身份的修复输入。merge 由服务拥有的后台 operation 执行，不延长 receive callback 或 `ackReady`。`threads/thread-archive.ts` 独占待归档集合和停止唤醒信号；新授权入站可靠受理时持久递增线程归档代次并取消排定，重启恢复只恢复 lease 捕获代次仍有效的计划；归档等待指定成功回执 `sent`、进度卡 tail 与聊天 outbox 排空。卡片发送结果未知时禁止重发，且不把本地超时视为远端已排空。出站退避期间持续等待，不能以等待超时替代排空；保持瞬时归档失败重试与停止放弃契约。
 
 `/thread remove` 与 `thread-delete` 的持久资源清理由 `threads/thread-workspace-cleanup.ts` 独占，调用方显式选择分支策略。remove 的每个 worktree/branch 步骤复用 `workspace/worktrunk.ts` 的受管进程与 watchdog，并在 `host_merge_leases` 以 `operation_kind=thread-remove` 记录原完整资源组、步骤、进程身份及结果；旧行默认为 merge，两个结果命名空间独立。原进程确认退出而业务回执缺失时，按原操作及持久归属只读核对各项状态并补发部分回执：已持久步骤与当前观察分别报告，当前不存在不归因于本次删除。结果不足或冲突保持未知；恢复不重做 Git、不续删、不排定归档，独立新命令不受旧结果的资源门禁限制。
+
+已确认清理成功但回执或归档尚未完成的 remove 操作跨重启恢复原稳定回执及其捕获的归档代次，不重跑清理。较新授权输入已推进代次时不恢复旧归档。
 
 切换过分支的子区 worktree 仅在 `/thread remove --force` 下可按确认的授权处理登记分支和实际分支；须先持久化实际身份并保留其他 checkout、主及默认分支等保护，逐项报告本地清理与远端归档状态。详细失败、恢复及验收契约见 `2026-09-17-thread-worktrunk-design.md` 的「切换分支后的强制清理 SDD」。
 
@@ -186,6 +193,8 @@ launchctl bootout "gui/$(id -u)/com.omp.channel-octo"
 
 路由键为 Bot 身份、聊天类型和真实聊天 ID 的组合，不使用昵称。私聊（channelType=1）在已有持久 owner 时必须来自 owner；未配置且尚无持久 owner 时，仅支持的非空文本、`senderId` 与 `messageId` 非空且发送者非 Bot 的首条有效私聊可原子绑定 owner，并只确认不执行任务。传输层可能携带 `owner@bot` 形式的 raw channel ID，但归一后的 `channelId` 与 `senderId` 始终取真实发送者 UID，`owner@bot` 只属于传输层 ID。群（channelType=2）和 CommunityTopic 线程（channelType=5）要求允许列表命中的真实 channel ID 与结构化 mention 指向当前 Bot，且不会触发首次认领：owner 的消息按此放行；已开通聊天内的其他成员同样以「结构化 @Bot」为条件放行（成员不享有免@豁免），其余成员消息静默拒绝。群级免@只对 owner 生效：`GET /v1/bot/groups/{group_no}/mention_pref` 的 `effective` 由服务端把 bot owner 的免@意图与群级 `allow_no_mention` 开关 AND 后给出，为真时 owner 在该群及其线程的未 @Bot 消息照常放行——这是群设置本身授予的豁免，不是 channel 放宽权限。判定按群缓存 60 秒（线程用父群 ID），且只在 owner 消息没有 mention 时才发起查询；查询失败或响应不符合契约时保持「必须 @Bot」，并只做短暂负缓存，避免上游故障拖住入站处理。免@只解除 owner 消息的 mention 条件，允许列表、Bot 回声过滤与首次认领规则都不变。线程的允许关系继承父群：允许列表里有该线程的完整真实 channel ID，或父群 ID（`____` 之前的段）在允许列表里，都算命中，因此白名单群下新建的线程无需额外配置即可对话；不在允许列表的群及其线程仍一律拒绝。文本中的名字或 @ 字符串不能替代 mention 元数据。目录继承复用父群绑定的 cwd，允许关系继承只决定该线程能否发起任务，两者都不改变 owner 判定、共享说明隔离或线程自身的绑定。先验证，再处理所有命令和普通消息。Bot 自发消息、成员未 @Bot 的消息、未开通聊天里的消息与其他任务入口均不触发 Agent。
 
+已开通群或子区的 owner 未 @Bot 时，免@查询失败或响应不可解析仍不接受消息，并提示重新 @Bot 发送；明确不允许免@时保持静默。失败结果短暂缓存，同一群的并发查询共享结果；停机取消不提示。
+
 允许列表由两部分取并集：配置的 `allowedGroupIds`（操作者基线）与 owner 在运行中开通的聊天（状态盘 `allowed_chats` 表，跨重启保留）；两者的命中与线程继承规则完全一致。未开通群/子区默认静默拒绝（不落 `inbound`、不打日志、不回复）；唯一例外是 owner 在该聊天内 @Bot：发送一张开通确认卡，同一聊天 10 分钟窗口内只提示一次（节流在进程内，重启后可能再提示一次）。卡片说明开通后群成员可 @Bot 发起任务、命令仍仅限 owner，并指出只有 owner 可以确认；群显示「开通本群」，子区显示「开通本子区」。触发提示的原消息不执行；成功后提示「已开通，请重新 @Bot 发送任务」。
 
 确认卡使用 `octo/v2` 交互卡片和 Bot 事件队列，不创建 `ask` 问题或任务。每张卡的不可猜测 action ID 绑定当前 Bot、发送时的 owner、真实聊天类型和 ID、发送回执的 message ID；处理点击时核对这些绑定及当前持久 owner，只有当前 owner 在该卡所属聊天的点击能开通。其他成员的点击不生效、不消耗卡片，以有界提示说明「仅 Bot owner 可以开通」；无效、串聊天或不匹配的事件只确认并丢弃。授权先幂等写入 `allowed_chats`（`bot_uid`、`channel_type`、`channel_id`、`granted_by`、`granted_at`），再将 ID 追加进配置文件 `allowedGroupIds`（原子重写、保留原文件权限与其余字段）；写回失败只记日志并在结果中说明，不回滚授权。持久开通后才确认事件；重复投递和重复点击不能重复开通或创建任务。成功后将卡片改为已开通状态；改写失败时发送同样的文本结果，授权仍有效。
@@ -228,7 +237,7 @@ CLI 不提供结构化提交结果，退出码 0 也可能表示没有改动，�
 
 **调度与生命周期**：提交持有聊天、会话及 canonical Git worktree 的操作期写租约，直至受管进程确认退出；同一实际工作树已有写操作时明确报告忙碌。不同聊天的普通任务彼此仍可并行，提交不能与其操作工作树内其他聊天的写任务无保护并发。提交使用现有 worker 工厂、进程组、parent-death watchdog 与持久 worker ledger，不另建无人负责的后台进程。接纳与副作用开始意图先落盘；重启先确认旧进程退出，已发出的提交不重放、不通过普通会话续接再执行；结果不确定时明确提示核对 Git 状态。
 
-接纳将已认领的命令行在同一事务内转换为 `text="/commit"` 的 durable task，不释放并重新认领入站消息。原生提交身份由该事务保留的 `inbound.kind=task`、`command_state=completed` 及任务关联确定；`completed` 在此表示命令接纳已转移，不表示 Git 已完成。普通队列或派发正文即使恰为 `/commit`，仍按普通 OMP 任务处理。提交不创建或 prompt 聊天的 RPC 会话；ledger 的会话字段只归因于该任务的原绑定。原生进程先停在 gate，身份、watchdog 与 ledger 登记完成，且任务 `prompt_started=1` 落盘后，才允许 `run()` 释放 gate。该路径永不记录 `prompt_accepted`，因此中途重启按已有 `1/0` 不确定接受路径终结，不进入普通 `/retry` 或同会话 continuation。
+接纳将已认领的命令行在同一事务内转换为 `text="/commit"` 的 durable task，不释放并重新认领入站消息。原生提交身份由该事务保留的 `inbound.kind=task`、`command_state=completed` 及任务关联确定；`completed` 在此表示命令接纳已转移，不表示 Git 已完成。普通队列或派发正文即使恰为 `/commit`，仍按普通 OMP 任务处理。提交不创建或 prompt 聊天的 RPC 会话；ledger 的会话字段只归因于该任务的原绑定。原生进程先停在 gate，身份、watchdog 与 ledger 登记完成，且执行门释放意图持久化后才允许其运行。恢复时先确认原进程退出：若精确持久状态证明执行门尚未打开，重排原任务；执行门已打开或无法确认时不重放，提示用户核对 HEAD 和工作区。此路径永不通过普通 `/retry` 或同会话 continuation 执行提交。
 
 独立原生 `/commit` 继续以规范化 worktree top-level 为边界持有 Git 写租约；绑定在仓库子目录也占用同一租约，不同 linked worktree 仍各自独立。普通任务彼此保留既有同 cwd 多会话并行。`/thread merge` 的自动提交复用 OMP 原生 commit 执行与反馈，但不取得该写租约，也不因并发任务、仓库/目录活动或未确认进程账本等待或拒绝；其 clean 路径、wt merge 阶段与直接 host tool 同样没有跨聊天资源排他。当前聊天/exact-session 顺序、提交后的身份与工作树状态核验、取消及未知结果语义仍适用。风险是 OMP 原生提交与并发写入交错，可能将其他写入纳入提交或导致 Git/Hook 冲突、部分副作用；不构成文件写入隔离。
 
@@ -376,6 +385,8 @@ channel 在工具进度之上补两块由权威实验状态驱动的只读呈现
 
 `thread_forks` 持久记录来源、准备目录、新 session、远端子区、阶段与错误；复用线程创建意图保护未知远端结果。目标说明成功后，在同一事务发布 binding、默认 merge listen、ready 与意图完成。已知远端结果仅恢复同一子区的说明/绑定，不重新 fork 或创建；未知结果不猜测、不重试创建。未 ready 记录即使有 binding 也不可自动执行或回落空会话。准备过程可登记共享路径/root 使用以保护 standalone `/commit` 与 `thread-delete` 的既有保护边界；这些记录不阻挡 `/thread remove` 或 `/thread merge`，也不串行化普通同 cwd 任务。
 
+`thread-fork-reconcile` 按原 operation ID 核实已知结果；远端身份无权威关联证据时不认领同名子区。owner 针对原操作、源 session 和当前候选快照明确接受可能重复的风险后，才可发起独立新 fork。
+
 目标不复制源 workspace 归属、显式模型、pending ask、宿主队列、卡片动作、goal 续跑授权或上下文回执；后续 worker 走目标自身的模型策略与群/线程上下文。目录共用、session 历史独立；原生读取之后的源输出不承诺进入目标。
 
 持久标记为沿用目录的 ready fork 子区，`/thread merge`、`/thread remove [--force]` 和当前子区的 host `thread-merge` 均只排定 Octo 归档。merge 等待本聊天较早运行/排队工作，remove 忙时拒绝；不因源聊天同 cwd 而等待，不执行 Git 或清理目录/分支/session，不产生合并事件或修复任务。归档等待真实回执、正文和终态卡排空，沿用新入站取消、瞬时失败重试和停机放弃。普通 worktree/shared 的下述语义保持。
@@ -463,6 +474,10 @@ shared 多项目工作区的 `/thread merge` 固定回复「当前为多项目�
 所有任务都获得固定目标与 cwd 的 `ask`、`octo_send_file` 工具，以及控制 channel 自身的 `channel_control`；群和线程额外获得复合工具 `octo_management`。`channel_control` 的 `restart` 排定一次 channel 重启：它在本回合结束后、且 channel 没有运行中或排队任务时才让检测出的守护进程重启自己，重启后按持久任务状态恢复；因此在自己的回合里改完代码即可让新实现生效（自迭代），既不打断正在投递的回复，也不需要外部脚本或延迟作业。未检测到守护进程时明确回复未检测到且不猜测重启机制。`status` 返回进程 PID、运行中的会话目标、排队任务数、被阻塞目录数与是否已排定重启，供重启前后核对。文件工具的相对路径按任务 cwd 解析，绝对路径可指向本地其他文件，系统不提供目录沙箱保证；发送前复制到 stateDir spool；outbox 保存稳定 client message ID，断线重试不重跑任务。文件永久失败标记 dead 并报告，但不得阻塞后续文字 outbox。
 
 所有已授权任务还获得当前聊天限定的 `watch` 宿主工具，提供 create/list/get/stop。create 仅用于用户显式要求的语义条件观察；源 wake 不能自动创建后继订阅。采集脚本沿用可信本机执行边界，不构成只读沙箱；宿主不保持 OMP worker 等待，命中不作为问题答案或当前回合 steering。启用 `decisions` 默认同时启用 watch，并复用当前连接、模型和密钥；`watch` 配置只保留可选的 enabled 开关。实现与验收按 watch SDD 维护。
+
+同一 watch 连续三次采集或判定失败终止后，向仍有权的归属聊天持久投递一次有界提示；重启补投，发送前复核权限和删除状态，不作为任务或答案。Loop 各 workspace 扫描独立推进，完整成功后才提交快照；单个绑定连续三次扫描失败时向仍有权的主群提示，保留上次完整快照。
+
+文本自动作答只针对已确认用户可见的待答问题：卡片已有远端消息身份，或问题文本的全部稳定 outbox 分段均确认送达。文本仍在投递、状态未知或终止失败时，普通消息不隐式作答；失败后关闭该问题并通过持久回执说明，投递仍使用有界重试和稳定身份。
 
 `ask` 创建带持久化 ID 的问题后暂停当前任务，并给出一段包含问题正文、编号选项（如有）和回复规则的文本。只要该聊天存在待回答的问题，owner 或已开通群/子区内的成员在该聊天的下一条非命令文本即被当作答案：只有一个待答问题时它就是该问题的答案——合法选项编号按该问题单选/多选的数量和范围校验，其他文本原样作为自填答案返回给模型；一次 ask 的多个问题同时待答时，这条文本作为整组答案，同一文本写入该组每个仍未作答的问题（逐题按各自规则解释：编号在范围内取编号、否则原样），该 ask 立即在所有问题上返回而不逐题等待，已作答的问题不重复写入。命令仍然优先。不提供默认答案；无待回答问题、不同聊天与重复投递的回复都不作为答案，其中无待回答问题时的文本按普通任务输入处理。等待超时不再是过期：等待超过配置的 `ask.timeoutMs`（默认 6 小时，允许 30 分钟到 7 天）时，问题行保持 pending、卡片保持可提交，等待中的回合像被取消的 tool call 一样停住（任务记为 interrupted，不向聊天发送任何提示）；owner 或成员之后的答复照常记录为答案，并作为该会话的新回合输入投递（正文写明所答问题与还原后的答案）——运行中的回合按该聊天的追加模式并入，否则成为 durable 任务——agent 在同一 session 继续。同一次 ask 的整组问题共用创建时开始的计时，整组一起停住。显式取消封闭该聊天的问题；停机保留问题行与卡片。问题关闭后收到的卡片提交按关闭原因分流：只有「不是用户明确停止、也不属于 `/new`/`/reset` 切换前的旧会话」的关闭才按迟到答复接受——先按行 compare-and-set 记为 answered（含提交人，同一提交只落一次，事件重投与重启重放因此静默），再把「原问题＋还原后的答案＋提交人」作为该聊天的新输入投递（运行中的回合按追加模式并入，否则成为 durable 任务，恰好一次唤醒）；它不恢复原任务、不重放原 prompt，也不作为该聊天另一张待答问题的答案。关闭原因是用户明确停止（`/cancel`、`/interrupt`，含重启恢复里结算这两种意图的行）或该问题提出于最后一次 `/new`/`/reset` 之前时，提交照旧只回一次「该问题已失效，本次点击未作为答案。」提示、不落答案；已记录答案的问题再收到的提交保持静默，既不覆盖答案也不投递。关闭原因随行持久化（`questions.closed_reason`：`cancelled`/`interrupted`/`ended`；迁移前的旧行与 `expired` 旧值按 `ended` 处理）。每轮 ask 持久化原生 `toolCallId`、调用组身份与 `settled_at`：恢复后同一调用重放返回原答案及 `answeredBy`；未交付的一组可由续跑中对应 ask 整组认领，包括全部已答复但结果尚未交付的情形；新调用不复用已交付历史。恢复窗口内的答复由认领方消费，不另建唤醒任务；任务收束时关闭未认领的待答行，已答复但未认领的内容补投一次。问答卡每次编辑前在 SQLite 原子预留 `card_seq`，跨重启递增；旧行未知序号仅首次使用保守高水位初始化。
 
@@ -574,7 +589,7 @@ typing 的已排定 tick 在服务进入 stopping 后直接回收该租约环，
 
 任务状态为 queued、started、completed、failed、cancelled、interrupted。开始执行时写 started，真正派发 prompt 前写 `prompt_started=1` 与已验证的 session ID，收到该 prompt 的 `agent_start` 后同步写 `prompt_accepted=1`；本地 slash ACK 不算进入生成。每条 assistant stream 的分段独立持久化 outbox，任务终态保存本次真实 assistant 正文。正常执行及重启恢复按接受顺序、聊天与会话串行；不同会话可以共享目录并行执行，不提供文件写入隔离保证。
 
-恢复在 Bot 独占锁及旧 worker 回收之后执行：queued 保持排队，started 且尚未派发的 0/0 行重新排队；1/1 行沿原任务和原 session 续接，不重新发送原始 prompt；1/0 行因接受状态未知而落 interrupted、封闭其待答问题并明确通知。续接调用 OMP 原生 `/retry`，仅当其明确本地完成（无可重试回合）才发送同会话继续指令，要求先核验不确定工具结果；真实错误直接失败，内部 retry 回执不投递。无法确认旧进程退出的目录保留队列并阻塞新 worker；恢复所需 session/cwd 缺失时失败，不回退 fresh 绑定。恢复队列先占调度顺序，待启动完成后放行，启动失败保持 queued。显式取消、中断、已完成任务均不自动恢复；去重记录跨重启保留。升级旧库添加恢复字段，并把旧 started 行标为接受状态未知，开库本身不改业务状态。外部副作用已发生而工具结果尚未落盘时，系统不能承诺通用 exactly-once。
+恢复在 Bot 独占锁及旧 worker 回收之后执行：queued 保持排队，started 且尚未派发的 0/0 行重新排队；普通任务的 1/1 行沿原任务和原 session 续接，不重新发送原始 prompt；普通任务的 1/0 行因接受状态未知而落 interrupted、封闭其待答问题并明确通知。原生 `/commit` 按执行门的精确持久证据另行判断。续接调用 OMP 原生 `/retry`，仅当其明确本地完成（无可重试回合）才发送同会话继续指令，要求先核验不确定工具结果；真实错误直接失败，内部 retry 回执不投递。无法确认旧进程退出的目录保留队列并阻塞新 worker；恢复所需 session/cwd 缺失时失败，不回退 fresh 绑定。恢复队列先占调度顺序，待启动完成后放行，启动失败保持 queued。显式取消、中断、已完成任务均不自动恢复；去重记录跨重启保留。升级旧库添加恢复字段，并把旧 started 行标为接受状态未知，开库本身不改业务状态。外部副作用已发生而工具结果尚未落盘时，系统不能承诺通用 exactly-once。
 
 `tasks.stop_intent` 持久化 `interrupt` 或 `question_timeout`，优先于 prompt 恢复标记处理；终态写入清除此列。任务进入 completed、failed、cancelled、接受状态未知或显式 interrupted 时，同事务取消该任务的 pending 问题，已答复行不动；排队取消遵守同一不变量。取消时记录关闭原因（`questions.closed_reason`：`cancelled`＝用户 `/cancel`，`interrupted`＝用户 `/interrupt`，`ended`＝任务自行结束、恢复收尾与重启相关收尾），显式 `/interrupt` 的停止意图与这批取消同事务落盘——它对迟到提交不可接受，恢复过程再被 SIGKILL 也不会留下可被当成长答复的旧题。超时意图在回收 worker 前写入，并在同一事务中取消恢复快照里未认领的待答旧题（记 `ended`），只保留本轮正在等待的题供迟到答复；问题 id 必须属于该任务。卡片关闭是随后可重复执行的投影。显式中断还清除本任务的内存恢复快照，已答复但未认领的内容不会因此另起回合。停止意图结算与接受状态未知的结算都产生真实 interrupted 终态，并按子区当前 listen 策略和合并修复抑制标记决定回传；普通停机挂起不产生结果回传。
 
@@ -629,7 +644,7 @@ Octo 断线不取消已经开始的 Agent；正文 outbox 与任务状态持久�
 
 23. 追加模式按聊天目标持久化并在重启后保留，默认 `steer`：`steer` 模式下运行中收到的普通文本经持久 claim 后作为 OMP `steer` 注入当前回合，不新增任务或正文消息，并为该轮新开一张进度卡（上一轮的卡以 `completed` 收尾）；`/mode queue` 后同一文本走 durable acceptance 成为排队任务，独立正文与进度卡；`/queue <文本>` 在任何模式下都走排队任务（正文经同一附件组装点：随消息发来的附件落盘后以绝对路径进入排队任务正文）；没有运行中的回合、回合已结束或 OMP 拒绝该帧时该文本回退为排队任务而不丢失；同一 messageId 重投只注入一次。`/interrupt` 中止运行中回合并保留该回合已追加的消息及其后的排队任务，worker 进程不被终止；回合因中止结束且无后续真实事件时任务记为 interrupted、进度卡记为 cancelled，回合继续产出时正常结算。`/stop` 与 `/cancel` 等价，清除排队任务与未消费的追加消息。追加消息的消费可见：被消费的 steering 在并入回合上下文时、确实等待过的排队任务在开始执行时，各在该聊天补一行有界回执；仅投递成功而尚未消费、或被取消清除的追加消息不发回执；重启恢复持久队列，尚未被 OMP 消费的内存 steering 不承诺恢复。
 
-24. 群级免@：服务端 `mention_pref.effective` 为真时，owner 在该群及其线程发送的未 @Bot 文本正常启动任务；`effective` 为假、查询失败或响应不可解析时不启动任务、不回复也不落任何入站副作用；同一个群在 60 秒缓存窗口内只查询一次，带 mention 的消息不触发查询；非 owner、不在允许列表或 Bot 回声在任何情况下都不产生该查询。
+24. 群级免@：服务端 `mention_pref.effective` 为真时，owner 在该群及其线程发送的未 @Bot 文本正常启动任务；`effective` 为假时静默拒绝；查询失败或响应不可解析时不启动任务，并提示已开通聊天的 owner 重新 @Bot 发送。同一个群的成功结果缓存 60 秒、失败结果短暂缓存，带 mention 的消息不触发查询；非 owner、不在允许列表或 Bot 回声在任何情况下都不产生该查询。
 
 25. 线程隔离：`create-thread` 要求 `worktree_name` 单仓库路径及 ASCII 命名、占用退让；每次创建（无 projects、显式 projects 含 single 及带 Loop task_id）均必填，缺失在远端子区分配前拒绝；显式 `projects` 各用其 repo 与可选 base。shared 一个非仓库入口加多个项目 worktree；separate 每项目独立 thread/worktree。全部工作区、绑定与 THREAD.md 成功才 ready；部分失败及重启 preparing/failed 不执行。归属独立持久化，shared 缺失路径 fail closed，显式 `/new`、`/move` 换绑不丢失资源；验收细则见 Worktrunk SDD。
 
@@ -651,7 +666,7 @@ Octo 断线不取消已经开始的 Agent；正文 outbox 与任务状态持久�
 36. 回答署名显示名：`ask` 已回复行的署名把 `answered_by` 的 uid 解析成显示名（`GET /v1/bot/user/info`；30 分钟 TTL、最多 200 条、单次查询 3 秒预算的有界缓存，同一 uid 的在途查询合并，失败不缓存）；查不到、超时或失败一律回退成 uid，解析失败绝不影响答案落盘、卡片改写与投递，`ask` 工具返回值里的 `answeredBy` 始终是 uid；卡片里署名以自带 `weight: "Bolder"` 的 `TextRun` 呈现，同帧 `plain` 文本回退（消息正文那一路）用 Markdown 加粗，两句同源；等待超时后的唤醒文本仍按 uid 标注提交人。
    显示名查询同步抛错与异步拒绝都只影响本次解析；清理在途记录后，下次查询同一 uid 必须能重新请求并取得恢复后的显示名。
 37. 会话创建回执的模型提示：`/new` 与 `/reset` 共用同一会话创建路径，其成功回执在 session id 与 cwd 之后附该新会话实际生效的模型（`已创建会话 <id>，cwd=<目录>，模型=<provider/id[:level]>`）。模型在停止候选 worker 前取自创建该会话的候选 worker 自身——与 `/switch`、`/status` 相同的 `worker.models()` 只读状态查询，不发起生成回合：设定了聊天模型时，候选 worker 以 `--model` 启动，回执即该经 OMP 生效的存值（含 thinking level）；未设定时回执展示 OMP 实际默认模型，绝不把字面 `default` 当作模型名。模型查询失败或 OMP 未报告当前模型时，以不含模型的回执（`已创建会话 <id>，cwd=<目录>`）送达且不编造模型值，`/new`、`/reset` 的其余失败路径（目录无效、租约占用、会话校验或持久化失败等）的回执与行为不变；`/move` 迁移既有会话，不产生创建回执。
-38. 群历史与「这个」关联、引用媒体的入站合同：带附件消息（含无 caption 媒体）在群/线程历史中存活为完整条目并渲染 `[文件 名称 (大小)]` 式标记（历史自身零下载，相对 preview 等不可用 URL 不保留）；受权消息本身无附件、无可用引用时按「同一发送者、10 分钟窗口、唯一候选」视同引用，经同一附件组装点下载（`maxBytes` 预检、8 条上限、单条 60 秒与整消息 120 秒预算、语音转写）并以绝对路径进入 prompt，`[系统提示]` 注明关联来源；歧义、跨发送者、超窗、未知 seq/时间、`groupHistory` 或 `attachments` 关闭时一律不关联，且歧义时明确请发送者引用具体消息、绝不虚构已收到或已读取；关联取回失败降级为纯文本 `[系统提示]` 而非拒收任务。显式引用文件（`reply.payload` 内联 type 8/9、绝对 http(s) URL）经同一张表成为可下载附件，被引用媒体无正文时以 `[引用 <发送者>]` 标题注明来源，相对 preview 路径整个引用不成立。
+38. 群历史与「这个」关联、引用媒体的入站合同：带附件消息（含无 caption 媒体）在群/线程历史中存活为完整条目并渲染 `[文件 名称 (大小)]` 式标记（历史自身零下载，相对 preview 等不可用 URL 不保留）；受权普通消息本身无附件、无可用引用时按「同一发送者、10 分钟窗口、唯一候选」视同引用，经同一附件组装点下载（`maxBytes` 预检、8 条上限、单条 60 秒与整消息 120 秒预算、语音转写）并以绝对路径进入 prompt，`[系统提示]` 注明关联来源；已路由命令、有效引用、歧义、跨发送者、超窗、未知 seq/时间、`groupHistory` 或 `attachments` 关闭时一律不关联，且歧义时明确请发送者引用具体消息、绝不虚构已收到或已读取；关联取回失败降级为纯文本 `[系统提示]` 而非拒收任务。显式引用文件（`reply.payload` 内联 type 8/9、绝对 http(s) URL）经同一张表成为可下载附件，被引用媒体无正文时以 `[引用 <发送者>]` 标题注明来源，相对 preview 路径整个引用不成立。
 39. typing 即时反馈：agent-attached 消息（普通任务消息、未注册 `/xxx`、`/queue <文本>`、`/thread <任务>`、`/thread merge` 的失败修复输入、observing/intercepting 注册命令）在权限门通过、判定交给 agent 后立即发出 typing——普通消息在待回答问题判定之后、附件组装之前，各命令路径在各自交给 agent 前的同一点位；同一聊天任一时刻至多一条 3 秒续期环，owner 为 `msg:<messageId>`/`task:<id>` 租约：任务被持久接受时同聊天排队与跨聊天同目录等待期间保持亮起，任务终态（完成/失败/取消/启动失败）释放，排队中 `/cancel` 等漏释放路径由每 tick 的任务行状态兜底回收；消息租约的释放由调用方 try/finally 硬保证，steer 命中的消息租约立即释放且续期不中断；非 agent 命令、待回答问题答复、成员命令提示、不支持类型、权限拒绝与 Bot 回声一律不发送 typing；服务停止时切断新 acquire 并在 activity settle 后、store 关闭前释放全部租约。
 40. 通知可见性：`WorkerNoticeEvent`（`{type:"notice", messageId, text, level:"info"|"warning"|"error"}`）来自活动且未结算 prompt 上的 `extension_ui_request.notify`，以及当前 prompt 分派确认之前的 `command_output`。扩展通知的 `messageId` 取上游帧 id，非空、无 C0 控制字符或 DEL、不超过 200 个 UTF-16 code units；命令输出按请求 id 与输出序号生成 id，级别为 `info`。正文剥除除 `\n\r\t` 外的 C0 控制字符与 DEL，trim 后按 Unicode 字符边界截断至最多 4000 个 UTF-16 code units（含省略号）。无效或空文本丢弃，未知或缺失级别按 `info` 处理；启动期、结算后通知与其他被动 UI 帧不投递。CoreService 在中断归因和进度追踪之前，把通知作为 `notice:<messageId>` 的独立终态文本流交给 outbox，并添加级别标签；重复 id 复用同一条消息，不混入助手正文或任务结果，不创建进度卡。离线通知跨重启恢复投递，不重跑任务。未注册 slash 输入按既有独立任务路径接受，权限、去重和排队语义保持不变。
 41. 本地命令的群说明提交：worker 对当前 prompt 的成功响应 `data.agentInvoked:false` 或匹配的 `prompt_result.agentInvoked:false`，在结算前恰好发出一次 `LocalCommandEvent`（`{type:"local_command"}`）。带 id 的完成帧必须匹配当前请求；旧协议省略 id 时仍接受，错误类型的 id、旧请求 id 和结算后的重放均忽略。CoreService 不把该事件计为中断后的工作或工具进度，本地命令完成时清理 sidecar，但不伪造 prepared receipt、不提交群说明 ledger。待提交的快照留给下一次真实生成回合，沿用既有 `initial`/`version-change` 与 pending attempt 规则；真实生成缺回执仍失败。研究模式保存在 OMP 原生会话中，恢复同一会话可继续使用该模式；服务重启不自动重跑已开始的任务。

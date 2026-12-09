@@ -1,3 +1,4 @@
+import { sourceCliCommand } from "../fixtures/cli-process.ts";
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
@@ -76,7 +77,7 @@ exit 2
     const env = { HOME: root, PATH: `${bin}:/usr/bin:/bin`, TMPDIR: root, LANG: "C", TZ: "UTC" };
     async function launch(): Promise<{ child: Bun.Subprocess; connection: FixtureConnection }> {
       const cliCommand = cliExecutable === undefined
-        ? [process.execPath, join(checkout, "src/cli.ts"), "start", "--config", configPath]
+        ? sourceCliCommand(root, ["start", "--config", configPath])
         : [cliExecutable, "start", "--config", configPath];
       const child = Bun.spawn(cliCommand, {
         cwd: root, env, stdin: "ignore", stdout: "pipe", stderr: "pipe",

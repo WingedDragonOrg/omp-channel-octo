@@ -2278,7 +2278,7 @@ for (const settlement of ["delivered", "cancelled", "stopped"] as const) {
       stopping: () => false,
       transport: { archiveThread: async () => { calls.push("archive"); } },
       // An outbox in retry backoff legitimately has no active flush to await.
-      outbox: { flush: async () => {}, enqueueText: async () => {} },
+      outbox: { flush: async () => {}, enqueueText: () => {} },
     });
     let operation: Promise<void> | undefined;
     vi.useFakeTimers();
@@ -2364,7 +2364,7 @@ test("a refused merge repair remains pending when its exact stable task was not 
       executeHostRemoval: async () => ({ kind: "refused", message: "unused" }),
       enqueueRemovalReceipt: () => {},
       settleHostRemoval: () => {},
-      recoverRemovalArchive: () => {},
+      recoverRemovalArchive: () => false,
       enqueueMergeReceipt: () => {},
       settleHostMerge: () => {
         settleCalls += 1;
@@ -2387,7 +2387,7 @@ test("a refused merge repair remains pending when its exact stable task was not 
         repairMessageId = repairMessage.messageId;
         return false;
       },
-      enqueueText: async (_target, text) => {
+      enqueueText: (_target, text) => {
         notices.push(text);
       },
     });

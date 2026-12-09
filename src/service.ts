@@ -49,7 +49,7 @@ import {
 } from "./tasks/task-scheduler.ts";
 import type { DestructiveResourceLease } from "./tasks/task-scheduler.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -63,7 +63,7 @@ import {
 } from "./inbound/attachments.ts";
 import { ChatAuthorization } from "./inbound/chat-authorization.ts";
 import { createChatGrantDesk, type ChatGrantDesk } from "./inbound/chat-grants.ts";
-import { acquireBotLock, assertBotLockFree, type LockHandle } from "./runtime/bot-lock.ts";
+import type { LockHandle } from "./runtime/bot-lock.ts";
 import { openTrackedCommit, openTrackedWorker, openTrackedAgentWorker, type TrackedAgentWorker, type TrackedCommit, type TrackedWorker, type WorkerSession } from "./runtime/worker-lease.ts";
 import { AgentRuntimeDispatchRejectedError, AgentRuntimeUpgradeRequiredError, type AgentRuntimeWorker } from "./runtime/agent-runtime.ts";
 import { AGENT_RUNTIME_SUPERSEDED_CODE, AgentRuntimeSessionBusyError, ensureAgentRuntimeFleet, type AgentRuntimeFleet } from "./runtime/agent-runtime-fleet.ts";
@@ -97,6 +97,7 @@ import type {
   InboundReceipt,
   SteerConsumedEvent,
   WorkerEvent,
+  WorkerProcess,
   WorkerGoal,
   WorkerGoalResult,
   WorkerGoalRun,
@@ -113,6 +114,7 @@ import type {
   OmpAvailableCommand,
   ChatAgentsSnapshot,
 } from "./contracts.ts";
+import type { BotRegistrationLock } from "./contracts.ts";
 import type {
   BindingRecord,
   GoalTaskRecord,
@@ -160,7 +162,7 @@ import type {
 } from "./inbound/ingress-types.ts";
 import { recvIngressSourceId } from "./inbound/ingress-types.ts";
 import { OctoError } from "./octo/error.ts";
-import { InboundShutdownError, isTransientServerFailure, safeErrorMessage } from "./errors.ts";
+import { asAppError, InboundShutdownError, isTransientServerFailure, safeErrorMessage } from "./errors.ts";
 import { safeDisplayText } from "./cards/execution-text.ts";
 import { classifyStartupFailure, classifyTaskFailure, GENERIC_TASK_FAILURE_NOTICE, type TaskStartupPhase } from "./tasks/task-failure.ts";
 import {
@@ -192,9 +194,10 @@ import {
 } from "./threads/thread-workspace-cleanup.ts";
 import {
   expandThreadWorkspace,
+  reconcileThreadWorkspaceOperation,
   recoverPendingWorkspaceSync,
   runThreadWorkspaceOperation,
-  type ThreadWorkspaceOperationHost,
+  type ThreadWorkspaceOperationReconciliationHost,
 } from "./workspace/thread-workspaces.ts";
 import { ThreadCommands, type ThreadCommandIngressHooks } from "./commands/thread-commands.ts";
 import { ServiceRestart } from "./runtime/service-restart.ts";
@@ -606,6 +609,7 @@ class CoreService implements ChannelService {
     readonly groupId: string;
     readonly shortId: string;
     readonly sourceId?: string;
+    readonly operation?: "remove";
     readonly generation: number;
     readonly receiptOutboxIds: readonly string[];
   }>();
@@ -619,6 +623,7 @@ class CoreService implements ChannelService {
   private readonly reviewRuntimes = new Map<string, ReviewRuntime>();
   private readonly ingressCommitReservations = new Map<number, DestructiveCommandReservation>();
   private readonly blockedDirectories = new Set<string>();
+  private readonly threadWorkspaceOperationBlocks = new Map<string, Set<string>>();
   private readonly runtimeStartupDirectoryBlocks = new Map<string, number>();
   private readonly ingressSessionDirectoryBlocks = new Map<number, Set<string>>();
   /** 问题与问答卡：等待者、卡片代次与问题行的所有者。 */
@@ -673,7 +678,7 @@ class CoreService implements ChannelService {
    * 已排定的恢复任务随之放弃（行留在 queued，下一次进程再试）。
    */
   private startupGate = Promise.withResolvers<void>();
-  private lock: LockHandle | undefined;
+  private lock: LockHandle | BotRegistrationLock | undefined;
   private started = false;
   private stopping = false;
   /** True after transport readiness and task recovery preparation, until shutdown completes. */
@@ -801,6 +806,8 @@ class CoreService implements ChannelService {
       workerFactory: options.workerFactory,
       transport: options.transport,
       scheduler: this.scheduler,
+      askQuestions: (task, target, args, signal, toolCallId) =>
+        this.questions.askQuestions(task, target, args, signal, toolCallId),
       botUid: () => this.bot?.uid,
       stateDir: options.config.stateDir,
       shutdownSignal: this.shutdownController.signal,
@@ -841,6 +848,7 @@ class CoreService implements ChannelService {
       onAssistantFinal: (target, taskId, messageId, text) => {
         this.observeAssistantReference(target, taskId, messageId, text);
       },
+      watchFailureNoticeAllowed: target => this.isWatchTargetPermitted(target),
     });
     this.researchReports = createResearchReportStore({
       rootDir: researchReportsRoot(options.config.stateDir),
@@ -888,7 +896,8 @@ class CoreService implements ChannelService {
       transport: this.options.transport,
       botUid: () => this.bot?.uid,
       stopping: () => this.stopping,
-      enqueueText: (target, text, taskId) => this.outbox.enqueueText(target, text, taskId),
+      enqueueText: (target, text, taskId, stableIdPrefix) =>
+        this.outbox.enqueueText(target, text, taskId, stableIdPrefix),
       persistWakeTurn: (message, text, sourceId) => this.persistQuestionWakeTurn(message, text, sourceId),
       publishWakeTurn: taskId => this.publishQuestionWakeTurn(taskId),
       persistNotice: (message, text, sourceId) => this.persistQuestionNotice(message, text, sourceId),
@@ -911,8 +920,21 @@ class CoreService implements ChannelService {
       bindingSnapshot: target => this.ingressBindingSnapshot(target),
       prepare: (message, purpose, signal, job) => this.prepareIngress(message, purpose, signal, job),
       dispatch: job => this.dispatchIngress(job),
-      markUnknown: job => this.markIngressUnknown(job),
+      enqueueAppliedConfigReceipt: (job, appliedResult) => {
+        this.outbox.enqueueText(
+          { channelType: job.channelType, channelId: job.channelId },
+          appliedResult,
+          null,
+          `config-applied:${job.id}`,
+        );
+      },
+      onAppliedConfigRecoveryError: (job, error) => {
+        console.error(
+          `[ingress recovery] 已应用配置回执恢复失败 job=${job.id}：${safeErrorMessage(error, "applied config receipt recovery failed")}`,
+        );
+      },
       awaitDispatchReady: () => this.startupGate.promise,
+      markUnknown: job => this.markIngressUnknown(job),
       onAccepted: job => {
         this.reserveIngressConfig(job);
       },
@@ -982,14 +1004,14 @@ class CoreService implements ChannelService {
           onAccepted,
           ingressHooks,
         ),
-      executeHostRemoval: (message, ownership, force, receiptOutboxId, ingressHooks) =>
-        this.executeHostThreadRemoval(message, ownership, force, receiptOutboxId, ingressHooks),
+      executeHostRemoval: (message, ownership, force, receiptOutboxId, archiveGeneration, ingressHooks) =>
+        this.executeHostThreadRemoval(message, ownership, force, receiptOutboxId, archiveGeneration, ingressHooks),
       enqueueMergeReceipt: (target, id, text) => this.enqueueThreadMergeReceipt(target, id, text),
       settleHostMerge: (target, sourceId) => this.settleHostMergeForSource(target, sourceId),
       enqueueRemovalReceipt: (target, id, text) => this.enqueueThreadRemovalReceipt(target, id, text),
       settleHostRemoval: (target, sourceId) => this.settleHostRemovalForSource(target, sourceId),
-      recoverRemovalArchive: (target, receiptOutboxId, archiveGeneration) =>
-        this.recoverHostRemovalArchive(target, receiptOutboxId, archiveGeneration),
+      recoverRemovalArchive: (target, receiptOutboxId, archiveGeneration, deferUntilReady) =>
+        this.recoverHostRemovalArchive(target, receiptOutboxId, archiveGeneration, deferUntilReady),
       reconcileRemovalEnding: async (target, complete) => {
         if (complete) await this.confirmAndTransferThreadRoutesEnding(target, "removed");
         else this.clearPendingThreadRoutesEnding(target);
@@ -1001,13 +1023,15 @@ class CoreService implements ChannelService {
       recoverMergeArchive: (target, receiptOutboxId, sourceId, archiveGeneration) =>
         this.recoverHostMergeArchive(target, receiptOutboxId, sourceId, archiveGeneration),
       runThreadArchive: target => this.runThreadArchive(target),
-      materialize: (message, text) => this.materializer.materialize(message, text),
+      materialize: (message, text, signal, materializationOptions) =>
+        this.materializer.materialize(message, text, signal, materializationOptions),
       commandClaim: (message, name) => this.commandClaim(message, name),
       withMessageTyping: (message, work) => this.withMessageTyping(message, work),
       appendToRunningTask: (message, text) => this.appendToRunningTask(message, text),
       acceptTask: (message, text, schedule) =>
         this.acceptTask(message, text, true, undefined, undefined, undefined, schedule),
-      enqueueText: (target, text, taskId) => this.outbox.enqueueText(target, text, taskId),
+      enqueueText: (target, text, taskId, stableIdPrefix) =>
+        this.outbox.enqueueText(target, text, taskId, stableIdPrefix),
     });
     this.serviceRestart = new ServiceRestart({
       store: this.store,
@@ -1044,6 +1068,7 @@ class CoreService implements ChannelService {
           : undefined),
       permitted: target => this.isWatchTargetPermitted(target),
       deliver: (record, text) => this.deliverWatchWake(record, text),
+      notifyFailure: (record, text) => this.notifyWatchFailure(record, text),
       acquireUse: record => this.acquireWatchUse(record),
     });
     this.sourceWatchCoordinator = new SourceWatchCoordinator({
@@ -1099,7 +1124,7 @@ class CoreService implements ChannelService {
       switch: (message, argument) => this.models.handleSwitch(message, argument),
       status: message => this.handleStatus(message),
       goal: (message, argument) => this.handleGoal(message, argument),
-      help: message => this.outbox.enqueueText(message, COMMAND_HELP, null),
+      help: message => { this.outbox.enqueueText(message, COMMAND_HELP, null); },
       "autoresearch-history": message => this.handleResearchHistory(message),
       restart: (message, argument) => this.serviceRestart.handleCommand(message, argument),
     };
@@ -1128,24 +1153,35 @@ class CoreService implements ChannelService {
     this.startupGate = Promise.withResolvers<void>();
     // 没有恢复任务等待时也不产生未处理拒绝（门只在 start 失败时拒绝）。
     void this.startupGate.promise.catch(() => {});
-    // A migration handoff already holds the lock for the source Bot, so it must match the
-    // migrated store before we skip the usual pre-registration lock check.
-    const migrationLock = this.options.migrationLock;
-    const knownBotUid = this.store.getBotUid();
-    if (migrationLock !== undefined) {
-      if (knownBotUid !== migrationLock.botUid) {
-        throw new Error("迁移持有的 Bot 身份与状态数据库不一致，拒绝启动");
+    const registration = this.options.botRegistration;
+    if (registration === undefined) {
+      throw new Error("CoreService startup requires a BotRegistrationGuard; state-migration locks cannot authorize Bot registration");
+    }
+    let identity: BotIdentity;
+    let prelock: BotRegistrationLock | undefined;
+    let registrationRequestStarted = false;
+    try {
+      prelock = await registration.prepareRegistration();
+      if (prelock !== undefined) this.lock = prelock;
+      if (this.stopping) throw new Error("channel 正在停止");
+      registration.beginRegistration();
+      registrationRequestStarted = true;
+      identity = await this.options.transport.initialize();
+    } catch (error) {
+      if (!registrationRequestStarted) {
+        if (prelock !== undefined) {
+          await prelock.release().catch(() => {});
+          if (this.lock === prelock) this.lock = undefined;
+        }
+        await registration.releaseGate().catch(() => {});
       }
-    } else if (knownBotUid !== null) {
-      await assertBotLockFree(knownBotUid);
+      throw error;
     }
-    const identity = await this.options.transport.initialize();
     if (!identity.uid || !identity.name) throw new Error("Octo Bot 身份无效");
-    if (migrationLock !== undefined && identity.uid !== migrationLock.botUid) {
-      throw new Error("迁移持有的 Bot 身份与当前 Bot 不一致，拒绝启动");
-    }
-    const lock = migrationLock?.lock ?? await acquireBotLock(identity.uid);
+    const lock = await registration.acquireBotLock(identity.uid);
     this.lock = lock;
+    await registration.rememberBotUid(identity.uid);
+    await registration.releaseGate();
     this.bot = identity;
     let watchStarted = false;
     let sourceWatchStarted = false;
@@ -1176,6 +1212,7 @@ class CoreService implements ChannelService {
             ),
           isStopping: () => this.stopping,
           notifyFault: (groupId) => this.notifyLoopRouteFault(groupId),
+          notifyScanFault: binding => this.notifyLoopScanFault(binding),
         });
       }
       if (this.stopping) throw new Error("channel 正在停止");
@@ -2262,7 +2299,16 @@ class CoreService implements ChannelService {
       for (const task of recovery.uncertain) {
         // 接受状态未知不是用户叫停：关闭行记 `ended`，迟到提交仍作为该聊天的新输入接受。
         this.questions.cancelForTask(task.id, "ended");
-        await this.outbox.enqueueText(taskTarget(task), UNCERTAIN_RECOVERY_NOTICE, null);
+        if (task.text === "/commit" && this.store.isCommitTask(task.id)) {
+          this.outbox.enqueueText(
+            taskTarget(task),
+            "原生提交结果未知；请核对当前 HEAD 和工作区；不会自动重放。",
+            null,
+            `commit-result-unknown:${task.id}`,
+          );
+        } else {
+          await this.outbox.enqueueText(taskTarget(task), UNCERTAIN_RECOVERY_NOTICE, null);
+        }
         await this.notifyThreadOutcome(task.id);
       }
       for (const task of recovery.goalStopped) {
@@ -2377,8 +2423,11 @@ class CoreService implements ChannelService {
       }
       this.bot = undefined;
       if (!this.stopping) {
-        await lock.release();
-        if (this.lock === lock) this.lock = undefined;
+        const lock = this.lock;
+        if (lock !== undefined) {
+          await lock.release();
+          if (this.lock === lock) this.lock = undefined;
+        }
       }
       throw error;
     }
@@ -3130,7 +3179,13 @@ class CoreService implements ChannelService {
     }
     const prepared = await this.withMessageTyping(
       message,
-      () => this.materializer.materializeForIngress(job.id, message, body, signal),
+      () => this.materializer.materializeForIngress(
+        job.id,
+        message,
+        body,
+        signal,
+        { allowHistoryAttachmentAssociation: purpose.kind !== "command" },
+      ),
     );
     if (prepared.kind === "refused") {
       const refusalId = this.stableIngressEffectId(
@@ -5838,6 +5893,11 @@ class CoreService implements ChannelService {
     for (const blockedCwd of this.blockedDirectories) {
       if (resourcePathsRelated(cwd, blockedCwd)) return true;
     }
+    for (const paths of this.threadWorkspaceOperationBlocks.values()) {
+      for (const blockedCwd of paths) {
+        if (resourcePathsRelated(cwd, blockedCwd)) return true;
+      }
+    }
     for (const blockedCwd of this.runtimeStartupDirectoryBlocks.keys()) {
       if (resourcePathsRelated(cwd, blockedCwd)) return true;
     }
@@ -5952,6 +6012,22 @@ class CoreService implements ChannelService {
       } catch {
         // Unknown blocked roots must not be treated as safe for another writer.
         return true;
+      }
+    }
+    for (const paths of this.threadWorkspaceOperationBlocks.values()) {
+      for (const blockedCwd of paths) {
+        if (blockedCwd === root) return true;
+        try {
+          if (await this.repositoryRoot(blockedCwd) === root) return true;
+        } catch {
+          try {
+            await lstat(blockedCwd);
+          } catch (error) {
+            const code = asAppError(error).code;
+            if (code === "ENOENT" || code === "ENOTDIR") continue;
+          }
+          return true;
+        }
       }
     }
     return false;
@@ -6425,7 +6501,12 @@ class CoreService implements ChannelService {
     preparedBody?: string,
   ): Promise<void> {
     await this.withMessageTyping(message, async () => {
-      const body = preparedBody ?? await this.materializer.materialize(message);
+      const body = preparedBody ?? await this.materializer.materialize(
+        message,
+        undefined,
+        undefined,
+        { allowHistoryAttachmentAssociation: false },
+      );
       if (body === null) return;
       this.throwIfStopping();
       const claim = this.commandClaim(message, command.name);
@@ -6452,7 +6533,12 @@ class CoreService implements ChannelService {
     preparedBody?: string,
   ): Promise<void> {
     const body = await this.withMessageTyping(message, async () => {
-      const materialized = preparedBody ?? await this.materializer.materialize(message);
+      const materialized = preparedBody ?? await this.materializer.materialize(
+        message,
+        undefined,
+        undefined,
+        { allowHistoryAttachmentAssociation: false },
+      );
       if (materialized === null) return null;
       return (await this.acceptTask(message, materialized, false)) ? materialized : null;
     });
@@ -6616,7 +6702,12 @@ class CoreService implements ChannelService {
     try {
       materialized = preparedArgument === undefined
         ? await this.withMessageTyping(message, () =>
-          this.materializer.materialize(message, argument, operationSignal))
+          this.materializer.materialize(
+            message,
+            argument,
+            operationSignal,
+            { allowHistoryAttachmentAssociation: false },
+          ))
         : preparedArgument;
     } catch (error) {
       if (operationSignal?.aborted) {
@@ -7260,6 +7351,67 @@ class CoreService implements ChannelService {
       "Loop 关联子区暂不可用；相关变化已保留，恢复后会继续交付。",
       null,
     );
+  }
+
+  private async notifyLoopScanFault(binding: LoopBinding): Promise<void> {
+    const botUid = this.bot?.uid;
+    const ownerId = botUid === undefined ? "" : this.store.getOwnerId(botUid)?.trim() ?? "";
+    const target: ChatTarget = { channelType: 2, channelId: binding.groupId };
+    const currentBinding = this.store.getLoopBinding(binding.botUid, binding.groupId);
+    if (
+      this.stopping
+      || botUid !== binding.botUid
+      || ownerId.length === 0
+      || currentBinding === null
+      || currentBinding.workspaceId !== binding.workspaceId
+      || currentBinding.version !== binding.version
+      || !this.authorization.isPermittedChat(target)
+    ) return;
+    this.outbox.enqueueText(
+      target,
+      "Loop 工作区扫描持续失败；已保留上次完整快照，请检查连接或权限。",
+      null,
+    );
+    void this.outbox.flush(target).catch(() => {});
+  }
+
+  private async notifyWatchFailure(record: WatchRecord, text: string): Promise<void> {
+    const botUid = this.bot?.uid;
+    const id = `watch-failed:${record.id}`;
+    if (
+      this.stopping
+      || botUid === undefined
+      || botUid !== record.botUid
+      || !this.isWatchTargetPermitted(record.target)
+      || !this.store.isCurrentWatchFailureNotice(botUid, record.target, record.id)
+      || this.store.isWatchChatDeleted(botUid, record.target)
+    ) return;
+    const existing = this.store.getOutbox(id);
+    if (existing !== null) {
+      if (
+        existing.botUid !== botUid
+        || existing.channelType !== record.target.channelType
+        || existing.channelId !== record.target.channelId
+        || existing.taskId !== null
+        || existing.kind !== "text"
+        || existing.text !== text
+        || existing.clientMsgNo !== id
+      ) throw new Error("watch failure notice identity conflicts with an existing outbox row");
+    } else {
+      this.store.enqueueOutbox({
+        id,
+        botUid,
+        channelType: record.target.channelType,
+        channelId: record.target.channelId,
+        taskId: null,
+        kind: "text",
+        text,
+        path: null,
+        fileKind: null,
+        clientMsgNo: id,
+      });
+    }
+    void this.outbox.flush(record.target).catch(() => {});
   }
 
   private async deliverLoopInput(
@@ -9345,7 +9497,12 @@ class CoreService implements ChannelService {
     // 附件（任意类型）与引用块随正文进入排队任务。
     this.store.releaseClaim(this.commandClaim(message, "queue"));
     await this.withMessageTyping(message, async () => {
-      const body = preparedBody ?? await this.materializer.materialize(message, text);
+      const body = preparedBody ?? await this.materializer.materialize(
+        message,
+        text,
+        undefined,
+        { allowHistoryAttachmentAssociation: false },
+      );
       if (body === null) return;
       await this.acceptTask(message, body);
     });
@@ -11568,6 +11725,7 @@ class CoreService implements ChannelService {
     ownership: ThreadWorkspaceRecord,
     force: boolean,
     receiptOutboxId: string,
+    archiveGeneration: number,
     ingressHooks?: ThreadCommandIngressHooks,
   ): Promise<HostThreadRemovalOutcome | { kind: "refused"; message: string }> {
     const botUid = this.bot?.uid;
@@ -11650,6 +11808,7 @@ class CoreService implements ChannelService {
         senderId: message.senderId,
         messageSeq: message.messageSeq,
         receiptOutboxId,
+        archiveGeneration,
         resourcePaths,
       } as const;
       this.store.reserveHostRemovalLease({ ...context, cwd: anchor });
@@ -11950,6 +12109,11 @@ class CoreService implements ChannelService {
   }
 
   private settleHostRemovalForSource(target: ChatTarget, sourceId: string): void {
+    const key = targetKey(target);
+    if (
+      this.pendingHostMergeArchives.get(key)?.sourceId === sourceId
+      || this.activeHostMergeArchives.get(key) === sourceId
+    ) return;
     const botUid = this.bot?.uid;
     if (botUid === undefined) throw new Error("Bot 身份未注册，无法结算 host removal。");
     const lease = this.store.getHostRemovalLeaseBySourceId(botUid, target, sourceId);
@@ -11961,25 +12125,34 @@ class CoreService implements ChannelService {
   private recoverHostRemovalArchive(
     target: InboundMessage,
     receiptOutboxId: string,
-    archiveGeneration?: number,
-  ): void {
+    archiveGeneration: number | null,
+    deferUntilReady = false,
+  ): boolean {
+    const botUid = this.bot?.uid;
+    if (botUid === undefined || archiveGeneration === null) return false;
+    const lease = this.store.getHostRemovalLeaseBySourceId(botUid, target, target.messageId);
+    if (
+      lease === null
+      || lease.outcome?.kind !== "complete"
+      || lease.archiveGeneration !== archiveGeneration
+    ) return false;
+    const generation = this.currentThreadArchiveGeneration(target);
+    if (generation !== archiveGeneration || this.threadArchives.generation(target) !== generation) return false;
     const groupId = threadParentGroupId(target.channelId);
     const shortId = threadShortId(target.channelId);
     if (groupId === null || shortId === null) throw new Error("cannot recover archive for an invalid thread target");
-    const currentGeneration = this.currentThreadArchiveGeneration(target);
-    const generation = archiveGeneration ?? currentGeneration;
-    if (generation !== currentGeneration) return;
-    const outcome = this.store.getHostRemovalLeaseBySourceId(this.bot!.uid, target, target.messageId)!.outcome!;
-    this.pendingHostMergeArchives.set(targetKey(target), {
+    const key = targetKey(target);
+    this.pendingHostMergeArchives.set(key, {
       target: { ...target },
       groupId,
       shortId,
+      sourceId: target.messageId,
+      operation: "remove",
       generation,
-      receiptOutboxIds: this.removalReceiptParts(receiptOutboxId, outcome.receiptText).map(part => part.id),
+      receiptOutboxIds: this.removalReceiptParts(receiptOutboxId, lease.outcome.receiptText).map(part => part.id),
     });
-    if (archiveGeneration === undefined) {
-      this.recoveredHostMergeArchiveTargets.add(targetKey(target));
-    }
+    if (deferUntilReady) this.recoveredHostMergeArchiveTargets.add(key);
+    return true;
   }
 
   private hostMergeArchiveGenerationForRecovery(
@@ -12139,10 +12312,12 @@ class CoreService implements ChannelService {
     const key = targetKey(target);
     const pending = this.pendingHostMergeArchives.get(key);
     let mergeSourceId: string | undefined;
+    let removal = false;
     let generationRejected = false;
     if (pending) {
       this.pendingHostMergeArchives.delete(key);
       mergeSourceId = pending.sourceId;
+      removal = pending.operation === "remove";
       const generation = this.currentThreadArchiveGeneration(target);
       if (generation === pending.generation && this.threadArchives.generation(target) === generation) {
         this.threadArchives.schedule(
@@ -12161,7 +12336,12 @@ class CoreService implements ChannelService {
     const progressTail = Promise.allSettled(
       [...(this.progressTails.get(key)?.values() ?? [])].map((getTail) => getTail()),
     ).then(() => {});
+    if (generationRejected && removal && mergeSourceId !== undefined) {
+      this.settleHostRemovalForSource(target, mergeSourceId);
+      return Promise.resolve();
+    }
     if (mergeSourceId === undefined) {
+      if (generationRejected) return Promise.resolve();
       const operation = this.threadArchives.run(target, progressTail);
       this.operationSet(operation);
       return operation;
@@ -12174,7 +12354,8 @@ class CoreService implements ChannelService {
           this.activeHostMergeArchives.delete(key);
         }
         if (outcome !== "stopped" || generationRejected) {
-          this.settleHostMergeForSource(target, mergeSourceId, true);
+          if (removal) this.settleHostRemovalForSource(target, mergeSourceId);
+          else this.settleHostMergeForSource(target, mergeSourceId, true);
         }
       },
       (error: unknown) => {
@@ -12886,7 +13067,7 @@ class CoreService implements ChannelService {
     });
   }
 
-  private threadWorkspaceHost(): ThreadWorkspaceOperationHost {
+  private threadWorkspaceHost(): ThreadWorkspaceOperationReconciliationHost {
     const botUid = this.bot?.uid;
     if (botUid === undefined) throw new Error("Bot 身份未注册，无法构造 thread workspace host");
     return {
@@ -12897,8 +13078,14 @@ class CoreService implements ChannelService {
       botUid,
       moveThreadWorkspaceBinding: (target, expected, destinationCwd, workerLedgerId, signal) =>
         this.sessions.moveThreadWorkspaceBinding(target, expected, destinationCwd, workerLedgerId, signal),
+      findConfirmedMovedSession: (previous, targetCwd) =>
+        this.sessions.findConfirmedMovedSession(previous, targetCwd),
       scheduleThreadWorkspaceOperation: operation => this.scheduleThreadWorkspaceOperation(operation),
       blockOperationResources: operation => this.blockThreadWorkspaceOperation(operation),
+      releaseThreadWorkspaceOperationBlock: operationId =>
+        this.releaseThreadWorkspaceOperationBlock(operationId),
+      askQuestions: (task, target, args, signal, toolCallId) =>
+        this.questions.askQuestions(task, target, args, signal, toolCallId),
     };
   }
 
@@ -12995,7 +13182,10 @@ class CoreService implements ChannelService {
       if (operation.status === "complete" || operation.status === "failed" || operation.status === "cancelled") {
         continue;
       }
-      if (operation.processIdentity !== null) {
+      if (
+        operation.processIdentity !== null
+        && (operation.phase === "project-creating" || operation.phase === "project-process-exited")
+      ) {
         let stopped = false;
         if (this.options.worktrees?.recoverMergeProcess) {
           try {
@@ -13009,7 +13199,8 @@ class CoreService implements ChannelService {
         operation = this.store.updateThreadWorkspaceOperation({
           ...operation,
           status: "unknown",
-          processIdentity: stopped ? null : operation.processIdentity,
+          phase: stopped ? "project-process-exited" : operation.phase,
+          processIdentity: operation.processIdentity,
           error: stopped
             ? "旧 worktree create 进程已停止，但 worktree 创建结果未知；不自动重放"
             : "旧 worktree create 进程未确认停止；不自动重放",
@@ -13031,8 +13222,10 @@ class CoreService implements ChannelService {
               ? "原生 /move worker 已停止，但 session 是否迁移未知；不自动重放"
               : "原生 /move worker 未确认停止；不自动重放",
           }) ?? operation;
-          if (ledger.state !== "stopped") this.blockedDirectories.add(ledger.cwd);
-          this.blockThreadWorkspaceOperation(operation);
+          this.blockThreadWorkspaceOperation(
+            operation,
+            ledger.state === "stopped" ? [] : [ledger.cwd],
+          );
           continue;
         }
       }
@@ -13060,10 +13253,15 @@ class CoreService implements ChannelService {
     }
   }
 
-  private blockThreadWorkspaceOperation(operation: ThreadWorkspaceOperationRecord): void {
+  private blockThreadWorkspaceOperation(
+    operation: ThreadWorkspaceOperationRecord,
+    extraPaths: readonly string[] = [],
+  ): void {
     const workspace = operation.candidateWorkspace;
-    for (const cwd of new Set([
+    const blocked = this.threadWorkspaceOperationBlocks.get(operation.id) ?? new Set<string>();
+    for (const cwd of [
       operation.expectedBinding.cwd,
+      ...extraPaths,
       ...(workspace.workspaceRoot == null ? [] : [workspace.workspaceRoot]),
       ...(workspace.entryPath === null ? [] : [workspace.entryPath]),
       ...workspace.projects.flatMap(project => [
@@ -13071,7 +13269,20 @@ class CoreService implements ChannelService {
         ...(project.accessPath === undefined ? [] : [project.accessPath]),
         ...(project.accessTarget === undefined ? [] : [project.accessTarget]),
       ]),
-    ])) this.blockedDirectories.add(cwd);
+    ]) blocked.add(cwd);
+    this.threadWorkspaceOperationBlocks.set(operation.id, blocked);
+  }
+
+  private releaseThreadWorkspaceOperationBlock(operationId: string): boolean {
+    const botUid = this.bot?.uid;
+    if (botUid === undefined) return false;
+    const operation = this.store.getThreadWorkspaceOperation(botUid, operationId);
+    if (
+      operation === null
+      || (operation.status !== "complete" && operation.status !== "failed" && operation.status !== "cancelled")
+    ) return false;
+    this.threadWorkspaceOperationBlocks.delete(operationId);
+    return true;
   }
 
   private sameScheduleScope(left: ChatTarget, right: ChatTarget): boolean {
@@ -13365,6 +13576,10 @@ class CoreService implements ChannelService {
         this.sessions.moveThreadWorkspaceBinding(target, expected, destinationCwd, workerLedgerId, signal),
       expandThreadWorkspace: (task, target, args, signal, toolCallId) =>
         expandThreadWorkspace(this.threadWorkspaceHost(), task, target, args, signal, toolCallId),
+      reconcileThreadWorkspaceOperation: (task, target, request, signal) =>
+        reconcileThreadWorkspaceOperation(this.threadWorkspaceHost(), task, target, request, signal),
+      reconcileThreadFork: (task, args, signal, toolCallId) =>
+        this.trackForkOperation(this.threadForks.reconcileTool(task, args, signal, toolCallId), true),
       store: this.store,
       watches: this.hostWatchPort(),
       discovery: this.discovery,
@@ -13540,7 +13755,10 @@ class CoreService implements ChannelService {
           ...this.forkArchiveControllers.keys(),
         ])],
         queued_tasks: this.store.listQueuedTasks().length,
-        blocked_cwds: this.blockedDirectories.size,
+        blocked_cwds: new Set([
+          ...this.blockedDirectories,
+          ...[...this.threadWorkspaceOperationBlocks.values()].flatMap(paths => [...paths]),
+        ]).size,
       }),
       scheduleRestart: () => this.serviceRestart.schedule(),
     };
@@ -13672,19 +13890,41 @@ class CoreService implements ChannelService {
       }
       if (!options.preStarted && !this.store.markStarted(taskId)) return;
       this.typingLeases.acquire(target, `task:${taskId}`);
-      this.store.markTaskPromptStarted(taskId, persisted.sessionId);
       progress = this.progressCards.startTask(taskId, target);
       this.trackProgressTail(target, taskId, () => progress!.tail);
 
       const model = this.store.resolveChatModel(persisted.botUid, target).model;
+      const nativeCommitTask = persisted.text === "/commit"
+        && operation.autoMergeLeaseId === undefined
+        && this.store.isCommitTask(taskId);
+      let commitProcess: WorkerProcess | undefined;
       const commitWorker = {
         cwd: workspace.root,
         ...(model === null ? {} : { model }),
         /**
-         * The native worker calls this only after its gate opens and its process identity is
-         * durably recorded. The callback is synchronous and never awaits card I/O, so a slow or
-         * broken card cannot stop stdout/stderr draining or the CLI result.
+         * Direct `/commit` records its native gate marker here. A thread-merge auto-commit keeps
+         * its separate host-merge lease protocol and must not enter direct-command recovery.
          */
+        onExecutionGateOpen: () => {
+          if (
+            nativeCommitTask
+            && (commitProcess === undefined || !this.store.markNativeCommitGateOpen(taskId, commitProcess))
+          ) throw new Error("native commit execution gate could not be durably recorded");
+          if (operation?.autoMergeLeaseId !== undefined) {
+            let authorized: boolean;
+            try {
+              authorized = this.store.markHostMergeAutoCommitDispatched(operation.autoMergeLeaseId);
+            } catch (error) {
+              operation.autoCommitPersistenceFailed = true;
+              throw error;
+            }
+            if (!authorized) {
+              operation.stopRequested = true;
+              throw new Error("automatic commit dispatch is no longer authorized");
+            }
+          }
+          operation!.commitRunStarted = true;
+        },
         onProgress: (event: Extract<ExecutionEvent, { type: "commit_progress" }>) => {
           progress?.apply(event);
         },
@@ -13725,6 +13965,42 @@ class CoreService implements ChannelService {
       }
       const tracked = operation.tracked;
       if (tracked === undefined) throw new Error("tracked commit worker missing after startup");
+      const workerLedger = this.store.getWorkerLedger(persisted.botUid, taskId);
+      if (workerLedger === null
+        || workerLedger.id !== taskId
+        || workerLedger.botUid !== persisted.botUid
+        || workerLedger.cwd !== workspace.root
+        || workerLedger.state !== "running"
+      ) {
+        const stopped = await this.stopCommitProcess(operation);
+        if (stopped) {
+          this.store.markFailed(taskId, "native commit process identity was not durably confirmed");
+          enqueueCommitNotice("提交进程身份无法确认，Git 命令未执行。");
+        } else {
+          operation.autoCommitOutcomeUnknown = operation.autoMergeLeaseId !== undefined;
+          this.settleCommitProgress(progress, "failed", COMMIT_RESULT_UNKNOWN);
+          enqueueCommitNotice("无法确认提交进程已停止或执行结果；请核对当前 HEAD 和工作区，不会自动重放。");
+        }
+        return;
+      }
+      commitProcess = {
+        pid: workerLedger.pid,
+        pgid: workerLedger.pgid,
+        identity: workerLedger.identity,
+        cwd: workerLedger.cwd,
+      };
+      if (nativeCommitTask && !this.store.markNativeCommitGateClosed(taskId, commitProcess)) {
+        const stopped = await this.stopCommitProcess(operation);
+        if (stopped) {
+          this.store.markFailed(taskId, "native commit execution gate could not be durably closed");
+          enqueueCommitNotice("提交启动状态无法持久记录，Git 命令未执行。");
+        } else {
+          operation.autoCommitOutcomeUnknown = operation.autoMergeLeaseId !== undefined;
+          this.settleCommitProgress(progress, "failed", COMMIT_RESULT_UNKNOWN);
+          enqueueCommitNotice("无法确认提交进程已停止或执行结果；请核对当前 HEAD 和工作区，不会自动重放。");
+        }
+        return;
+      }
 
       if (this.stopping || operation.shutdownRequested || operation.stopRequested) {
         const stopped = operation.stopRequested
@@ -13740,39 +14016,8 @@ class CoreService implements ChannelService {
         return;
       }
 
-      if (operation.autoMergeLeaseId !== undefined) {
-        let dispatchAuthorized: boolean;
-        try {
-          dispatchAuthorized = this.store.markHostMergeAutoCommitDispatched(operation.autoMergeLeaseId);
-        } catch {
-          operation.autoCommitPersistenceFailed = true;
-          const stopped = await this.stopCommitProcess(operation);
-          if (stopped) {
-            this.store.markFailed(taskId, "automatic commit dispatch could not be persisted");
-            this.settleCommitProgress(progress, "failed", COMMIT_RESULT_UNKNOWN);
-          } else {
-            operation.autoCommitOutcomeUnknown = true;
-            this.settleCommitProgress(progress, "failed", COMMIT_RESULT_UNKNOWN);
-            enqueueCommitNotice("无法确认自动提交 worker 已停止；任务保持 fail-closed。");
-          }
-          return;
-        }
-        if (!dispatchAuthorized) {
-          operation.stopRequested = true;
-          const stopped = await this.stopCommitOperation(operation);
-          if (stopped) {
-            this.store.markCancelled(taskId, "commit stopped before native execution");
-          } else {
-            operation.autoCommitOutcomeUnknown = true;
-            this.settleCommitProgress(progress, "failed", COMMIT_RESULT_UNKNOWN);
-            enqueueCommitNotice("无法确认自动提交 worker 已停止；任务保持 fail-closed。");
-          }
-          return;
-        }
-      }
       let result: CommitResult;
       try {
-        operation.commitRunStarted = true;
         const runPromise = tracked.worker.run();
         const shutdownSignal = this.shutdownController.signal;
         let shutdownListener: (() => void) | undefined;

@@ -71,6 +71,7 @@ function createLease(
     senderId: "owner-one",
     messageSeq: 1,
     receiptOutboxId: "remove-receipt-one",
+    archiveGeneration: null,
     outcome: null,
     createdAt: 1,
     updatedAt: 2,

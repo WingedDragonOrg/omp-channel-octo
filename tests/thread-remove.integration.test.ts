@@ -388,8 +388,8 @@ test("real host remove requires force to clean a switched branch and archives on
   }
 }, 20_000);
 
-// Shared entry content never blocks cleanup once projects and branches are released.
-test.each(["/thread remove", "/thread remove --force"])("real shared %s cleans remaining entry contents and archives", async (command) => {
+// Cleanup releases confirmed worktrees but retains every unknown shared-entry child.
+test.each(["/thread remove", "/thread remove --force"])("real shared %s keeps unknown entry contents and does not archive", async (command) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "oco-remove-shared-integration-")));
   const transport = new RemovalTransport();
   const harness = await createCoreHarness({
@@ -398,7 +398,8 @@ test.each(["/thread remove", "/thread remove --force"])("real shared %s cleans r
     worktreePort: createWorktreePort({ command: "/no/omp", worktrunkCandidates: [] }),
   });
   const store = await openChannelStore(harness.stateDir);
-  const thread = { channelType: 5 as const, channelId: "group-allowed____remove-shared-real" };
+  const remoteThread = await transport.createThread("group-allowed", "Shared workspace");
+  const thread = { channelType: 5 as const, channelId: remoteThread.channelId };
   try {
     const repoA = await repository(root, "source-a");
     const repoB = await repository(root, "source-b");
@@ -429,22 +430,28 @@ test.each(["/thread remove", "/thread remove --force"])("real shared %s cleans r
     const send = (id: string, text: string) => harness.service.submitInbound(inbound({
       ...thread, messageId: id, text, mentionedUserIds: [harness.bot.uid],
     }));
-    const completeReceipt = harness.transport.waitForRemoteText(({ target: sentTarget, text }) =>
+    const incompleteReceipt = harness.transport.waitForRemoteText(({ target: sentTarget, text }) =>
       sentTarget.channelId === thread.channelId
       && sentTarget.channelType === thread.channelType
-      && text.startsWith("本地隔离工作区与记录分支清理完成"),
+      && text.startsWith("本地工作区清理未完整完成"),
     );
-    await send("shared-complete", command);
-    expect((await completeReceipt).text).toContain("本地隔离工作区与记录分支清理完成");
+    await send("shared-incomplete", command);
+    const receipt = await incompleteReceipt;
+    expect(receipt.text).toContain("共享入口仍含有未登记内容，已保留");
     expect(existsSync(pathB)).toBe(false);
     expect(await git(repoA, "branch", "--list", "thread-a")).toBe("");
     expect(await git(repoB, "branch", "--list", "thread-b")).toBe("");
     if (command.endsWith("--force")) expect(await git(repoB, "branch", "--list", "thread-b-switched")).toBe("");
     expect(existsSync(join(detached, "keep.txt"))).toBe(true);
-    expect(store.getThreadWorkspace(harness.bot.uid, thread)?.entryPath).toBeNull();
-    expect(existsSync(entry)).toBe(false);
-    await harness.transport.waitForManagementCalls(call => call.action === "thread-archive");
-    expect(transport.receiptDeliveredBeforeArchive).toBe(true);
+    expect(await readFile(unknown, "utf8")).toBe("workspace content\n");
+    expect(existsSync(join(entry, "external-link"))).toBe(true);
+    expect(store.getThreadWorkspace(harness.bot.uid, thread)).toMatchObject({
+      status: "failed",
+      entryPath: entry,
+    });
+    expect(existsSync(entry)).toBe(true);
+    expect(transport.managementCalls.filter(call => call.action === "thread-archive")).toHaveLength(0);
+    expect((await transport.listThreads("group-allowed")).find(item => item.channelId === thread.channelId)?.status).toBe(1);
     expect(await git(repoA, "rev-parse", "HEAD")).toBe(headA);
     expect(await git(repoB, "rev-parse", "HEAD")).toBe(headB);
     expect(harness.workers.prompts).toEqual([]);

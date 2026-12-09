@@ -40,9 +40,10 @@ test("accepts an unmentioned group message once the server reports 免@", async 
   }
 });
 
-test("keeps requiring an @mention while the group decision is off or unreadable", async () => {
+test("explicit 免@ denial stays silent and lookup failure prompts only the owner to retry with @", async () => {
   const harness = await createCoreHarness();
   try {
+    harness.transport.setGroupMentionPref("group-allowed", { effective: false });
     const closed = inbound({
       messageId: "mention-pref-closed",
       channelId: "group-allowed",
@@ -50,7 +51,7 @@ test("keeps requiring an @mention while the group decision is off or unreadable"
       text: "no mention here",
     });
     await harness.service.submitInbound(closed);
-    expect(harness.transport.mentionPrefCalls).toEqual(["group-allowed"]);
+    expect(sentToChat(harness.transport.sent, closed)).toHaveLength(0);
 
     harness.transport.failGroupMentionPrefWith(new Error("mention preference unavailable"));
     const failed = inbound({
@@ -59,16 +60,58 @@ test("keeps requiring an @mention while the group decision is off or unreadable"
       channelType: 2,
       text: "lookup fails",
     });
+    const failureNotice = harness.transport.waitForRemoteText(
+      ({ target: sentTarget, text }) =>
+        sentTarget.channelId === "group-a"
+        && sentTarget.channelType === 2
+        && text.includes("免@状态查询失败"),
+    );
     await harness.service.submitInbound(failed);
+    const notice = await failureNotice;
+    expect(notice.text).toContain("@Fixture Bot");
+    expect(notice.text).toContain("重新");
 
-    expect(harness.workers.prompts).toHaveLength(0);
+    const repeated = inbound({
+      messageId: "mention-pref-failed-repeat",
+      channelId: "group-a",
+      channelType: 2,
+      text: "lookup still fails",
+    });
+    const failedThread = inbound({
+      messageId: "mention-pref-failed-thread",
+      channelId: "group-a____thread-1",
+      channelType: 5,
+      text: "lookup still fails in thread",
+    });
+    const otherMember = inbound({
+      messageId: "mention-pref-failure-other-member",
+      channelId: "group-b",
+      channelType: 2,
+      senderId: "other-user",
+      text: "member message",
+    });
+    const unlisted = inbound({
+      messageId: "mention-pref-failure-unlisted",
+      channelId: "group-denied",
+      channelType: 2,
+      text: "unlisted owner message",
+    });
+    await harness.service.submitInbound(repeated);
+    await harness.service.submitInbound(failedThread);
+    await harness.service.submitInbound(otherMember);
+    await harness.service.submitInbound(unlisted);
+
+    expect(harness.transport.mentionPrefCalls).toEqual(["group-allowed", "group-a"]);
     expect(sentToChat(harness.transport.sent, closed)).toHaveLength(0);
-    expect(sentToChat(harness.transport.sent, failed)).toHaveLength(0);
+    expect(sentToChat(harness.transport.sent, failed)).toHaveLength(1);
+    expect(sentToChat(harness.transport.sent, failedThread)).toHaveLength(0);
+    expect(sentToChat(harness.transport.sent, otherMember)).toHaveLength(0);
+    expect(sentToChat(harness.transport.sent, unlisted)).toHaveLength(0);
+    expect(harness.workers.prompts).toHaveLength(0);
   } finally {
     await closeCoreHarness(harness);
   }
 });
-
 test("reuses one 免@ decision per group and skips it for a mentioned message", async () => {
   const harness = await createCoreHarness();
   try {

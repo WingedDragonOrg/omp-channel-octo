@@ -1,3 +1,4 @@
+import { sourceCliCommand } from "../fixtures/cli-process.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -381,7 +382,7 @@ async function launch(): Promise<void> {
     cancelTimeoutMs: 3_000,
     groupHistory: { enabled: false, maxMessages: 50 },
   }), { mode: 0o600 });
-  cli = Bun.spawn([process.execPath, join(checkout, "src/cli.ts"), "run", "--config", configPath], {
+  cli = Bun.spawn(sourceCliCommand(root, ["run", "--config", configPath]), {
     cwd: root,
     env: {
       HOME: root,

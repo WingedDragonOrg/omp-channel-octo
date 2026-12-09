@@ -14,7 +14,7 @@ import { LoopController } from "../src/loop/controller.ts";
 import type { InboundMessage } from "../src/contracts.ts";
 import { openChannelStore } from "../src/store/index.ts";
 import type { ChannelStore } from "../src/store/index.ts";
-import type { LoopInput, LoopTask, LoopWorkspace } from "../src/loop/types.ts";
+import type { LoopBinding, LoopInput, LoopTask, LoopWorkspace } from "../src/loop/types.ts";
 
 const GROUP_ID = "group-allowed";
 const WORKSPACE: LoopWorkspace = {
@@ -121,6 +121,7 @@ test("an old periodic poll cannot overwrite a newer same-workspace bind snapshot
         guard() && beforeAccept() ? "accepted" : "not-accepted",
       isStopping: () => false,
       notifyFault: async () => {},
+      notifyScanFault: async () => {},
     });
     await controller.recover();
     await controller.bind(GROUP_ID, WORKSPACE.workspaceId);
@@ -1091,5 +1092,462 @@ test("Loop input intent with unknown acceptance becomes non-replayable during re
   } finally {
     recovered.close();
     await closeCoreHarness(second);
+  }
+});
+test("slow Loop scans do not block other workspace scans, timer cycles, or pending input delivery", async () => {
+  vi.useFakeTimers();
+  const root = await mkdtemp(join(tmpdir(), "loop-scan-isolation-"));
+  const slowWorkspace: LoopWorkspace = {
+    workspaceId: "loop-workspace-slow",
+    name: "Slow Tasks",
+    slug: "slow-tasks",
+  };
+  const fastWorkspace: LoopWorkspace = {
+    workspaceId: "loop-workspace-fast",
+    name: "Fast Tasks",
+    slug: "fast-tasks",
+  };
+  const slowGroup = "loop-scan-slow-group";
+  const fastGroup = "loop-scan-fast-group";
+  const botUid = "loop-scan-isolation-bot";
+  const loop = loopFixture();
+  loop.workspaces.set(slowWorkspace.workspaceId, slowWorkspace);
+  loop.workspaces.set(fastWorkspace.workspaceId, fastWorkspace);
+  loop.tasks.set(slowWorkspace.workspaceId, [task("slow-task", "Slow workspace task")]);
+  loop.tasks.set(fastWorkspace.workspaceId, [task("fast-task", "Fast workspace task")]);
+  const slowPollStarted = Promise.withResolvers<void>();
+  let slowPollCount = 0;
+  let slowPollAborted = false;
+  let acceptInputs = false;
+  const deliveredWorkspaces = new Set<string>();
+  let store: ChannelStore | undefined;
+  let controller: LoopController | undefined;
+  try {
+    store = await openChannelStore(root);
+    store.setOwnerId(botUid, "owner-1");
+    controller = new LoopController({
+      store,
+      read: loop,
+      botUid,
+      validateTarget: async () => {},
+      deliver: async (_input, binding, _target, _text, guard, _beforeWorkerSteer, beforeTaskAccept) => {
+        if (!acceptInputs || !guard() || !beforeTaskAccept()) return "not-accepted";
+        deliveredWorkspaces.add(binding.workspaceId);
+        return "accepted";
+      },
+      isStopping: () => false,
+      notifyFault: async () => {},
+      notifyScanFault: async () => {},
+    });
+    await controller.recover();
+    await controller.bind(slowGroup, slowWorkspace.workspaceId);
+    await controller.bind(fastGroup, fastWorkspace.workspaceId);
+    await waitUntil(
+      () => store!.listLoopInputs(botUid).some((input) =>
+        input.groupId === fastGroup && input.workspaceId === fastWorkspace.workspaceId && input.state === "pending"),
+      "persisted fast-workspace baseline input",
+    );
+    const fastInputId = store.listLoopInputs(botUid).find((input) =>
+      input.groupId === fastGroup && input.workspaceId === fastWorkspace.workspaceId && input.state === "pending")!.id;
+
+    loop.beforeListTasks = async (workspaceId, signal) => {
+      if (workspaceId !== slowWorkspace.workspaceId) return;
+      slowPollCount += 1;
+      if (slowPollCount !== 1) return;
+      slowPollStarted.resolve();
+      if (signal === undefined) throw new Error("Loop scan did not receive an abort signal");
+      const aborted = Promise.withResolvers<void>();
+      const onAbort = (): void => {
+        slowPollAborted = true;
+        aborted.resolve();
+      };
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+      try {
+        await aborted.promise;
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+    const fastPollsBeforeStart = loop.taskListCalls.filter((id) => id === fastWorkspace.workspaceId).length;
+    acceptInputs = true;
+    controller.start();
+    await waitForSignal(slowPollStarted.promise, "slow workspace scan");
+    await waitUntil(() =>
+      loop.taskListCalls.filter((id) => id === fastWorkspace.workspaceId).length > fastPollsBeforeStart
+      && deliveredWorkspaces.has(fastWorkspace.workspaceId)
+      && store!.getLoopInput(fastInputId)?.state === "delivered",
+    "fast workspace scan and persisted input delivery");
+    const fastPollsBeforeNextCycle = loop.taskListCalls.filter((id) => id === fastWorkspace.workspaceId).length;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    vi.advanceTimersByTime(60_000);
+    await waitUntil(
+      () => loop.taskListCalls.filter((id) => id === fastWorkspace.workspaceId).length > fastPollsBeforeNextCycle,
+      "next fast workspace timer cycle",
+    );
+
+    expect(slowPollCount).toBe(1);
+    expect(deliveredWorkspaces.has(fastWorkspace.workspaceId)).toBe(true);
+    expect(store.getLoopInput(fastInputId)).toMatchObject({
+      groupId: fastGroup,
+      workspaceId: fastWorkspace.workspaceId,
+      state: "delivered",
+    });
+
+    const stopping = controller.stop();
+    vi.useRealTimers();
+    await waitForSignal(stopping, "Loop stop aborts a slow workspace scan");
+    expect(slowPollAborted).toBe(true);
+  } finally {
+    const stopping = controller?.stop();
+    vi.useRealTimers();
+    if (stopping !== undefined) await waitForSignal(stopping, "Loop stop cleanup");
+    store?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+
+test("Loop scan failures notify after three consecutive failures and reset after a complete scan", async () => {
+  vi.useFakeTimers();
+  const root = await mkdtemp(join(tmpdir(), "loop-scan-failure-"));
+  const failedWorkspace: LoopWorkspace = {
+    workspaceId: "loop-workspace-failing",
+    name: "Failing Tasks",
+    slug: "failing-tasks",
+  };
+  const otherWorkspace: LoopWorkspace = {
+    workspaceId: "loop-workspace-healthy",
+    name: "Healthy Tasks",
+    slug: "healthy-tasks",
+  };
+  const failedGroup = "loop-scan-failing-group";
+  const otherGroup = "loop-scan-healthy-group";
+  const botUid = "loop-scan-failure-bot";
+  const loop = loopFixture();
+  loop.workspaces.set(failedWorkspace.workspaceId, failedWorkspace);
+  loop.workspaces.set(otherWorkspace.workspaceId, otherWorkspace);
+  const failingWorkspaces = new Set<string>();
+  loop.beforeListTasks = async (workspaceId) => {
+    if (failingWorkspaces.has(workspaceId)) throw new Error("isolated scan failure");
+  };
+  const notifications: Array<{ groupId: string; workspaceId: string }> = [];
+  let store: ChannelStore | undefined;
+  let controller: LoopController | undefined;
+  try {
+    store = await openChannelStore(root);
+    store.setOwnerId(botUid, "owner-1");
+    controller = new LoopController({
+      store,
+      read: loop,
+      botUid,
+      validateTarget: async () => {},
+      deliver: async () => "accepted",
+      isStopping: () => false,
+      notifyFault: async () => {},
+      notifyScanFault: async (binding) => {
+        notifications.push({ groupId: binding.groupId, workspaceId: binding.workspaceId });
+      },
+    });
+    await controller.recover();
+    await controller.bind(failedGroup, failedWorkspace.workspaceId);
+    await controller.bind(otherGroup, otherWorkspace.workspaceId);
+    const polls = (workspaceId: string): number =>
+      loop.taskListCalls.filter((id) => id === workspaceId).length;
+    const pollAgain = async (): Promise<void> => {
+      const failedBefore = polls(failedWorkspace.workspaceId);
+      const otherBefore = polls(otherWorkspace.workspaceId);
+      vi.advanceTimersByTime(60_000);
+      await waitUntil(
+        () => polls(failedWorkspace.workspaceId) > failedBefore
+          && polls(otherWorkspace.workspaceId) > otherBefore,
+        "independent workspace scan cycle",
+      );
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    };
+
+    failingWorkspaces.add(failedWorkspace.workspaceId);
+    controller.start();
+    await waitUntil(() =>
+      polls(failedWorkspace.workspaceId) > 1 && polls(otherWorkspace.workspaceId) > 1,
+    "first failed and healthy workspace scans");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(notifications).toEqual([]);
+
+    failingWorkspaces.delete(failedWorkspace.workspaceId);
+    await pollAgain();
+    expect(notifications).toEqual([]);
+
+    failingWorkspaces.add(failedWorkspace.workspaceId);
+    await pollAgain();
+    await pollAgain();
+    expect(notifications).toEqual([]);
+    await pollAgain();
+    expect(notifications).toEqual([{ groupId: failedGroup, workspaceId: failedWorkspace.workspaceId }]);
+    await pollAgain();
+    expect(notifications).toHaveLength(1);
+
+    failingWorkspaces.delete(failedWorkspace.workspaceId);
+    await pollAgain();
+    failingWorkspaces.add(failedWorkspace.workspaceId);
+    await pollAgain();
+    await pollAgain();
+    expect(notifications).toHaveLength(1);
+    await pollAgain();
+    expect(notifications).toEqual([
+      { groupId: failedGroup, workspaceId: failedWorkspace.workspaceId },
+      { groupId: failedGroup, workspaceId: failedWorkspace.workspaceId },
+    ]);
+  } finally {
+    await controller?.stop();
+    vi.useRealTimers();
+    store?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a scan from a replaced workspace cannot overwrite its snapshot or notify for the new binding", async () => {
+  const root = await mkdtemp(join(tmpdir(), "loop-scan-binding-replace-"));
+  const oldWorkspace: LoopWorkspace = {
+    workspaceId: "loop-workspace-old-scan",
+    name: "Old Scan",
+    slug: "old-scan",
+  };
+  const newWorkspace: LoopWorkspace = {
+    workspaceId: "loop-workspace-new-scan",
+    name: "New Scan",
+    slug: "new-scan",
+  };
+  const botUid = "loop-scan-binding-bot";
+  const groupId = "loop-scan-binding-group";
+  const original = task("binding-scan-task", "Original persisted value");
+  const loop = loopFixture();
+  loop.workspaces.set(oldWorkspace.workspaceId, oldWorkspace);
+  loop.workspaces.set(newWorkspace.workspaceId, newWorkspace);
+  loop.tasks.set(oldWorkspace.workspaceId, [original]);
+  loop.tasks.set(newWorkspace.workspaceId, [task("new-binding-task", "New workspace value")]);
+  const scanStarted = Promise.withResolvers<void>();
+  const releaseScan = Promise.withResolvers<void>();
+  const scanObserved = Promise.withResolvers<void>();
+  let holdScan = true;
+  let store: ChannelStore | undefined;
+  let controller: LoopController | undefined;
+  let raw: Database | undefined;
+  const notifications: LoopBinding[] = [];
+  try {
+    store = await openChannelStore(root);
+    store.setOwnerId(botUid, "owner-1");
+    controller = new LoopController({
+      store,
+      read: loop,
+      botUid,
+      validateTarget: async () => {},
+      deliver: async () => "accepted",
+      isStopping: () => false,
+      notifyFault: async () => {},
+      notifyScanFault: async (binding) => { notifications.push(binding); },
+    });
+    await controller.recover();
+    await controller.bind(groupId, oldWorkspace.workspaceId);
+    loop.tasks.set(oldWorkspace.workspaceId, [task("binding-scan-task", "Stale candidate")]);
+    loop.afterListTasksSnapshot = async (workspaceId, snapshot) => {
+      if (workspaceId !== oldWorkspace.workspaceId || !holdScan) return;
+      holdScan = false;
+      expect(snapshot[0]?.title).toBe("Stale candidate");
+      scanStarted.resolve();
+      await releaseScan.promise;
+      scanObserved.resolve();
+    };
+    controller.start();
+    await waitForSignal(scanStarted.promise, "old workspace scan snapshot");
+
+    const replacement = await controller.bind(groupId, newWorkspace.workspaceId);
+    expect(replacement.changed).toBe(true);
+    expect(store.getLoopBinding(botUid, groupId)?.workspaceId).toBe(newWorkspace.workspaceId);
+    releaseScan.resolve();
+    await waitForSignal(scanObserved.promise, "stale workspace scan release");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    raw = new Database(store.path, { readonly: true });
+    const oldSnapshot = raw.query(
+      "SELECT task_json FROM loop_task_snapshots WHERE bot_uid = ? AND group_id = ? AND workspace_id = ? AND task_id = ?",
+    ).get(botUid, groupId, oldWorkspace.workspaceId, "binding-scan-task") as { task_json: string } | null;
+    expect(JSON.parse(oldSnapshot!.task_json).title).toBe(original.title);
+    expect(notifications).toEqual([]);
+  } finally {
+    releaseScan.resolve();
+    await controller?.stop();
+    raw?.close();
+    store?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("failed Loop scan fault handoff retries on a later poll without spamming after acceptance", async () => {
+  vi.useFakeTimers();
+  const root = await mkdtemp(join(tmpdir(), "loop-scan-alert-retry-"));
+  const workspace: LoopWorkspace = {
+    workspaceId: "loop-workspace-alert-retry",
+    name: "Alert Retry",
+    slug: "alert-retry",
+  };
+  const groupId = "loop-scan-alert-retry-group";
+  const botUid = "loop-scan-alert-retry-bot";
+  const loop = loopFixture();
+  loop.workspaces.set(workspace.workspaceId, workspace);
+  let scanFails = false;
+  loop.beforeListTasks = async (workspaceId) => {
+    if (scanFails && workspaceId === workspace.workspaceId) throw new Error("isolated scan failure");
+  };
+  let notificationAttempts = 0;
+  const notices: Array<{ groupId: string; workspaceId: string }> = [];
+  let store: ChannelStore | undefined;
+  let controller: LoopController | undefined;
+  try {
+    store = await openChannelStore(root);
+    store.setOwnerId(botUid, "owner-1");
+    controller = new LoopController({
+      store,
+      read: loop,
+      botUid,
+      validateTarget: async () => {},
+      deliver: async () => "accepted",
+      isStopping: () => false,
+      notifyFault: async () => {},
+      notifyScanFault: async (binding) => {
+        notificationAttempts += 1;
+        if (notificationAttempts === 1) throw new Error("isolated outbox persistence failure");
+        notices.push({ groupId: binding.groupId, workspaceId: binding.workspaceId });
+      },
+    });
+    await controller.recover();
+    await controller.bind(groupId, workspace.workspaceId);
+    scanFails = true;
+    controller.start();
+    const pollCount = (): number =>
+      loop.taskListCalls.filter((id) => id === workspace.workspaceId).length;
+    await waitUntil(() => pollCount() > 1, "first failed periodic scan");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const pollAgain = async (): Promise<void> => {
+      const before = pollCount();
+      vi.advanceTimersByTime(60_000);
+      await waitUntil(() => pollCount() > before, "next failed periodic scan");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    };
+
+    await pollAgain();
+    await pollAgain();
+    await waitUntil(() => notificationAttempts === 1, "first failed alert handoff");
+    expect(notices).toEqual([]);
+
+    await pollAgain();
+    await waitUntil(() => notificationAttempts === 2, "retry of failed alert handoff");
+    expect(notices).toEqual([{ groupId, workspaceId: workspace.workspaceId }]);
+    await pollAgain();
+    expect(notificationAttempts).toBe(2);
+  } finally {
+    const stopping = controller?.stop();
+    vi.useRealTimers();
+    if (stopping !== undefined) await waitForSignal(stopping, "scan alert test cleanup");
+    store?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a rejected stale scan alert cannot reset a replacement binding's failure episode", async () => {
+  vi.useFakeTimers();
+  const root = await mkdtemp(join(tmpdir(), "loop-scan-stale-alert-"));
+  const originalWorkspace: LoopWorkspace = {
+    workspaceId: "loop-workspace-stale-alert-a",
+    name: "Original alert workspace",
+    slug: "original-alert-workspace",
+  };
+  const replacementWorkspace: LoopWorkspace = {
+    workspaceId: "loop-workspace-stale-alert-b",
+    name: "Replacement alert workspace",
+    slug: "replacement-alert-workspace",
+  };
+  const groupId = "loop-scan-stale-alert-group";
+  const botUid = "loop-scan-stale-alert-bot";
+  const loop = loopFixture();
+  loop.workspaces.set(originalWorkspace.workspaceId, originalWorkspace);
+  loop.workspaces.set(replacementWorkspace.workspaceId, replacementWorkspace);
+  const failingWorkspaces = new Set<string>();
+  loop.beforeListTasks = async (workspaceId) => {
+    if (failingWorkspaces.has(workspaceId)) throw new Error("isolated scan failure");
+  };
+  const firstAlertStarted = Promise.withResolvers<void>();
+  const releaseFirstAlert = Promise.withResolvers<void>();
+  const firstAlertReturned = Promise.withResolvers<void>();
+  let attempts = 0;
+  const notices: Array<{ groupId: string; workspaceId: string }> = [];
+  let store: ChannelStore | undefined;
+  let controller: LoopController | undefined;
+  try {
+    store = await openChannelStore(root);
+    store.setOwnerId(botUid, "owner-1");
+    controller = new LoopController({
+      store,
+      read: loop,
+      botUid,
+      validateTarget: async () => {},
+      deliver: async () => "accepted",
+      isStopping: () => false,
+      notifyFault: async () => {},
+      notifyScanFault: async (binding) => {
+        attempts += 1;
+        if (attempts === 1) {
+          firstAlertStarted.resolve();
+          await releaseFirstAlert.promise;
+          firstAlertReturned.resolve();
+          throw new Error("old outbox write failed");
+        }
+        notices.push({ groupId: binding.groupId, workspaceId: binding.workspaceId });
+      },
+    });
+    await controller.recover();
+    await controller.bind(groupId, originalWorkspace.workspaceId);
+    failingWorkspaces.add(originalWorkspace.workspaceId);
+    controller.start();
+
+    const polls = (workspaceId: string): number =>
+      loop.taskListCalls.filter((id) => id === workspaceId).length;
+    const pollAgain = async (workspaceIds: string[]): Promise<void> => {
+      const before = new Map(workspaceIds.map((workspaceId) => [workspaceId, polls(workspaceId)]));
+      vi.advanceTimersByTime(60_000);
+      await waitUntil(
+        () => workspaceIds.every((workspaceId) => polls(workspaceId) > before.get(workspaceId)!),
+        "next independent scan cycle",
+      );
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    };
+    await waitUntil(() => polls(originalWorkspace.workspaceId) > 1, "first original workspace scan");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await pollAgain([originalWorkspace.workspaceId]);
+    await pollAgain([originalWorkspace.workspaceId]);
+    await waitForSignal(firstAlertStarted.promise, "first scan alert handoff");
+
+    failingWorkspaces.delete(originalWorkspace.workspaceId);
+    await controller.bind(groupId, replacementWorkspace.workspaceId);
+    await controller.bind(groupId, originalWorkspace.workspaceId);
+    failingWorkspaces.add(originalWorkspace.workspaceId);
+    await pollAgain([originalWorkspace.workspaceId]);
+    await pollAgain([originalWorkspace.workspaceId]);
+    await pollAgain([originalWorkspace.workspaceId]);
+    expect(attempts).toBe(2);
+    expect(notices).toEqual([{ groupId, workspaceId: originalWorkspace.workspaceId }]);
+
+    releaseFirstAlert.resolve();
+    await waitForSignal(firstAlertReturned.promise, "stale scan alert rejection");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await pollAgain([originalWorkspace.workspaceId]);
+    expect(attempts).toBe(2);
+  } finally {
+    releaseFirstAlert.resolve();
+    const stopping = controller?.stop();
+    vi.useRealTimers();
+    if (stopping !== undefined) await waitForSignal(stopping, "stale scan alert test cleanup");
+    store?.close();
+    await rm(root, { recursive: true, force: true });
   }
 });

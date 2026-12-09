@@ -24,6 +24,7 @@ import {
   inbound,
   submitAndWaitForIngressHandoff,
 } from "../fixtures/core-fakes.ts";
+import { createTestRegistrationGuard } from "../fixtures/test-registration-guard.ts";
 
 // Offline acceptance: real installed OMP RPC children talk only to this finite localhost model
 // and the in-memory FakeTransport. Run `bun tests/benchmarks/concurrency.ts` (or set
@@ -375,6 +376,7 @@ async function main(): Promise<void> {
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
+      if (request.method !== "POST") return new Response("not found", { status: 404 });
       let body: Record<string, unknown>;
       try {
         body = await request.json() as Record<string, unknown>;
@@ -500,7 +502,7 @@ exec git -C "$repo" worktree add -q -b "$branch" "$path"
     ompCommand: ompCommand!,
     extraArgs: [
       "--model", "local-concurrency/probe", "--no-skills", "--no-rules", "--no-context-files",
-      "--no-lsp", "--no-tools", "--config", join(root, "native.yml"),
+      "--no-lsp", "--config", join(root, "native.yml"),
     ],
     startupTimeoutMs: 30_000,
     cancelTimeoutMs: 3_000,
@@ -565,7 +567,7 @@ exec git -C "$repo" worktree add -q -b "$branch" "$path"
     recover: (processInfo) => realFactory.recover(processInfo),
   };
 
-  service = await createChannelService({ config, transport: activeTransport, workerFactory, worktrees });
+  service = await createChannelService({ config, transport: activeTransport, workerFactory, worktrees, botRegistration: createTestRegistrationGuard() });
   await service!.start();
   const activeStore = await openChannelStore(stateDir);
   store = activeStore;
@@ -821,7 +823,13 @@ try {
     stopModelServer?.();
     db?.close();
     store?.close();
-    const remainingRows = await processTable().catch(() => []);
+    let remainingRows = await processTable();
+    const daemonDeadline = Date.now() + 90_000;
+    while (Date.now() < daemonDeadline && remainingRows.some(row =>
+      ownedSubprocesses.get(row.pid) === row.identity && row.command.endsWith(" __omp_worker_daemon"))) {
+      await Bun.sleep(100);
+      remainingRows = await processTable();
+    }
     const remaining = [...ownedSubprocesses].filter(([pid, identity]) => remainingRows.some((row) => row.pid === pid && row.identity === identity));
     const liveWorkers = [...processes.keys()].filter(isAlive);
     if (succeeded) {

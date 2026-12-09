@@ -52,6 +52,7 @@ class CommitCall implements CommitWorker {
 
   run(): Promise<CommitResult> {
     this.runCalls += 1;
+    if (this.factory.openGateOnRun) this.options.onExecutionGateOpen?.();
     return this.factory.runHandler(this);
   }
 
@@ -64,8 +65,10 @@ class CommitCall implements CommitWorker {
 /** The service and SQLite/scheduler remain real; only the lower native CLI worker is controlled. */
 class ControlledCommitFactory {
   readonly calls: CommitCall[] = [];
+  readonly processIdentityPrefix = randomUUID();
   createHandler: (call: CommitCall) => Promise<void> = async () => {};
   runHandler: (call: CommitCall) => Promise<CommitResult> = async () => SUCCESS_RESULT;
+  openGateOnRun = true;
   stopHandler: (call: CommitCall) => Promise<boolean> = async () => true;
 
   async createCommit(options: CommitWorkerOptions): Promise<CommitWorker> {
@@ -74,7 +77,7 @@ class ControlledCommitFactory {
     options.onSpawn({
       pid: 900_000 + call.index,
       pgid: 900_000 + call.index,
-      identity: `fixture-commit-${call.index}`,
+      identity: `${this.processIdentityPrefix}-commit-${call.index}`,
       cwd: options.cwd,
     });
     await this.createHandler(call);
@@ -484,7 +487,7 @@ test("/commit uses the native worker as a durable task without prompting an OMP 
     expect(typeof commits.calls[0]?.options.onSpawn).toBe("function");
     expect(harness.workers.prompts).toHaveLength(0);
     expect(harness.workers.creations).toHaveLength(0);
-    expect(await taskMarkers(harness, task!.id)).toEqual({ prompt_started: 1, prompt_accepted: 0 });
+    expect(await taskMarkers(harness, task!.id)).toEqual({ prompt_started: 0, prompt_accepted: 0 });
     const reply = await waitForReply(harness, target, (text) => text.includes(HEAD_B.slice(0, 8)));
     expect(reply).not.toContain("stderr");
     await waitForReply(harness, target, (text) => text.includes("开始提交"));
@@ -1438,7 +1441,13 @@ test("a commit is blocked by an unconfirmed ordinary worker recorded in a reposi
       return false;
     };
     await send(harness, writerTarget, "cancel-unconfirmed-subdirectory-task", "/cancel");
-    await waitForStatus(harness.service, writerTarget, (status) => status.state === "cancelled");
+    const cancelReply = await waitForReply(
+      harness,
+      writerTarget,
+      (text) => text.includes("运行中的任务尚未确认停止"),
+    );
+    expect(cancelReply).toContain("任务保持未结算");
+    expect((await harness.service.status(writerTarget)).state).toBe("running");
     expect(worker.stopped).toBe(false);
 
     await send(harness, commitTarget, "commit-after-unconfirmed-subdirectory", "/commit");
@@ -1720,8 +1729,8 @@ test("shutdown fail-closes an in-flight commit and restart never replays its com
   }
 
   const rowAfterStop = await withStore(first.harness, (store) => store.getLatestTask(first.harness.bot.uid, target));
-  expect(rowAfterStop?.state).toBe("running");
-  expect(await taskMarkers(first.harness, rowAfterStop!.id)).toEqual({ prompt_started: 1, prompt_accepted: 0 });
+  expect(rowAfterStop).toMatchObject({ state: "running", nativeCommitGate: "open" });
+  expect(await taskMarkers(first.harness, rowAfterStop!.id)).toEqual({ prompt_started: 0, prompt_accepted: 0 });
 
   const restarted = await createCommitHarness({ root: first.harness.root, bot: first.harness.bot });
   try {
@@ -1730,11 +1739,155 @@ test("shutdown fail-closes an in-flight commit and restart never replays its com
     expect(restarted.commits.calls).toHaveLength(0);
     expect(restarted.harness.workers.prompts).toHaveLength(0);
     expect(restarted.harness.workers.creations).toHaveLength(0);
-    expect(harnessTexts(restarted.harness, target).join("\n")).toContain("无法确认 OMP 是否已接受");
+    expect(harnessTexts(restarted.harness, target).join("\n")).toContain("HEAD");
+    expect(harnessTexts(restarted.harness, target).join("\n")).toContain("工作区");
   } finally {
     await closeCoreHarness(restarted.harness);
   }
 });
+
+test("only a gate-closed native commit with its exact stopped process is requeued", async () => {
+  const first = await createCommitHarness();
+  const target = { channelType: 1 as const, channelId: "dm-commit-gate-closed-restart" };
+  const runGate = Promise.withResolvers<CommitResult>();
+  let taskId: string | undefined;
+  let nativeCommitProcess: TaskRecord["nativeCommitProcess"] = null;
+  try {
+    const repo = await createRepo(first.harness.root, "commit-gate-closed-checkout");
+    await bind(first.harness, target, repo);
+    first.commits.openGateOnRun = false;
+    first.commits.runHandler = async () => runGate.promise;
+    first.commits.stopHandler = async () => {
+      runGate.resolve(STOPPED_RESULT);
+      return true;
+    };
+
+    await send(first.harness, target, "commit-gate-closed", "/commit");
+    await waitUntil(
+      () => first.commits.calls.length === 1 && first.commits.calls[0]!.runCalls === 1,
+      "closed-gate commit run",
+    );
+    const running = await latestTask(first.harness, target);
+    if (running === null) throw new Error("native commit task was not persisted");
+    taskId = running.id;
+    nativeCommitProcess = running.nativeCommitProcess;
+    expect(running).toMatchObject({
+      state: "running",
+      nativeCommitGate: "closed",
+      nativeCommitProcess: {
+        pid: 900_000,
+        pgid: 900_000,
+      },
+    });
+  } finally {
+    runGate.resolve(STOPPED_RESULT);
+    await closeCoreHarness(first.harness, { remove: false });
+  }
+
+  if (taskId === undefined || nativeCommitProcess == null) {
+    throw new Error("native commit gate identity was not persisted");
+  }
+  const stoppedWorker = await withStore(first.harness, (store) =>
+    store.getWorkerLedger(first.harness.bot.uid, taskId!),
+  );
+  expect(stoppedWorker).toMatchObject({ state: "stopped", ...nativeCommitProcess });
+
+  const restarted = await createCommitHarness({ root: first.harness.root, bot: first.harness.bot });
+  try {
+    await waitForStatus(restarted.harness.service, target, (status) => status.state === "completed");
+    const recovered = await latestTask(restarted.harness, target);
+    expect(recovered).toMatchObject({
+      id: taskId,
+      state: "completed",
+      nativeCommitGate: "open",
+    });
+    expect(recovered?.nativeCommitProcess?.identity).not.toBe(nativeCommitProcess.identity);
+    expect(restarted.commits.calls).toHaveLength(1);
+    expect(restarted.harness.workers.prompts).toHaveLength(0);
+    expect(restarted.harness.workers.creations).toHaveLength(0);
+  } finally {
+    await closeCoreHarness(restarted.harness);
+  }
+});
+
+test("legacy native commit without gate evidence stays unknown after old worker exit", async () => {
+  const first = await createCommitHarness();
+  const target = { channelType: 1 as const, channelId: "dm-commit-legacy-restart" };
+  const taskId = "legacy-native-commit";
+  const messageId = "legacy-native-commit-message";
+  const sessionId = `session-${target.channelType}-${target.channelId}`;
+  let repo: string;
+  try {
+    repo = await createRepo(first.harness.root, "legacy-native-commit-checkout");
+    await bind(first.harness, target, repo);
+  } finally {
+    await closeCoreHarness(first.harness, { remove: false });
+  }
+
+  await withStore(first.harness, (store) => {
+    const claim = {
+      botUid: first.harness.bot.uid,
+      target,
+      messageId,
+      senderId: "owner-1",
+      text: "/commit",
+      supported: true,
+      kind: "command" as const,
+    };
+    expect(store.claimCommand(claim)).toBe(true);
+    expect(store.acceptCommitTask(claim, {
+      id: taskId,
+      botUid: first.harness.bot.uid,
+      ...target,
+      messageId,
+      senderId: "owner-1",
+      text: "/commit",
+      sessionId,
+      cwd: repo,
+      state: "queued",
+      resultText: null,
+      errorText: null,
+      messageSeq: 0,
+      historyEligible: false,
+      relaySuppressed: false,
+    })).toBe(true);
+    expect(store.markStarted(taskId)).toBe(true);
+    store.markTaskPromptStarted(taskId, sessionId);
+    store.recordWorker({
+      id: taskId,
+      botUid: first.harness.bot.uid,
+      sessionId,
+      sessionFile: join(repo, "legacy-session.jsonl"),
+      pid: 424_242,
+      pgid: 424_242,
+      identity: "legacy-commit-process",
+      cwd: repo,
+      moveTargetCwd: null,
+      state: "stopped",
+    });
+    expect(store.getTask(taskId)).toMatchObject({
+      nativeCommitGate: null,
+      nativeCommitProcess: null,
+    });
+  });
+
+  const restarted = await createCommitHarness({ root: first.harness.root, bot: first.harness.bot });
+  try {
+    await waitForStatus(restarted.harness.service, target, (status) => status.state === "interrupted");
+    expect(await latestTask(restarted.harness, target)).toMatchObject({
+      id: taskId,
+      state: "interrupted",
+      nativeCommitGate: null,
+      nativeCommitProcess: null,
+    });
+    expect(restarted.commits.calls).toHaveLength(0);
+    expect(harnessTexts(restarted.harness, target).join("\n")).toContain("HEAD");
+    expect(harnessTexts(restarted.harness, target).join("\n")).toContain("工作区");
+  } finally {
+    await closeCoreHarness(restarted.harness);
+  }
+});
+
 test("an undispatched durable commit stays queued when restart finds an unconfirmed worker in its worktree", async () => {
   const first = await createCommitHarness();
   const target = { channelType: 1 as const, channelId: "dm-commit-recovery-blocked" };
@@ -2200,7 +2353,7 @@ test("one commit card receives merged stages, the real HEAD result, and native c
     expect(reply).toContain(HEAD_B.slice(0, 8));
     const task = await latestTask(harness, target);
     expect(task?.state).toBe("completed");
-    expect(await taskMarkers(harness, task!.id)).toEqual({ prompt_started: 1, prompt_accepted: 0 });
+    expect(await taskMarkers(harness, task!.id)).toEqual({ prompt_started: 0, prompt_accepted: 0 });
   } finally {
     runGate.resolve(commitResult);
     vi.useRealTimers();

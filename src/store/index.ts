@@ -51,7 +51,7 @@ import type {
 import { allocateScheduleOrder, applySchema, transaction } from "./store-schema.ts";
 import { claimOwnerEnrollment, clearChatModel, clearThreadModel, ensureBinding, ensureBindingIfMatches, getBinding, getBotUid, getChatMode, getChatModel, getOwnerId, getThreadModel, grantAllowedChat, hasOwnerEnrollment, initializeBindingSessionFromTask, listAllowedChats, resolveChatModel, setBotUid, setChatMode, setChatModel, setOwnerId, setThreadModel, updateBindingSession } from "./store-chats.ts";
 import { acceptCommitTask, acceptTask, acceptTaskIf, cancelQueued, claimCommand, clearRestartNotices, clearTaskStopIntent, completeCommand, countQueuedTasks, failCommand, getActiveTask, getCommandClaimState, getLatestTask, getTask, getTaskByMessageId, getTaskFinalResultText, getTaskScheduleOrder, hasTaskStopIntent, isCommitTask, isTaskResuming, listQueuedTasks, listTasksWithCancelIntent, listTransferredLoopTasks, listUndispatchedLoopTasks, markCancelled, markCompleted, markFailed, markInterrupted, markStarted, markTaskPromptAccepted, markTaskPromptStarted, markTaskScheduleIdentityMixed, markTaskStopIntent, prepareTasksForRestart, releaseClaim, setTaskFinalResultText, suppressTaskRelay, cancelUndispatchedTask, LOOP_TRANSFER_ERROR_TEXT } from "./store-tasks.ts";
-import { deferRuntimeRecovery, hasAcceptedTaskPrompt, hasRatchetSession, hasUnconfirmedTaskPrompt, settleUndispatchedStartupFailure } from "./store-tasks.ts";
+import { deferRuntimeRecovery, hasAcceptedTaskPrompt, hasRatchetSession, hasUnconfirmedTaskPrompt, markNativeCommitGateClosed, markNativeCommitGateOpen, settleUndispatchedStartupFailure } from "./store-tasks.ts";
 import {
   beginTaskHostToolCall as recordTaskHostToolCallStarted,
   getTaskSettlementEvidence as readTaskSettlementEvidence,
@@ -71,7 +71,7 @@ import { confirmHostRemovalProcessExited, persistHostMergeRunEvidence as storePe
 import { bindHostMergeLeaseExecution as bindHostMergeExecution } from "./store-host-merges.ts";
 import { advanceHistoryLedger, clearContextLedger, commitContextInjection, commitHistoryInjection, getContextLedger, getHistoryLedger, prepareContextInjection, prepareHistoryInjection, pruneHistoryLedger } from "./store-ledgers.ts";
 import { acknowledgeTextOutbox, beginTextCreate, bindTextOutbox, commitTextStream, countPendingOutbox, countUnknownOutbox, enqueueOutbox, failTextOutbox, getBotEventCursor, getLatestFinalAssistantText, getOutbox, listPendingOutbox, listPendingOutboxTargets, listTextStream, markOutboxDead, markOutboxFailure, markOutboxSent, setBotEventCursor, updateTextOutbox } from "./store-outbox.ts";
-import { answerClosedQuestion, answerQuestion, answerQuestions, cancelQuestion, cancelQuestions, cancelTaskQuestions, createQuestion, getQuestion, listPendingQuestions, listQuestionsByCard, listTaskQuestions, markQuestionsSettled, pendingQuestionIds, reserveQuestionCardSeq, setQuestionCard, setQuestionsCard, updateQuestionPayloads } from "./store-questions.ts";
+import { answerClosedQuestion, answerQuestion, answerQuestions, cancelQuestion, cancelQuestions, cancelTaskQuestions, createQuestion, failQuestionTextDelivery, getQuestion, listPendingQuestions, listQuestionsByCard, listTaskQuestions, markQuestionsSettled, pendingQuestionIds, reserveQuestionCardSeq, setQuestionCard, setQuestionsCard, updateQuestionPayloads } from "./store-questions.ts";
 import { acceptChatGrantOperation, getChatGrantOperation, getChatGrantOperationByEvent, listPendingChatGrantOperations, markChatGrantConfigMirror, markChatGrantResultDelivered, nextChatGrantCardEditSeq } from "./store-grants.ts";
 import { acceptThreadWorkspaceOperation, addThreadWorkspaceIntentChannel, commitThreadWorkspaceBatch, completeThreadCreatorIntent, completeThreadWorkspaceIntent, failThreadWorkspaceIntent, finishThreadWorkspaceCleanup, finishThreadWorkspaceOperation, getLatestThreadWorkspaceOperation, getThreadWorkspace, getThreadWorkspaceCleanup, getThreadWorkspaceIntent, getThreadWorkspaceOperation, isThreadWorkspaceCleanupBlocked, isThreadWorkspaceIntentBlocked, isThreadWorkspaceOperationBlocked, isWorkspaceDirectoryOwned, listThreadWorkspaceCleanups, listThreadWorkspaceIntents, listThreadWorkspaceOperations, listThreadWorkspaces, listWorkspaceCwds, markThreadWorkspaceCleanupDeleted, markThreadWorkspaceCleanupUnknown, reconcileThreadWorkspaceCleanupDeleted, recoverThreadWorkspaceCleanups, releaseThreadWorkspaceCleanup, requestThreadWorkspaceOperationCancellation, reserveThreadWorkspaceCleanup, saveThreadWorkspace, saveThreadWorkspaceIntent, saveThreadWorkspaceWithOutbox, saveThreadWorkspaces, updateThreadWorkspaceOperation, updateThreadWorkspaceProjectIfMatches, workspaceDirectories } from "./store-workspaces.ts";
 import { completeThreadFork, getThreadFork, getThreadForkByTarget, listThreadForks, saveThreadFork } from "./store-forks.ts";
@@ -1081,6 +1081,14 @@ export class ChannelStore {
     return hasRatchetSession(this.db, botUid, target, sessionId);
   }
 
+  markNativeCommitGateClosed(taskId: string, process: WorkerProcess): boolean {
+    return markNativeCommitGateClosed(this.db, taskId, process);
+  }
+
+  markNativeCommitGateOpen(taskId: string, process: WorkerProcess): boolean {
+    return markNativeCommitGateOpen(this.db, taskId, process);
+  }
+
   /**
    * 发出 prompt 前调用：置 `prompt_started` 并记录真实会话身份（同时清掉旧的接受回执）。行必须
    * 处于 `started` 且未标记过，否则抛错（拿错行或重复标记都会覆盖恢复所需的会话身份）。
@@ -1642,6 +1650,16 @@ export class ChannelStore {
     return listPendingQuestions(this.db, botUid, target);
   }
 
+  failQuestionTextDelivery(
+    botUid: string,
+    target: ChatTarget,
+    taskId: string,
+    questionIds: readonly string[],
+    notice: OutboxInsert,
+  ): number {
+    return failQuestionTextDelivery(this.db, botUid, target, taskId, questionIds, notice);
+  }
+
   answerQuestion(id: string, botUid: string, target: ChatTarget, answer: string, answeredBy: string | null): boolean {
     return answerQuestion(this.db, id, botUid, target, answer, answeredBy);
   }
@@ -1804,6 +1822,13 @@ export class ChannelStore {
 
   listWatchRecords(botUid?: string): WatchRecord[] {
     return storeWatch.listWatchRecords(this.db, botUid);
+  }
+  listWatchFailureNotices(botUid: string, limit: number, afterId?: string): WatchRecord[] {
+    return storeWatch.listWatchFailureNotices(this.db, botUid, limit, afterId);
+  }
+
+  isCurrentWatchFailureNotice(botUid: string, target: ChatTarget, watchId: string): boolean {
+    return storeWatch.isCurrentWatchFailureNotice(this.db, botUid, target, watchId);
   }
 
   listActiveWatchRecords(botUid?: string): WatchRecord[] {

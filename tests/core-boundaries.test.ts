@@ -31,6 +31,7 @@ import {
   waitForIngressJob,
   waitForStatus,
 } from "./fixtures/core-fakes";
+import { createTestRegistrationGuard } from "./fixtures/test-registration-guard.ts";
 
 interface Gate {
   readonly promise: Promise<void>;
@@ -291,7 +292,7 @@ async function createBoundaryHarness(options: BoundaryHarnessOptions = {}): Prom
     stateDir,
     homeDir: root,
   };
-  const service = await createChannelService({ config, transport, workerFactory: workers });
+  const service = await createChannelService({ config, transport, workerFactory: workers, botRegistration: createTestRegistrationGuard() });
   if (options.start ?? true) await service.start();
   return { root, stateDir, config, bot, transport, workers, service };
 }

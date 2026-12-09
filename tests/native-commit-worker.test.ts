@@ -86,11 +86,13 @@ type Harness = {
   createWorker(
     model?: string,
     onProgress?: (event: NativeCommitProgressEvent) => void,
+    onExecutionGateOpen?: () => void,
   ): Promise<{ worker: CommitWorker; processInfo: WorkerProcess }>;
   createWorkerAt(
     cwd: string,
     model?: string,
     onProgress?: (event: NativeCommitProgressEvent) => void,
+    onExecutionGateOpen?: () => void,
   ): Promise<{ worker: CommitWorker; processInfo: WorkerProcess }>;
   run(worker: CommitWorker): Promise<CommitResult>;
 };
@@ -187,6 +189,7 @@ async function withHarness<T>(
       cwd: string,
       model?: string,
       onProgress?: (event: NativeCommitProgressEvent) => void,
+      onExecutionGateOpen?: () => void,
     ): Promise<{ worker: CommitWorker; processInfo: WorkerProcess }> => {
       let processInfo: WorkerProcess | undefined;
       const options: CommitWorkerOptions = {
@@ -196,6 +199,7 @@ async function withHarness<T>(
           processInfo = info;
         },
         ...(onProgress === undefined ? {} : { onProgress }),
+        ...(onExecutionGateOpen === undefined ? {} : { onExecutionGateOpen }),
       };
       const worker = await factory.createCommit(options);
       if (!processInfo) throw new Error("commit worker did not report its managed process");
@@ -207,7 +211,8 @@ async function withHarness<T>(
       initialHead,
       config,
       factory,
-      createWorker: (model, onProgress) => createWorkerAt(root, model, onProgress),
+      createWorker: (model, onProgress, onExecutionGateOpen) =>
+        createWorkerAt(root, model, onProgress, onExecutionGateOpen),
       createWorkerAt,
       run: (worker) => {
         const promise = worker.run();
@@ -274,15 +279,36 @@ function processesContaining(text: string): number[] {
 
 test("run 前无 Git 副作用，执行后返回真实 HEAD 变化", () =>
   withHarness("commit", async (harness) => {
-    const { worker } = await harness.createWorker();
+    let gateOpened = false;
+    const { worker } = await harness.createWorker(undefined, undefined, () => {
+      gateOpened = true;
+    });
+    expect(gateOpened).toBe(false);
     expect(existsSync(harness.config.pidPath)).toBe(false);
     expect(git(harness.root, "rev-parse", "HEAD")).toBe(harness.initialHead);
 
     const result = await harness.run(worker);
     const headAfter = git(harness.root, "rev-parse", "HEAD");
+    expect(gateOpened).toBe(true);
     expect(result).toMatchObject({ exitCode: 0, headBefore: harness.initialHead, headAfter });
     expect(headAfter).not.toBe(harness.initialHead);
     expect(git(harness.root, "status", "--porcelain")).toBe("");
+  }));
+
+
+
+test("执行门持久化回调失败时 CLI 仍被 gate 挡住", () =>
+  withHarness("commit", async (harness) => {
+    let gateOpenAttempted = false;
+    const { worker } = await harness.createWorker(undefined, undefined, () => {
+      gateOpenAttempted = true;
+      throw new Error("gate persistence failed");
+    });
+
+    await expect(harness.run(worker)).rejects.toThrow("gate persistence failed");
+    expect(gateOpenAttempted).toBe(true);
+    expect(existsSync(harness.config.startedPath)).toBe(false);
+    expect(git(harness.root, "rev-parse", "HEAD")).toBe(harness.initialHead);
   }));
 
 test("native CLI 成功退出但 HEAD 未变时不返回提交内容", () =>

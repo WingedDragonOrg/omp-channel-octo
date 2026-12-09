@@ -46,6 +46,7 @@ import {
   validateThreadCreation,
   type ThreadWorkspaceBatchResult,
   type ThreadWorkspaceOperationHost,
+  type ThreadWorkspaceOperationReconciliationRequest,
   type ValidatedThreadCreation,
 } from "./workspace/thread-workspaces.ts";
 import { taskTarget } from "./target.ts";
@@ -231,6 +232,18 @@ export interface HostToolHost {
     signal: AbortSignal,
     toolCallId?: string,
   ): Promise<string>;
+  reconcileThreadWorkspaceOperation(
+    task: TaskRecord,
+    target: ChatTarget,
+    request: ThreadWorkspaceOperationReconciliationRequest,
+    signal: AbortSignal,
+  ): Promise<string>;
+  reconcileThreadFork(
+    task: TaskRecord,
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+    toolCallId?: string,
+  ): Promise<string>;
 
   /**
    * `ask`：提问并等待答案。`toolCallId` 是 OMP 给这次工具调用的身份（retry 重执行同一个调用时
@@ -271,6 +284,8 @@ const MANAGEMENT_BASE_ACTIONS = [
   "create-thread",
   "thread-info",
   "thread-workspace-add",
+  "thread-workspace-reconcile",
+  "thread-fork-reconcile",
   "thread-members",
   "thread-listen",
   "thread-join",
@@ -1341,11 +1356,11 @@ export function createHostTools(host: HostToolHost, task: TaskRecord): HostTool[
   const managementTool: HostTool = {
     name: "octo_management",
     description:
-      "管理当前群/线程：读取与管理群信息、共享说明和 thread。create-thread 必须提供完整任务 worktree_name 以创建独立工作区；显式 projects（包括 single）的每项 projects[].name 独立生成稳定项目目录 slug，必须是互不冲突的 ASCII 名称。名称不翻译、不截断，无法规范化或发生冲突时请改用明确限定名（如 admin-web、customer-web）。单项目省略 layout 表示 single，多项目明确选择 shared 或 separate。background 只描述用途与实际路径；listen 与派发/合并策略按各字段说明。create-thread 可选 task_id 将新线程创建并关联当前 Loop task；thread-bind 可显式改绑 task_id。thread-dispatch 的 task_id 必须已经关联到目标子区。thread-send-parent 仅从当前子区向其持久创建方提交显式业务输入：始终独立排队，listen=off 仍有效，不表示已处理，也不会充当 ask 回答。thread-delete-reconcile inspect 查看本地记录，verify 只凭精确持久证据认回；task_id 不指定 workspace，所有动作仅作用于本群当前绑定 workspace。",
+      "管理当前群/线程：读取与管理群信息、共享说明和 thread。create-thread 必须提供完整任务 worktree_name 以创建独立工作区；显式 projects（包括 single）的每项 projects[].name 独立生成稳定项目目录 slug，必须是互不冲突的 ASCII 名称。名称不翻译、不截断，无法规范化或发生冲突时请改用明确限定名（如 admin-web、customer-web）。单项目省略 layout 表示 single，多项目明确选择 shared 或 separate。background 只描述用途与实际路径；listen 与派发/合并策略按各字段说明。create-thread 可选 task_id 将新线程创建并关联当前 Loop task；thread-bind 可显式改绑 task_id。thread-dispatch 的 task_id 必须已经关联到目标子区。thread-send-parent 仅从当前子区向其持久创建方提交显式业务输入：始终独立排队，listen=off 仍有效，不表示已处理，也不会充当 ask 回答。thread-delete-reconcile inspect 查看本地记录，verify 只凭精确持久证据认回；workspace reconcile 仅按精确 operation receipt/process ledger/session 身份恢复，未知不重做，abandon 必须由持久 owner 对精确快照确认且不删除/迁移/认领资源；fork reconcile 的远端同名子区不是原操作证明，接受重复风险须由持久 owner 对精确快照确认，并仅发起一个新的明确 fork 操作。",
     parameters: {
       type: "object",
       properties: {
-        action: { type: "string", enum: actions, description: `${actions.join(" | ")}. thread-delete-reconcile 的 inspect/verify 只读原身份记录与精确证据，不会再次删除或重放清理；thread-create-reconcile 先 verify/preview，再由持久 owner 答复精确清单，最后用 plan_id execute；不接受 confirm 参数。` },
+        action: { type: "string", enum: actions, description: `${actions.join(" | ")}. thread-delete-reconcile 的 inspect/verify 只读原身份记录与精确证据，不会再次删除或重放清理；thread-create-reconcile 先 verify/preview，再由持久 owner 答复精确清单，最后用 plan_id execute；thread-workspace-reconcile 与 thread-fork-reconcile 使用 inspect/verify/preview/execute，未知远端/工作区结果不会按名称或进程退出推断成功/失败，不接受 confirm 参数。` },
         short_id: {
           type: "string",
           description:
@@ -1361,15 +1376,15 @@ export function createHostTools(host: HostToolHost, task: TaskRecord): HostTool[
         mode: {
           type: "string",
           enum: ["inspect", "verify", "preview", "execute"],
-          description: "thread-delete-reconcile：inspect 只读本地结果；verify 核对远端与精确持久证据。thread-create-reconcile：verify 只读核实；preview 生成精确清单并要求 owner 答复；execute 按精确 operation 与授权清单重新验证并执行已授权的 plan_id。",
+          description: "thread-delete-reconcile: inspect 只读本地结果；verify 核对远端与精确持久证据。thread-create-reconcile: verify 只读核实；preview 生成精确清单并要求 owner 答复；execute 按精确 operation 与授权清单重新验证。thread-workspace-reconcile/thread-fork-reconcile: inspect/verify 只读查看或按原身份精确恢复；preview 仅提出具体持久 owner 问题；execute 只接受与该 owner 答复和当前 operation 快照绑定的 plan_id。",
         },
         operation_id: {
           type: "string",
-          description: "thread-create-reconcile 的 verify/preview：精确 Loop creation operation_id；不得按 task 名称猜测。",
+          description: "thread-create-reconcile、thread-workspace-reconcile、thread-fork-reconcile：精确持久 operation_id；不得按名称、路径或候选远端资源猜测。",
         },
         plan_id: {
           type: "string",
-          description: "thread-create-reconcile 的 execute：由 preview 返回的唯一持久计划 id。",
+          description: "thread-create/workspace/fork reconcile execute：由 preview 生成并绑定精确 operation、风险及快照的 owner approval plan_id。",
         },
         text: {
           type: "string",
@@ -1740,6 +1755,64 @@ async function runManagementTool(
         task,
         { channelId: thread.channelId, channelType: 5 },
         args,
+        signal,
+        toolCallId,
+      );
+    }
+    case "thread-workspace-reconcile": {
+      const allowed = new Set(["action", "short_id", "mode", "operation_id", "plan_id"]);
+      for (const key of Object.keys(args)) {
+        if (!allowed.has(key)) throw new Error(`thread-workspace-reconcile 不接受参数 ${key}`);
+      }
+      const mode = optionalText("mode");
+      if (mode !== "inspect" && mode !== "verify" && mode !== "preview" && mode !== "execute") {
+        throw new Error("thread-workspace-reconcile mode must be inspect, verify, preview, or execute");
+      }
+      const operationId = namedText("operation_id", MAX_MANAGEMENT_NAME_CHARS);
+      const planId = optionalText("plan_id");
+      if (mode === "execute") {
+        if (planId === undefined || planId.trim().length === 0) throw new Error("execute requires plan_id");
+      } else if (planId !== undefined) {
+        throw new Error(`${mode} does not accept plan_id`);
+      }
+      const thread = await transport.getThread(groupId, threadId(), signal);
+      assertThreadBelongsToGroup(groupId, thread);
+      return host.reconcileThreadWorkspaceOperation(
+        task,
+        { channelId: thread.channelId, channelType: 5 },
+        {
+          mode,
+          operationId,
+          ...(planId === undefined ? {} : { planId }),
+          ...(toolCallId === undefined ? {} : { toolCallId }),
+        },
+        signal,
+      );
+    }
+    case "thread-fork-reconcile": {
+      const allowed = new Set(["action", "mode", "operation_id", "plan_id"]);
+      for (const key of Object.keys(args)) {
+        if (!allowed.has(key)) throw new Error(`thread-fork-reconcile 不接受参数 ${key}`);
+      }
+      const mode = optionalText("mode");
+      if (mode !== "inspect" && mode !== "verify" && mode !== "preview" && mode !== "execute") {
+        throw new Error("thread-fork-reconcile mode must be inspect, verify, preview, or execute");
+      }
+      const operationId = namedText("operation_id", MAX_MANAGEMENT_NAME_CHARS);
+      const planId = optionalText("plan_id");
+      if (mode === "execute") {
+        if (planId === undefined || planId.trim().length === 0) throw new Error("execute requires plan_id");
+      } else if (planId !== undefined) {
+        throw new Error(`${mode} does not accept plan_id`);
+      }
+      return host.reconcileThreadFork(
+        task,
+        {
+          action: "thread-fork-reconcile",
+          mode,
+          operation_id: operationId,
+          ...(planId === undefined ? {} : { plan_id: planId }),
+        },
         signal,
         toolCallId,
       );

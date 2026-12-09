@@ -1,3 +1,4 @@
+import { sourceCliCommand } from "../fixtures/cli-process.ts";
 import assert from "node:assert/strict";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
@@ -1302,7 +1303,7 @@ async function main(): Promise<void> {
   async function launch(withDecisions: boolean, auditPath: string): Promise<{ child: Bun.Subprocess; connection: FixtureConnection }> {
     await writeConfig(withDecisions, auditPath);
     const child = Bun.spawn(
-      [process.execPath, join(checkout, "src/cli.ts"), "run", "--config", configPathFor(withDecisions)],
+      sourceCliCommand(root, ["run", "--config", configPathFor(withDecisions)]),
       {
         cwd: root,
         env: baseEnvironment,

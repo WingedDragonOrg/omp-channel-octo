@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { waitForFixture } from "./octo-protocol-server.ts";
 
 export interface ObservedCli {
@@ -5,12 +6,23 @@ export interface ObservedCli {
   waitFor<T>(read: () => T | undefined, timeoutMs: number, description: string): Promise<T>;
 }
 
-/** CLI protocol tests own their HOME and do not expose an HTTP status listener. */
+const CLI_RUNNER_PATH = resolve(import.meta.dir, "cli-runner.ts");
+
+/** Run the real CLI entry point with a code-injected isolated account home. */
+export function sourceCliCommand(
+  accountHome: string,
+  args: string[],
+  runtimeArgs: string[] = [],
+): string[] {
+  return [process.execPath, ...runtimeArgs, CLI_RUNNER_PATH, accountHome, ...args];
+}
+
+/** Fixtures isolate user state and TMPDIR while the CLI runner injects an isolated account home. */
 export function cliEnvironment(home: string, overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !key.startsWith("OMP_CHANNEL_OCTO_HTTP_")),
   );
-  return { ...env, HOME: home, TZ: "UTC", OMP_CHANNEL_OCTO_HTTP_ENABLED: "false", ...overrides };
+  return { ...env, HOME: home, TMPDIR: home, TZ: "UTC", OMP_CHANNEL_OCTO_HTTP_ENABLED: "false", ...overrides };
 }
 
 /** Drain both pipes immediately and report an exited CLI instead of waiting for a missing reply. */

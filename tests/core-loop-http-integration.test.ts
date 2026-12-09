@@ -217,6 +217,7 @@ async function withHarness(
       deliver: async () => "not-accepted",
       isStopping: () => false,
       notifyFault: async () => {},
+      notifyScanFault: async () => {},
     });
     await controller.recover();
     await run({ root, api, store, controller });
@@ -363,5 +364,39 @@ test("a failed task-detail read during replacement leaves the existing workspace
     expect(readPersistedState(store)).toEqual(beforeFailure);
     expect(api.requests.some(({ url, workspaceId }) =>
       url.pathname === `/fleet/api/v1/tasks/${TASK_ID}` && workspaceId === replacementId)).toBe(true);
+  });
+});
+
+test("periodic Loop scans persist a snapshot only after all pages are read", async () => {
+  const state = emptyApiState();
+  state.workspaceDetails.set(
+    WORKSPACE_ID,
+    workspaceDetailRecord(WORKSPACE_ID, "Paged workspace", "paged-workspace"),
+  );
+  state.taskLists.set(WORKSPACE_ID, []);
+
+  await withHarness(state, async ({ api, controller, store }) => {
+    await controller.bind(GROUP_ID, WORKSPACE_ID);
+    state.taskLists.set(WORKSPACE_ID, Array.from({ length: 101 }, (_, index) => {
+      const taskId = index === 0
+        ? TASK_ID
+        : `00000000-0000-4000-8000-${String(200 + index).padStart(12, "0")}`;
+      return taskRecord(WORKSPACE_ID, taskId);
+    }));
+    controller.start();
+
+    let snapshotCount = 0;
+    for (let attempt = 0; attempt < 300; attempt += 1) {
+      snapshotCount = readPersistedState(store).snapshots.length;
+      if (snapshotCount === 101) break;
+      await Bun.sleep(0);
+    }
+    expect(snapshotCount).toBe(101);
+    const scanPages = api.requests
+      .filter(({ url }) => url.pathname === "/fleet/api/v1/tasks")
+      .map(({ url }) => url.searchParams.get("page"));
+    expect(scanPages).toEqual(["1", "1", "2"]);
+    expect(readPersistedState(store).snapshots.some(({ task_id }) => task_id === TASK_ID)).toBe(true);
+    await controller.stop();
   });
 });

@@ -1315,8 +1315,25 @@ test("an answer to a recovered turn's question is not replayed as new work", asy
       botUid: first.bot.uid,
       taskId: "recovery-answer-task",
       ...target,
-      payload: JSON.stringify({ question: "继续吗", toolCallId: "call-recovery-answer" }),
+      payload: JSON.stringify({
+        question: "继续吗",
+        toolCallId: "call-recovery-answer",
+        textOutboxIds: ["recovery-answer-question-text"],
+        textOutboxHash: createHash("sha256").update("问题：继续吗").digest("hex"),
+      }),
     });
+    store.enqueueOutbox({
+      id: "recovery-answer-question-text",
+      botUid: first.bot.uid,
+      taskId: "recovery-answer-task",
+      ...target,
+      kind: "text",
+      text: "问题：继续吗",
+      path: null,
+      fileKind: null,
+      clientMsgNo: "recovery-answer-question-text",
+    });
+    store.markOutboxSent("recovery-answer-question-text");
   });
 
   const restarted = await createCoreHarness({ root: first.root, bot: first.bot, prompt: recordingPrompt });
@@ -1869,14 +1886,38 @@ for (const mismatch of [false, true]) {
         expect(store.markStarted(taskId)).toBe(true);
         store.markTaskPromptStarted(taskId, snapshot.sessionId);
         store.markTaskPromptAccepted(taskId);
+        const questionText = "问题：Continue?\n直接回复即可，内容会作为答案返回。";
+        const textOutboxId = "fixture-existing-ask-text";
+        const textOutboxHash = createHash("sha256").update(questionText).digest("hex");
         store.createQuestion({
           id: questionId,
           botUid: bot.uid,
           taskId,
           ...target,
-          payload: JSON.stringify({ question: "Continue?", toolCallId: "fixture-tool-call-1" }),
+          payload: JSON.stringify({
+            question: "Continue?",
+            toolCallId: "fixture-tool-call-1",
+            ...(mismatch ? {} : {
+              askGroup: "fixture-tool-call-1",
+              textOutboxIds: [textOutboxId],
+              textOutboxHash,
+            }),
+          }),
         });
-        if (!mismatch) store.setQuestionCard(questionId, "fixture-existing-ask-card");
+        if (!mismatch) {
+          store.enqueueOutbox({
+            id: textOutboxId,
+            botUid: bot.uid,
+            ...target,
+            taskId,
+            kind: "text",
+            text: questionText,
+            path: null,
+            fileKind: null,
+            clientMsgNo: textOutboxId,
+          });
+          store.markOutboxSent(textOutboxId);
+        }
         seedQueuedTask(store, taskRow({
           id: "independent-task",
           botUid: bot.uid,

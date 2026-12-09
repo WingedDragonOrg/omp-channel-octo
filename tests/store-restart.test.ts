@@ -364,6 +364,8 @@ test("旧库升级只记账不改状态，启动恢复才结算歧义 started �
       sessionId: "session-legacy-started",
       errorText: null,
       resultText: null,
+      nativeCommitGate: null,
+      nativeCommitProcess: null,
     });
     expect(upgraded.getTask("legacy-done")?.state).toBe("completed");
 

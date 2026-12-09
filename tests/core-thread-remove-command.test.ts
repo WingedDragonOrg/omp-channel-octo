@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { expect, test } from "bun:test";
 import { access, chmod, lstat, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
@@ -23,9 +24,11 @@ import {
   type FakePrompt,
   FakeTransport,
   waitForStatus,
+  submitAndWaitForIngressHandoff,
 } from "./fixtures/core-fakes.ts";
 import { createExecutionTracker, encodeExecutionSnapshot } from "../src/cards/execution-tracker.ts";
 import { ThreadArchiveScheduler } from "../src/threads/thread-archive.ts";
+import { splitUtf8 } from "../src/outbox.ts";
 
 type ThreadTarget = { channelType: 5; channelId: string };
 type RecordedRemovalRequest = Omit<WorktreeRemovalRequest, "lifecycle">;
@@ -38,7 +41,8 @@ type RemovalBehavior = (
 
 const REMOVE_GROUP = "group-tools";
 const REMOVE_RECOVERY_BODY = "恢复中的正文待投递。";
-const REMOVE_RECOVERY_RECEIPT = "恢复的本地清理回执。";
+const REMOVE_RECOVERY_RECEIPT = "确认本地清理回执；".repeat(400);
+const REMOVE_RECOVERY_RECEIPT_ID = "remove-recovery-receipt";
 const INCOMPLETE_WORKSPACE_NOTICE = "当前子区工作区未就绪或资源已缺失，未接收任务。";
 
 function ownerMessage(
@@ -277,22 +281,33 @@ class RecoveryBlockedTransport extends FakeTransport {
   readonly recoveryBodySent = Promise.withResolvers<void>();
   readonly releaseRecoveryBody = Promise.withResolvers<void>();
   readonly recoveryReceiptSent = Promise.withResolvers<void>();
+  readonly recoveryReceiptPartIds: string[] = [];
+  readonly recoveryFirstPartStarted = Promise.withResolvers<void>();
+  readonly releaseRecoveryFirstPart = Promise.withResolvers<void>();
 
   override async sendText(
     ...args: Parameters<FakeTransport["sendText"]>
   ): ReturnType<FakeTransport["sendText"]> {
-    const [, text] = args;
+    const [, text, clientMsgNo] = args;
     if (text === REMOVE_RECOVERY_BODY) {
       this.recoveryBodyStarted.resolve();
       await this.releaseRecoveryBody.promise;
+    }
+    const receiptPart = clientMsgNo.startsWith(REMOVE_RECOVERY_RECEIPT_ID);
+    if (receiptPart && clientMsgNo !== REMOVE_RECOVERY_RECEIPT_ID) {
+      this.recoveryFirstPartStarted.resolve();
+      await this.releaseRecoveryFirstPart.promise;
     }
     const receipt = await super.sendText(...args);
     if (text === REMOVE_RECOVERY_BODY) {
       this.removalTimeline.push("body-sent");
       this.recoveryBodySent.resolve();
-    } else if (text === REMOVE_RECOVERY_RECEIPT) {
-      this.removalTimeline.push("receipt-sent");
-      this.recoveryReceiptSent.resolve();
+    } else if (receiptPart) {
+      this.recoveryReceiptPartIds.push(clientMsgNo);
+      if (clientMsgNo === REMOVE_RECOVERY_RECEIPT_ID) {
+        this.removalTimeline.push("receipt-sent");
+        this.recoveryReceiptSent.resolve();
+      }
     }
     return receipt;
   }
@@ -311,8 +326,11 @@ class RecoveryBlockedTransport extends FakeTransport {
   ): Promise<void> {
     const channelId = `${groupId}____${shortId}`;
     this.removalTimeline.push(
-      this.sent.some(({ target, text }) =>
-        target.channelType === 5 && target.channelId === channelId && text === REMOVE_RECOVERY_RECEIPT,
+      this.sent.filter(({ target, clientMsgNo }) =>
+        target.channelType === 5 && target.channelId === channelId && clientMsgNo.startsWith(REMOVE_RECOVERY_RECEIPT_ID),
+      ).length === splitUtf8(REMOVE_RECOVERY_RECEIPT).length
+      && this.sent.some(({ target, clientMsgNo }) =>
+        target.channelType === 5 && target.channelId === channelId && clientMsgNo === REMOVE_RECOVERY_RECEIPT_ID,
       )
         ? "archive-after-receipt"
         : "archive-before-receipt",
@@ -961,7 +979,13 @@ test("a recovered removal receipt stays behind terminal-card drain and never ret
     const workspace = await seedOwnedWorkspace(original, target);
     const project = workspace.record.projects[0]!;
     const command = removalCommand(original, target, "remove-recovery-command");
-    const receiptOutboxId = "remove-recovery-receipt";
+    const receiptOutboxId = REMOVE_RECOVERY_RECEIPT_ID;
+    const receiptParts = splitUtf8(REMOVE_RECOVERY_RECEIPT).map((text, index, parts) => ({
+      id: index === parts.length - 1
+        ? receiptOutboxId
+        : `${receiptOutboxId.slice(0, 24)}${createHash("sha256").update(`${receiptOutboxId}:${index}`).digest("hex").slice(0, 12)}`,
+      text,
+    }));
     await rm(project.path!, { recursive: true, force: true });
     await closeCoreHarness(original, { remove: false });
     originalStopped = true;
@@ -982,7 +1006,7 @@ test("a recovered removal receipt stays behind terminal-card drain and never ret
         supported: command.supported,
         kind: "command",
       })).toBe(true);
-      store.advanceThreadArchiveGeneration(original.bot.uid, target);
+      const archiveGeneration = store.advanceThreadArchiveGeneration(original.bot.uid, target);
       store.enqueueOutbox({
         id: "remove-recovery-body",
         botUid: original.bot.uid,
@@ -993,6 +1017,18 @@ test("a recovered removal receipt stays behind terminal-card drain and never ret
         path: null,
         fileKind: null,
         clientMsgNo: "remove-recovery-body",
+      });
+      const firstReceiptPart = receiptParts[0]!;
+      store.enqueueOutbox({
+        id: firstReceiptPart.id,
+        botUid: original.bot.uid,
+        ...target,
+        taskId: null,
+        kind: "text",
+        text: firstReceiptPart.text,
+        path: null,
+        fileKind: null,
+        clientMsgNo: firstReceiptPart.id,
       });
       store.reserveHostRemovalLease({
         id: "remove-recovery-lease",
@@ -1005,6 +1041,7 @@ test("a recovered removal receipt stays behind terminal-card drain and never ret
         senderId: command.senderId,
         messageSeq: command.messageSeq,
         receiptOutboxId,
+        archiveGeneration,
       });
       store.persistHostRemovalOutcome("remove-recovery-lease", {
         kind: "complete",
@@ -1039,10 +1076,16 @@ test("a recovered removal receipt stays behind terminal-card drain and never ret
     expect(await settlesWithin(transport.recoveryBodyStarted.promise, 1_000)).toBe(true);
     expect(transport.managementCalls.filter(({ action }) => action === "thread-archive")).toEqual([]);
     transport.releaseRecoveryBody.resolve();
+    expect(await settlesWithin(transport.recoveryBodySent.promise, 1_000)).toBe(true);
+    expect(await settlesWithin(transport.recoveryFirstPartStarted.promise, 1_000)).toBe(true);
+    expect(transport.managementCalls.filter(({ action }) => action === "thread-archive")).toEqual([]);
+    transport.releaseRecoveryFirstPart.resolve();
     expect(await settlesWithin(transport.recoveryReceiptSent.promise, 1_000)).toBe(true);
     expect(await waitForAction(restarted, "thread-archive")).toBe(true);
     expect(worktrees.requests).toEqual([]);
     expect(transport.removalTimeline).toEqual(["body-sent", "receipt-sent", "archive-after-receipt"]);
+    expect(transport.recoveryReceiptPartIds).toEqual(receiptParts.map(part => part.id));
+    expect(new Set(transport.recoveryReceiptPartIds).size).toBe(receiptParts.length);
     await withStore(restarted, (store) => {
       expect(store.listHostRemovalLeases(restarted!.bot.uid)).toEqual([]);
       expect(store.getCommandClaimState(restarted!.bot.uid, target, command.messageId)).toBe("completed");
@@ -1050,6 +1093,7 @@ test("a recovered removal receipt stays behind terminal-card drain and never ret
     });
   } finally {
     transport?.releaseRecoveryBody.resolve();
+    transport?.releaseRecoveryFirstPart.resolve();
     transport?.releaseRecoveryEdit.resolve();
     if (restarted) {
       await closeCoreHarness(restarted);
@@ -1062,6 +1106,173 @@ test("a recovered removal receipt stays behind terminal-card drain and never ret
     } else {
       await closeCoreHarness(original);
     }
+  }
+});
+
+for (const cancelled of [false, true]) {
+  test(`removal archive ${cancelled ? "stays cancelled after new input" : "survives another restart while its receipt waits"}`, async () => {
+    const target: ThreadTarget = { channelType: 5, channelId: `${REMOVE_GROUP}____remove-restart-${cancelled}` };
+    const worktrees = new RecordingWorktrees();
+    const original = await createCoreHarness({ worktreePort: worktrees });
+    let first: CoreHarness | undefined;
+    let originalStopped = false;
+    let restarted: CoreHarness | undefined;
+    try {
+      const workspace = await seedOwnedWorkspace(original, target);
+      const project = workspace.record.projects[0]!;
+      const command = removalCommand(original, target, `remove-restart-command-${cancelled}`);
+      const receiptId = `remove-restart-receipt-${cancelled}`;
+      await rm(project.path!, { recursive: true, force: true });
+      await closeCoreHarness(original, { remove: false });
+      originalStopped = true;
+      let generation = 0;
+      await withStore(original, store => {
+        store.saveThreadWorkspace({
+          ...workspace.record,
+          status: "failed",
+          error: "cleanup completed before restart",
+          projects: [{ ...project, created: false, path: null, branch: null }],
+        });
+        expect(store.claimCommand({
+          botUid: original.bot.uid,
+          target: command,
+          messageId: command.messageId,
+          senderId: command.senderId,
+          text: command.text,
+          supported: command.supported,
+          kind: "command",
+        })).toBe(true);
+        generation = store.advanceThreadArchiveGeneration(original.bot.uid, target);
+        store.reserveHostRemovalLease({
+          id: `remove-restart-lease-${cancelled}`,
+          botUid: original.bot.uid,
+          target,
+          sourceId: command.messageId,
+          cwd: project.path!,
+          resourcePaths: [project.path!, project.repo],
+          commandText: command.text,
+          senderId: command.senderId,
+          messageSeq: command.messageSeq,
+          receiptOutboxId: receiptId,
+          archiveGeneration: generation,
+        });
+        store.persistHostRemovalOutcome(`remove-restart-lease-${cancelled}`, {
+          kind: "complete",
+          receiptText: "本地清理已完成。",
+        });
+      });
+      const failing = new FakeTransport({ bot: original.bot });
+      failing.failOnceWhen(message => message.clientMsgNo === receiptId);
+      first = await createCoreHarness({
+        root: original.root,
+        bot: original.bot,
+        transport: failing,
+        worktreePort: worktrees,
+      });
+      expect(await settlesWithin(
+        failing.waitForAttempt(attempt => attempt.clientMsgNo === receiptId && !!attempt.error).then(() => {}),
+        3_000,
+      )).toBe(true);
+      await withStore(first, store => {
+        expect(store.getHostRemovalLeaseBySourceId(original.bot.uid, target, command.messageId))
+          .toMatchObject({ archiveGeneration: generation, outcome: { kind: "complete" } });
+      });
+      if (cancelled) {
+        await submitAndWaitForIngressHandoff(first, ownerMessage(first, target, `remove-new-input-${cancelled}`, "/status"));
+      }
+      await closeCoreHarness(first, { remove: false });
+      first = undefined;
+      const transport = new FakeTransport({ bot: original.bot });
+      restarted = await createCoreHarness({
+        root: original.root,
+        bot: original.bot,
+        transport,
+        worktreePort: worktrees,
+      });
+      expect(await settlesWithin(
+        transport.waitForAttempt(attempt => attempt.clientMsgNo === receiptId && !attempt.error).then(() => {}),
+        5_000,
+      )).toBe(true);
+      if (cancelled) {
+        expect(transport.managementCalls.filter(({ action }) => action === "thread-archive")).toEqual([]);
+      } else {
+        expect(await waitForAction(restarted, "thread-archive", 5_000)).toBe(true);
+      }
+      expect(worktrees.requests).toEqual([]);
+    } finally {
+      if (restarted) await closeCoreHarness(restarted);
+      else if (first) await closeCoreHarness(first);
+      else if (!originalStopped) await closeCoreHarness(original);
+      else await rm(original.root, { recursive: true, force: true });
+    }
+  });
+}
+
+test("a later message generation cancels a recovered removal archive without repeating cleanup", async () => {
+  const target: ThreadTarget = { channelType: 5, channelId: `${REMOVE_GROUP}____remove-stale-generation` };
+  const worktrees = new RecordingWorktrees();
+  const original = await createCoreHarness({ worktreePort: worktrees });
+  const workspace = await seedOwnedWorkspace(original, target);
+  const project = workspace.record.projects[0]!;
+  await rm(project.path!, { recursive: true, force: true });
+  await closeCoreHarness(original, { remove: false });
+  let restarted: CoreHarness | undefined;
+  try {
+    const command = removalCommand(original, target, "remove-stale-generation-command");
+    const receiptOutboxId = "remove-stale-generation-receipt";
+    await withStore(original, store => {
+      store.saveThreadWorkspace({
+        ...workspace.record,
+        status: "failed",
+        error: "cleanup completed before restart",
+        projects: [{ ...project, created: false, path: null, branch: null }],
+      });
+      expect(store.claimCommand({
+        botUid: original.bot.uid,
+        target: command,
+        messageId: command.messageId,
+        senderId: command.senderId,
+        text: command.text,
+        supported: command.supported,
+        kind: "command",
+      })).toBe(true);
+      const archiveGeneration = store.advanceThreadArchiveGeneration(original.bot.uid, target);
+      store.reserveHostRemovalLease({
+        id: "remove-stale-generation-lease",
+        botUid: original.bot.uid,
+        target,
+        sourceId: command.messageId,
+        cwd: project.path!,
+        resourcePaths: [project.path!, project.repo],
+        commandText: command.text,
+        senderId: command.senderId,
+        messageSeq: command.messageSeq,
+        receiptOutboxId,
+        archiveGeneration,
+      });
+      store.persistHostRemovalOutcome("remove-stale-generation-lease", {
+        kind: "complete",
+        receiptText: "旧操作已完成。",
+      });
+      store.advanceThreadArchiveGeneration(original.bot.uid, target);
+    });
+    const transport = new FakeTransport({ bot: original.bot });
+    restarted = await createCoreHarness({
+      root: original.root,
+      bot: original.bot,
+      transport,
+      worktreePort: worktrees,
+    });
+    await transport.waitForAttempt(attempt => attempt.clientMsgNo === receiptOutboxId && !attempt.error);
+    expect(transport.managementCalls.filter(({ action }) => action === "thread-archive")).toEqual([]);
+    expect(worktrees.requests).toEqual([]);
+    await withStore(restarted, store => {
+      expect(store.listHostRemovalLeases(original.bot.uid)).toEqual([]);
+      expect(store.getCommandClaimState(original.bot.uid, target, command.messageId)).toBe("completed");
+    });
+  } finally {
+    if (restarted) await closeCoreHarness(restarted);
+    else await rm(original.root, { recursive: true, force: true });
   }
 });
 
@@ -1109,6 +1320,7 @@ test("restart delivers an exited removal's partial result without blocking a new
         cwd: path, resourcePaths: [path, workspace.record.projects[0]!.repo],
         commandText: interruptedCommand.text, senderId: interruptedCommand.senderId, messageSeq: 0,
         receiptOutboxId: "exited-receipt",
+        archiveGeneration: 0,
       });
       store.beginHostRemovalStep("exited-removal", "worktree", path);
       store.recordHostRemovalProcess("exited-removal", { pid: 48001, pgid: 48001, identity: "fixture", cwd: path });

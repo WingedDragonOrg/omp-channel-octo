@@ -10,7 +10,7 @@ import {
   type FixtureSentMessage,
   type OctoProtocolFixture,
 } from "./fixtures/octo-protocol-server.ts";
-import { cliEnvironment, observeCli, type ObservedCli } from "./fixtures/cli-process.ts";
+import { cliEnvironment, observeCli, sourceCliCommand, type ObservedCli } from "./fixtures/cli-process.ts";
 
 function sentText(message: FixtureSentMessage): string {
   const payload = message.body.payload;
@@ -194,7 +194,7 @@ test("real CLI sends lifecycle notices to configured owner around /status and SI
     );
 
     const spawned = Bun.spawn(
-      [process.execPath, resolve(import.meta.dir, "../src/cli.ts"), "start", "--config", configPath],
+      sourceCliCommand(currentRoot, ["start", "--config", configPath]),
       {
         stdout: "pipe",
         stderr: "pipe",
@@ -311,7 +311,7 @@ test("a second start refuses before it registers the Bot and leaves the running 
     );
 
     const spawned = Bun.spawn(
-      [process.execPath, resolve(import.meta.dir, "../src/cli.ts"), "start", "--config", configPath],
+      sourceCliCommand(currentRoot, ["start", "--config", configPath]),
       {
         stdout: "pipe",
         stderr: "pipe",
@@ -338,7 +338,7 @@ test("a second start refuses before it registers the Bot and leaves the running 
     );
 
     const duplicate = Bun.spawn(
-      [process.execPath, resolve(import.meta.dir, "../src/cli.ts"), "start", "--config", configPath],
+      sourceCliCommand(currentRoot, ["start", "--config", configPath]),
       {
         stdout: "pipe",
         stderr: "pipe",
@@ -464,7 +464,7 @@ test("real CLI runs the owner's group command with the bot mention placed before
     );
 
     const spawned = Bun.spawn(
-      [process.execPath, resolve(import.meta.dir, "../src/cli.ts"), "start", "--config", configPath],
+      sourceCliCommand(currentRoot, ["start", "--config", configPath]),
       {
         stdout: "pipe",
         stderr: "pipe",
@@ -630,13 +630,7 @@ exit 2
       }),
       { encoding: "utf8", mode: 0o600 },
     );
-    const cliArgs = [
-      process.execPath,
-      resolve(import.meta.dir, "../src/cli.ts"),
-      "start",
-      "--config",
-      configPath,
-    ];
+    const cliArgs = sourceCliCommand(currentRoot, ["start", "--config", configPath]);
     const cliEnv = cliEnvironment(currentRoot, {
       TZ: "Asia/Kathmandu",
       PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
@@ -818,7 +812,7 @@ exit 0
     );
 
     const spawned = Bun.spawn(
-      [process.execPath, resolve(import.meta.dir, "../src/cli.ts"), "run", "--config", configPath],
+      sourceCliCommand(currentRoot, ["run", "--config", configPath]),
       {
         stdout: "pipe",
         stderr: "pipe",
@@ -952,7 +946,7 @@ test("real CLI gives a CommunityTopic thread the parent group's work directory",
       }),
       { encoding: "utf8", mode: 0o600 },
     );
-    const cliArgs = [process.execPath, resolve(import.meta.dir, "../src/cli.ts"), "start", "--config", configPath];
+    const cliArgs = sourceCliCommand(currentRoot, ["start", "--config", configPath]);
     const cliEnv = cliEnvironment(currentRoot, { TZ: "Asia/Kathmandu" });
     const botPrefix = `@${currentFixture.botName}`;
     const botMention = { entities: [{ uid: currentFixture.botUid, offset: 0, length: botPrefix.length }] };
@@ -1196,7 +1190,7 @@ exec '${process.execPath}' "$@"
     );
 
     const spawned = Bun.spawn(
-      [process.execPath, resolve(import.meta.dir, "../src/cli.ts"), "start", "--config", configPath],
+      sourceCliCommand(currentRoot, ["start", "--config", configPath]),
       {
         stdout: "pipe",
         stderr: "pipe",
@@ -1362,13 +1356,7 @@ test("real CLI killed after an accepted interrupt never resumes that turn", asyn
       }),
       { encoding: "utf8", mode: 0o600 },
     );
-    const cliArgs = [
-      process.execPath,
-      resolve(import.meta.dir, "../src/cli.ts"),
-      "start",
-      "--config",
-      configPath,
-    ];
+    const cliArgs = sourceCliCommand(currentRoot, ["start", "--config", configPath]);
     const cliEnv = cliEnvironment(currentRoot, { TZ: "Asia/Kathmandu" });
     const chatId = `${currentFixture.ownerUid}@${currentFixture.botUid}`;
     const taskMessageId = "9007199254748001";

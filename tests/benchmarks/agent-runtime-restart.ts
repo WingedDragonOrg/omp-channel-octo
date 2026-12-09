@@ -1,3 +1,4 @@
+import { sourceCliCommand } from "../fixtures/cli-process.ts";
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
@@ -326,7 +327,7 @@ export async function runAgentRuntimeRestartBenchmark(): Promise<void> {
   }
 
   async function launch(): Promise<RunningChannel> {
-    const child = Bun.spawn([process.execPath, join(checkout, "src/cli.ts"), "run", "--config", join(root, "config.json")], {
+    const child = Bun.spawn(sourceCliCommand(root, ["run", "--config", join(root, "config.json")]), {
       cwd: root,
       env: {
         HOME: root,

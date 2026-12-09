@@ -1883,9 +1883,8 @@ test("a thread-task steer accepted before SIGKILL is not replayed after restart"
     if (child.exitCode !== null) {
       throw new Error(`steer crash fixture exited early: ${await childStderr}`);
     }
-    await writeFile(steerReleasePath, "release", "utf8");
-
     observer = await openChannelStore(join(root, "state"));
+    await writeFile(steerReleasePath, "release", "utf8");
     const sourceKey = {
       botUid: bot.uid,
       sourceKind: "recv" as const,

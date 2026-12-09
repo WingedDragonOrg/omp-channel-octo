@@ -1,3 +1,4 @@
+import { sourceCliCommand } from "../fixtures/cli-process.ts";
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
@@ -47,7 +48,7 @@ function task(messageId: string): {id:string;state:string;session_id:string|null
   return db!.query("SELECT id,state,session_id FROM tasks WHERE message_id = ?").get(messageId) as {id:string;state:string;session_id:string|null} | null;
 }
 async function launch(): Promise<{child:Bun.Subprocess;connection:FixtureConnection}> {
-  const child = Bun.spawn([process.execPath,join(checkout,"src/cli.ts"),"run","--config",configPath],{
+  const child = Bun.spawn(sourceCliCommand(root, ["run", "--config", configPath]),{
     cwd:root,
     env:{HOME:root,PATH:`${join(root,"bin")}:/usr/bin:/bin`,TMPDIR:root,LANG:"C",TZ:"UTC",NODE_EXTRA_CA_CERTS:join(root,"certificate.pem"),OMP_CHANNEL_OCTO_WATCH_KEY:key},
     stdin:"ignore",stdout:"pipe",stderr:"pipe",

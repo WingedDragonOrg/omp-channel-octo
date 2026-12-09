@@ -1,3 +1,4 @@
+import { sourceCliCommand } from "../fixtures/cli-process.ts";
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -299,7 +300,7 @@ async function waitForExit(child: Bun.Subprocess, timeoutMs = 15_000): Promise<n
   }
 }
 async function launch(configPath: string, root: string, binPath: string): Promise<Bun.Subprocess> {
-  const child = Bun.spawn([process.execPath, join(checkout, "src/cli.ts"), "run", "--config", configPath], {
+  const child = Bun.spawn(sourceCliCommand(root, ["run", "--config", configPath]), {
     cwd: root,
     env: {
       HOME: root,

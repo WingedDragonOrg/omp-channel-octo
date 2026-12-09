@@ -79,6 +79,7 @@ class NativeCommitWorker implements CommitWorker {
   readonly #cancelTimeoutMs: number;
   readonly #drains: readonly [Promise<void>, Promise<void>];
   readonly #reportProgress: (summary: string) => void;
+  readonly #onExecutionGateOpen: CommitWorkerOptions["onExecutionGateOpen"];
   #runPromise: Promise<CommitResult> | undefined;
   #stopPromise: Promise<boolean> | undefined;
   #stopRequested = false;
@@ -93,6 +94,7 @@ class NativeCommitWorker implements CommitWorker {
     cancelTimeoutMs: number,
     drains: readonly [Promise<void>, Promise<void>],
     reportProgress: (summary: string) => void,
+    onExecutionGateOpen: CommitWorkerOptions["onExecutionGateOpen"],
   ) {
     let resolveStopOutcome!: (stopped: boolean) => void;
     this.#stopOutcome = new Promise(resolve => {
@@ -106,6 +108,7 @@ class NativeCommitWorker implements CommitWorker {
     this.#cancelTimeoutMs = cancelTimeoutMs;
     this.#drains = drains;
     this.#reportProgress = reportProgress;
+    this.#onExecutionGateOpen = onExecutionGateOpen;
   }
 
   run(): Promise<CommitResult> {
@@ -139,6 +142,7 @@ class NativeCommitWorker implements CommitWorker {
       throw error;
     }
     if (!this.#stopRequested) {
+      this.#onExecutionGateOpen?.();
       try {
         this.#child.stdin.write("commit\n");
         this.#child.stdin.end?.();
@@ -276,5 +280,14 @@ export async function createNativeCommitWorker(options: {
     throw error;
   }
 
-  return new NativeCommitWorker(child, watchdog, snapshot.pgid, cwd, options.cancelTimeoutMs, drains, reportProgress);
+  return new NativeCommitWorker(
+    child,
+    watchdog,
+    snapshot.pgid,
+    cwd,
+    options.cancelTimeoutMs,
+    drains,
+    reportProgress,
+    commit.onExecutionGateOpen,
+  );
 }

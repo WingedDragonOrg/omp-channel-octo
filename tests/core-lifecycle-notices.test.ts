@@ -19,6 +19,7 @@ import {
   FakeWorkerFactory,
   inbound,
 } from "./fixtures/core-fakes";
+import { createTestRegistrationGuard } from "./fixtures/test-registration-guard.ts";
 
 const STARTUP_PREFIX = "omp-channel-octo 已启动";
 const STOP_PREFIX = "omp-channel-octo 正在停止";
@@ -349,6 +350,7 @@ async function createLifecycleFixture(
     config,
     transport,
     workerFactory: workers,
+    botRegistration: createTestRegistrationGuard(),
   });
   return { root, stateDir, transport, workers, service };
 }

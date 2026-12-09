@@ -117,6 +117,10 @@ export interface IngressCoordinatorDeps {
   dispatch(job: IngressJobRecord): Promise<IngressDispatch>;
   awaitDispatchReady(): Promise<void>;
   markUnknown?(job: IngressJobRecord): boolean;
+  /** Persist the already-applied config result through the ordinary outbox when card completion fails. */
+  enqueueAppliedConfigReceipt?(job: IngressJobRecord, appliedResult: string): void;
+  /** Surface a failed durable recovery attempt while the accepted/applied job remains retryable. */
+  onAppliedConfigRecoveryError?(job: IngressJobRecord, error: Error): void;
   onAccepted?(job: IngressJobRecord): void;
   onReliableAccepted?(job: IngressJobRecord): void;
   onCancelled?(jobId: number): void;
@@ -145,9 +149,12 @@ interface Candidate {
   active: boolean;
   retryable: boolean;
   redeliveryPending: boolean;
+  appliedConfigReceiptAttempts: number;
 }
 
 const RESOLVED = Promise.resolve();
+const APPLIED_CONFIG_RECEIPT_RETRY_DELAYS_MS = [100, 500] as const;
+const APPLIED_CONFIG_RECEIPT_MAX_ATTEMPTS = 6;
 
 function sameTarget(left: ChatTarget, right: ChatTarget): boolean {
   return left.channelType === right.channelType && left.channelId === right.channelId;
@@ -160,6 +167,11 @@ function errorFromAbort(signal: AbortSignal): Error {
 function isTerminal(job: IngressJobRecord): boolean {
   return job.state === "handed-off" || job.state === "cancelled" || job.state === "unknown";
 }
+function hasProvenNoDispatch(job: IngressJobRecord): boolean {
+  const checkpoint = job.operationCheckpoint;
+  return checkpoint?.kind === "command" && checkpoint.phase !== "dispatch-intent";
+}
+
 
 /**
  * Owns the short receive/admission lifetime. Every asynchronous continuation is registered in
@@ -284,7 +296,26 @@ export class IngressCoordinator {
         ackReady: true,
         operationCheckpoint: { kind: "config-action", phase: "accepted" },
       });
-      this.resumePersisted(accepted.job);
+      const mapKey = this.sourceMapKey(key);
+      const existing = this.candidates.get(mapKey);
+      if (existing === undefined) {
+        this.resumePersisted(accepted.job);
+      } else if (existing.retryable && !this.sealed) {
+        if (existing.active) {
+          existing.redeliveryPending = true;
+        } else {
+          existing.retryable = false;
+          existing.appliedConfigReceiptAttempts = 0;
+          this.launch(existing);
+        }
+      } else if (
+        existing.active
+        && existing.appliedConfigReceiptAttempts < APPLIED_CONFIG_RECEIPT_MAX_ATTEMPTS
+        && accepted.job.operationCheckpoint?.kind === "config-action"
+        && accepted.job.operationCheckpoint.phase === "applied"
+      ) {
+        existing.redeliveryPending = true;
+      }
       return accepted.created ? "accepted" : "duplicate";
     } catch {
       return "retry";
@@ -442,6 +473,9 @@ export class IngressCoordinator {
 
   private restoreUnknownBarrier(job: IngressJobRecord): void {
     const checkpoint = job.operationCheckpoint;
+    // A pre-dispatch command checkpoint proves the session action did not run: keep its failure receipt,
+    // but do not restore a permanent chat barrier for a known-unapplied operation.
+    if (hasProvenNoDispatch(job)) return;
     if (checkpoint?.kind === "command" && checkpoint.recoveredByIngressJobId !== undefined) return;
     const classification = this.persistedClassification(job);
     if (!classification.sessionBarrier || classification.action === "fork") return;
@@ -549,6 +583,7 @@ export class IngressCoordinator {
       active: false,
       retryable: false,
       redeliveryPending: false,
+      appliedConfigReceiptAttempts: 0,
     };
     if (ordered) {
       this.admissionTails.set(key, admissionSettled.promise);
@@ -786,9 +821,11 @@ export class IngressCoordinator {
       let current = this.deps.store.getIngressJob(job.id);
       if (current === null) return;
       if (isTerminal(current)) {
-        if (current.state === "unknown" && candidate.classification.sessionBarrier) {
-          this.retainUnknownSessionBarrier(candidate);
-        }
+        if (
+          current.state === "unknown"
+          && candidate.classification.sessionBarrier
+          && !hasProvenNoDispatch(current)
+        ) this.retainUnknownSessionBarrier(candidate);
         return;
       }
       if (current.state === "dispatch-intent") {
@@ -848,15 +885,36 @@ export class IngressCoordinator {
         this.resolveAck(candidate);
         return;
       }
+      // Stop/suspension leaves a durable safe-to-recover state for startup; it is not a user-facing failure.
+      if (this.sealed || candidate.controller.signal.aborted) return;
+      const appliedConfigAction = persisted?.state === "accepted"
+        && persisted.operationCheckpoint?.kind === "config-action"
+        && persisted.operationCheckpoint.phase === "applied";
+      if (persisted !== null && appliedConfigAction) {
+        const recovered = await this.recoverAppliedConfigAction(candidate, persisted, error, releaseBusiness);
+        if (recovered) releaseBusiness();
+        return;
+      }
       if (persisted?.state === "dispatch-intent") this.markUnknown(persisted);
       const afterUnknown = persisted === null
         ? null
         : this.deps.store.getIngressJob(persisted.id);
       if (
         candidate.classification.sessionBarrier
-        && (afterUnknown?.state === "unknown" || afterUnknown?.state === "dispatch-intent")
+        && afterUnknown !== null
+        && !hasProvenNoDispatch(afterUnknown)
+        && (afterUnknown.state === "unknown" || afterUnknown.state === "dispatch-intent")
       ) this.retainUnknownSessionBarrier(candidate);
       if (persisted?.state === "unknown" || afterUnknown?.state === "unknown") return;
+      if (
+        candidate.ackSettled
+        && persisted?.ackReady
+        && persisted.state === "accepted"
+      ) {
+        this.markUnknown(persisted);
+        const failed = this.deps.store.getIngressJob(persisted.id);
+        if (failed?.state === "unknown") return;
+      }
       if (
         !candidate.ackSettled
         && !candidate.cancelled
@@ -881,6 +939,132 @@ export class IngressCoordinator {
         if (!candidate.barrierUnknown) candidate.barrierSettled.resolve();
       }
     }
+  }
+
+  private async recoverAppliedConfigAction(
+    candidate: Candidate,
+    initial: IngressJobRecord,
+    dispatchError: unknown,
+    releaseBusiness: () => void,
+  ): Promise<boolean> {
+    let recovered: IngressDispatch | null = null;
+    let recoveryError = dispatchError;
+    try {
+      await this.deps.awaitDispatchReady();
+      if (this.sealed || candidate.controller.signal.aborted) return false;
+      const current = this.deps.store.getIngressJob(initial.id);
+      if (
+        current === null
+        || current.state !== "accepted"
+        || current.operationCheckpoint?.kind !== "config-action"
+        || current.operationCheckpoint.phase !== "applied"
+      ) return current?.state === "handed-off";
+
+      // The exact applied result is durable; command-cards may only retry its card completion.
+      recovered = await this.deps.dispatch(current);
+      if (recovered.completion !== undefined) {
+        if (!recovered.holdBusinessUntilHandoff) releaseBusiness();
+        await recovered.completion;
+      }
+      const consumer = recovered.resolveConsumer?.() ?? recovered.consumer;
+      const handedOff = this.deps.store.handoffIngressJob(
+        current.id,
+        consumer,
+        recovered.persistConsumer ?? (() => true),
+      );
+      if (handedOff) this.publishAfterCommit(recovered.publishAfterCommit);
+      else if (this.deps.store.getIngressJob(current.id)?.state !== "handed-off") {
+        throw new Error("applied config action handoff was not persisted");
+      }
+      return true;
+    } catch (error) {
+      recoveryError = error;
+    }
+
+    let lastKnownJob = initial;
+    let receiptError: unknown = recoveryError;
+    if (this.deps.enqueueAppliedConfigReceipt === undefined) {
+      receiptError = new Error("applied config result outbox recovery is not configured");
+    } else {
+      const remainingAttempts = Math.max(
+        0,
+        APPLIED_CONFIG_RECEIPT_MAX_ATTEMPTS - candidate.appliedConfigReceiptAttempts,
+      );
+      const attemptsThisRun = Math.min(APPLIED_CONFIG_RECEIPT_RETRY_DELAYS_MS.length + 1, remainingAttempts);
+      for (let attempt = 0; attempt < attemptsThisRun; attempt += 1) {
+        try {
+          candidate.appliedConfigReceiptAttempts += 1;
+          const latest = this.deps.store.getIngressJob(initial.id);
+          if (latest === null) throw new Error("applied config ingress job could not be read for receipt recovery");
+          lastKnownJob = latest;
+          if (latest.state === "handed-off") return true;
+          if (
+            latest.state !== "accepted"
+            || latest.operationCheckpoint?.kind !== "config-action"
+            || latest.operationCheckpoint.phase !== "applied"
+          ) throw new Error("applied config action changed state before its result receipt was queued");
+
+          this.deps.enqueueAppliedConfigReceipt(latest, latest.operationCheckpoint.appliedResult);
+          const consumer = recovered?.resolveConsumer?.()
+            ?? recovered?.consumer
+            ?? { kind: "operation" as const, id: `bot-event:${latest.sourceId}` };
+          const handedOff = this.deps.store.handoffIngressJob(
+            latest.id,
+            consumer,
+            recovered?.persistConsumer ?? (() => true),
+          );
+          if (!handedOff) {
+            const afterHandoff = this.deps.store.getIngressJob(latest.id);
+            if (afterHandoff?.state !== "handed-off") {
+              throw new Error("applied config result was queued but ingress handoff was not persisted");
+            }
+          }
+          if (handedOff) this.publishAfterCommit(recovered?.publishAfterCommit);
+          return true;
+        } catch (error) {
+          receiptError = error;
+          if (this.sealed || candidate.controller.signal.aborted) return false;
+          const delay = APPLIED_CONFIG_RECEIPT_RETRY_DELAYS_MS[attempt];
+          if (delay !== undefined) {
+            await this.abortable(
+              new Promise<void>(resolve => setTimeout(resolve, delay)),
+              candidate.controller.signal,
+            ).catch(() => {});
+          }
+        }
+      }
+    }
+
+    if (
+      this.deps.enqueueAppliedConfigReceipt !== undefined
+      && candidate.appliedConfigReceiptAttempts < APPLIED_CONFIG_RECEIPT_MAX_ATTEMPTS
+    ) {
+      candidate.retryable = true;
+      candidate.redeliveryPending = true;
+      await this.abortable(
+        new Promise<void>(resolve => setTimeout(
+          resolve,
+          APPLIED_CONFIG_RECEIPT_RETRY_DELAYS_MS.at(-1) ?? 500,
+        )),
+        candidate.controller.signal,
+      ).catch(() => {});
+      if (this.sealed || candidate.controller.signal.aborted) return false;
+      return false;
+    }
+
+    const failure = new AggregateError(
+      [dispatchError, receiptError],
+      "applied config result could not be durably queued and handed off",
+    );
+    candidate.retryable = true;
+    candidate.redeliveryPending = false;
+    try {
+      this.deps.onAppliedConfigRecoveryError?.(lastKnownJob, failure);
+    } catch (reportError) {
+      console.error(`[ingress applied config recovery] error reporter failed: ${String(reportError)}`);
+    }
+    console.error(`[ingress applied config recovery] ${failure.message}`);
+    throw failure;
   }
 
   private retainUnknownSessionBarrier(candidate: Candidate): void {

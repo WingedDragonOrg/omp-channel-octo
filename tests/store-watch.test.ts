@@ -234,6 +234,68 @@ test("listing is paged and does not include command or evidence payloads", async
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("failure notice candidates are exact-bot, cursor-paged, and suppressed by any stable outbox row", async () => {
+  const root = await tempRoot();
+  const store = await openChannelStore(root);
+  try {
+    for (const [id, uid] of [
+      ["watch-a", botUid],
+      ["watch-b", "other-bot"],
+      ["watch-c", botUid],
+      ["watch-d", botUid],
+      ["watch-e", botUid],
+    ] as const) {
+      store.createWatch(watch({ id, botUid: uid }));
+      for (const startedAt of [100, 60_100, 120_100]) {
+        const [claimed] = store.claimDueWatches(startedAt, 2, uid);
+        expect(claimed?.id).toBe(id);
+        store.finishWatchCheck(
+          id,
+          claimed!.generation,
+          { kind: "failure", collectedAt: startedAt + 10, code: "collector-failed" },
+          startedAt + 10,
+        );
+      }
+    }
+    store.createWatch(watch({
+      id: "watch-f",
+      failures: 2,
+      state: "failed",
+      stopReason: "three-consecutive-failures",
+    }));
+    for (const [watchId, state] of [["watch-c", "sent"], ["watch-d", "dead"]] as const) {
+      const id = `watch-failed:${watchId}`;
+      store.enqueueOutbox({
+        id,
+        botUid,
+        channelType: target.channelType,
+        channelId: target.channelId,
+        taskId: null,
+        kind: "text",
+        text: "bounded notice",
+        path: null,
+        fileKind: null,
+        clientMsgNo: id,
+      });
+      if (state === "sent") store.markOutboxSent(id);
+      else store.markOutboxDead(id, "delivery exhausted");
+    }
+
+    expect(store.listWatchFailureNotices(botUid, 1).map(({ id }) => id)).toEqual(["watch-a"]);
+    expect(store.isCurrentWatchFailureNotice(botUid, target, "watch-a")).toBe(true);
+    expect(store.isCurrentWatchFailureNotice("other-bot", target, "watch-a")).toBe(false);
+    expect(store.isCurrentWatchFailureNotice(botUid, { ...target, channelId: "other-chat" }, "watch-a")).toBe(false);
+    expect(store.listWatchFailureNotices(botUid, 1, "watch-a").map(({ id }) => id)).toEqual(["watch-e"]);
+    expect(store.listWatchFailureNotices(botUid, 1, "watch-e")).toEqual([]);
+    store.deleteWatchChat(botUid, target, 130_000);
+    expect(store.isCurrentWatchFailureNotice(botUid, target, "watch-a")).toBe(false);
+    expect(store.listWatchFailureNotices("other-bot", 10).map(({ id }) => id)).toEqual(["watch-b"]);
+  } finally {
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 test("three consecutive collection or judgment failures terminate without another due check", async () => {
   const root = await tempRoot();
   const store = await openChannelStore(root);

@@ -1,3 +1,4 @@
+import { sourceCliCommand } from "../fixtures/cli-process.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { Database } from "bun:sqlite";
@@ -88,6 +89,7 @@ function management(callId: string, args: Record<string, unknown>): Response {
 const model = Bun.serve({
   hostname: "127.0.0.1", port: 0,
   async fetch(request) {
+    if (request.method !== "POST") return new Response("not found", { status: 404 });
     const body = await request.json() as { messages?: { role: string; content: unknown }[]; tools?: { function?: { name?: string } }[] };
     const messages = body.messages ?? [];
     const messagesJson = JSON.stringify(messages);
@@ -190,7 +192,7 @@ function send(text: string): void {
   });
 }
 async function launch(): Promise<Bun.Subprocess> {
-  const child = Bun.spawn([process.execPath, join(checkout, "src/cli.ts"), "run", "--config", join(root, "config.json")], {
+  const child = Bun.spawn(sourceCliCommand(root, ["run", "--config", join(root, "config.json")]), {
     cwd: root,
     env: { HOME: root, TMPDIR: root, PATH: `${join(root, "bin")}:/usr/bin:/bin`, PI_CODING_AGENT_DIR: join(root, "agent"), PI_NO_TITLE: "1", LANG: "C", TZ: "UTC" },
     stdin: "ignore", stdout: "pipe", stderr: "pipe",
@@ -246,7 +248,7 @@ try {
   await writeFile(join(root, "config.json"), JSON.stringify({
     apiUrl: `http://127.0.0.1:${gateway.port}`, wsUrl: fixture.wsUrl, botToken: fixture.botToken, ownerId: fixture.ownerUid,
     allowedGroupIds: [groupId], stateDir, sessionsDir: join(root, "sessions"), ompCommand: omp,
-    ompExtraArgs: ["--model", "local-loop/probe", "--no-skills", "--no-rules", "--no-context-files", "--no-lsp", "--no-tools", "--config", join(root, "native.yml")],
+    ompExtraArgs: ["--model", "local-loop/probe", "--no-skills", "--no-rules", "--no-context-files", "--no-lsp", "--config", join(root, "native.yml")],
     startupTimeoutMs: 30_000, cancelTimeoutMs: 3_000, groupHistory: { enabled: false, maxMessages: 50 },
   }), { mode: 0o600 });
   let child = await launch();

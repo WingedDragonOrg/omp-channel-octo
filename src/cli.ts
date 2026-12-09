@@ -34,12 +34,13 @@ import {
   readLogTail,
   type LogTee,
 } from "./runtime/logs.ts";
-import { prepareStateMigration } from "./runtime/state-migration.ts";
+import { prepareStateMigration, type StateMigrationLock } from "./runtime/state-migration.ts";
+import { createBotRegistrationGuard } from "./runtime/registration-guard.ts";
 import { createSupervisorClient, type SupervisorClient, type SupervisorTarget } from "./runtime/supervisor.ts";
 import { startStatusServer, type StatusServer } from "./status/server.ts";
 import { createChannelService } from "./service.ts";
 import { createWorktreePort } from "./workspace/worktree.ts";
-import type { ChannelService, OmpWorker } from "./contracts.ts";
+import type { BotRegistrationLock, ChannelService, OmpWorker } from "./contracts.ts";
 
 /** The checkout this CLI runs from; supervisor detection is scoped to it. */
 const CHECKOUT_ROOT = IS_AOT_BINARY ? dirname(realpathSync(process.execPath)) : dirname(import.meta.dir);
@@ -179,7 +180,10 @@ async function detectSelfTarget(): Promise<{ supervisor: SupervisorClient; targe
 const UNCONFIGURED_OWNER_NOTICE =
   "配置未提供 owner；若状态中尚无持久 owner，将等待首次有效私聊绑定。";
 
-async function runCheck(configPath: string | undefined): Promise<void> {
+async function runCheck(
+  configPath: string | undefined,
+  registrationGuardFactory: typeof createBotRegistrationGuard,
+): Promise<void> {
   const config = await loadConfig(configPath);
   const ompCommand = await resolveExecutable(config.ompCommand);
   const transport = createOctoTransport({
@@ -194,10 +198,24 @@ async function runCheck(configPath: string | undefined): Promise<void> {
     ...(config.startupTimeoutMs === undefined ? {} : { startupTimeoutMs: config.startupTimeoutMs }),
     ...(config.cancelTimeoutMs === undefined ? {} : { cancelTimeoutMs: config.cancelTimeoutMs }),
   });
+  const registrationGuard = await registrationGuardFactory({
+    apiUrl: config.apiUrl,
+    botToken: config.botToken,
+  });
   let worker: OmpWorker | undefined;
+  let botLock: BotRegistrationLock | undefined;
+  let registrationAttempted = false;
+  let registrationComplete = false;
   let checkDirectory: string | undefined;
   try {
+    botLock = await registrationGuard.prepareRegistration();
+    registrationGuard.beginRegistration();
+    registrationAttempted = true;
     const identity = await transport.initialize();
+    botLock = await registrationGuard.acquireBotLock(identity.uid);
+    await registrationGuard.rememberBotUid(identity.uid);
+    await registrationGuard.releaseGate();
+    registrationComplete = true;
     if (identity.uid.trim().length === 0 || identity.name.trim().length === 0) {
       throw new Error("Octo User Bot 身份无效");
     }
@@ -215,6 +233,10 @@ async function runCheck(configPath: string | undefined): Promise<void> {
   } finally {
     if (worker) await worker.stop().catch(() => false);
     if (checkDirectory) await rm(checkDirectory, { recursive: true, force: true }).catch(() => {});
+    if (botLock !== undefined && (!registrationAttempted || registrationComplete)) {
+      await botLock.release().catch(() => {});
+    }
+    if (!registrationAttempted) await registrationGuard.releaseGate().catch(() => {});
     await transport.stop().catch(() => {});
   }
 }
@@ -232,10 +254,20 @@ async function runService(
   configPath: string | undefined,
   ompCommandOverride: string | undefined,
   mode: ServiceMode,
+  registrationGuardFactory: typeof createBotRegistrationGuard,
 ): Promise<void> {
   const config = await loadConfig(configPath);
-  let pendingMigrationLock = await prepareStateMigration(config);
+  const registrationGuard = await registrationGuardFactory({
+    apiUrl: config.apiUrl,
+    botToken: config.botToken,
+  });
+  let pendingMigrationLock: StateMigrationLock | undefined;
   try {
+    pendingMigrationLock = await prepareStateMigration(config);
+    if (pendingMigrationLock !== undefined) {
+      await pendingMigrationLock.lock.release();
+      pendingMigrationLock = undefined;
+    }
     await ensureStateDirectory(config);
     const ompCommand = await resolveExecutable(ompCommandOverride ?? config.ompCommand);
   let logTee: LogTee | undefined;
@@ -291,7 +323,7 @@ async function runService(
       config: toCoreConfig(config),
       transport,
       workerFactory,
-      ...(pendingMigrationLock === undefined ? {} : { migrationLock: pendingMigrationLock }),
+      botRegistration: registrationGuard,
       loop: createLoopReadPort({ apiUrl: config.apiUrl, botToken: config.botToken }),
       discovery: createDiscoveryRemote({ apiUrl: config.apiUrl, botToken: config.botToken }),
       loopWebOrigin: new URL(config.apiUrl).origin,
@@ -342,7 +374,6 @@ async function runService(
           }),
     });
     service = activeService;
-    pendingMigrationLock = undefined;
     startPromise = activeService.start();
     const first = await Promise.race([
       startPromise.then(() => "started" as const),
@@ -397,8 +428,12 @@ async function runService(
     }
   }
   } finally {
-    if (pendingMigrationLock !== undefined) {
-      await pendingMigrationLock.lock.release().catch(() => {});
+    try {
+      if (pendingMigrationLock !== undefined) {
+        await pendingMigrationLock.lock.release().catch(() => {});
+      }
+    } finally {
+      await registrationGuard.releaseGate().catch(() => {});
     }
   }
 }
@@ -565,7 +600,11 @@ async function runLaunchdUninstall(plistPath: string | undefined): Promise<void>
   console.log(`已删除 launchd plist（若存在）：${path}`);
 }
 
-export async function main(args: string[]): Promise<void> {
+export async function main(
+  args: string[],
+  dependencies: { registrationGuardFactory?: typeof createBotRegistrationGuard } = {},
+): Promise<void> {
+  const registrationGuardFactory = dependencies.registrationGuardFactory ?? createBotRegistrationGuard;
   const name = programName();
   const command = args[0] ?? "help";
   if (command === "help" || command === "--help" || command === "-h" || args.includes("--help") || args.includes("-h")) {
@@ -573,12 +612,20 @@ export async function main(args: string[]): Promise<void> {
     return;
   }
   if (command === "check") {
-    await runCheck(parseArgs(args.slice(1), { values: ["--config"] }).values.get("--config"));
+    await runCheck(
+      parseArgs(args.slice(1), { values: ["--config"] }).values.get("--config"),
+      registrationGuardFactory,
+    );
     return;
   }
   if (command === "start" || command === "run") {
     const parsed = parseArgs(args.slice(1), { values: ["--config", "--omp-command"] });
-    await runService(parsed.values.get("--config"), parsed.values.get("--omp-command"), command);
+    await runService(
+      parsed.values.get("--config"),
+      parsed.values.get("--omp-command"),
+      command,
+      registrationGuardFactory,
+    );
     return;
   }
   if (command === "restart") {

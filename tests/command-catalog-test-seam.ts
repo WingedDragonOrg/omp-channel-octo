@@ -15,6 +15,7 @@ import type {
 import { createChannelService } from "../src/service.ts";
 import { openChannelStore, type ChannelStore } from "../src/store/index.ts";
 import { FakeTransport, FakeWorkerFactory } from "./fixtures/core-fakes";
+import { createTestRegistrationGuard } from "./fixtures/test-registration-guard.ts";
 
 export interface TestOmpAvailableCommand {
   name: string;
@@ -105,6 +106,7 @@ export async function createCommandCatalogHarness(options: {
   const implementation = await createChannelService({
     config,
     transport,
+    botRegistration: createTestRegistrationGuard(),
     workerFactory,
     ...(options.commandHandlers === undefined ? {} : { commandHandlers: options.commandHandlers }),
   });

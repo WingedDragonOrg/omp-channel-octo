@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { createOutboxDelivery } from "../src/outbox.ts";
+import { IngressCoordinator } from "../src/inbound/ingress-coordinator.ts";
 import { join } from "node:path";
 import { openChannelStore } from "../src/store/index.ts";
 import { TurnContext } from "../src/session/turn-context.ts";
@@ -8,11 +11,18 @@ import { contextSidecarPath, readContextSidecar, writePreparedReceipt } from "..
 import { attachmentDirectory } from "../src/inbound/attachments.ts";
 import { recvIngressSourceId } from "../src/inbound/ingress-types.ts";
 import {
+  createConfigMenuDesk,
+  type ConfigCardActionSnapshot,
+} from "../src/commands/command-cards.ts";
+import type { BotCardAction } from "../src/contracts.ts";
+import type { IngressValidatedConfigAction } from "../src/inbound/ingress-types.ts";
+import {
   FakeTransport,
   FakeWorkerFactory,
   closeCoreHarness,
   createCoreHarness,
   inbound,
+  submitAndWaitForIngressHandoff,
   waitForStatus,
   type CoreHarness,
   type FakePrompt,
@@ -133,6 +143,84 @@ test("redelivery after a lost ACK reuses one durable consumer", async () => {
     await closeCoreHarness(harness);
   }
 });
+test("an acknowledged pre-dispatch exception becomes actionable unknown without replaying later chat input", async () => {
+  const firstWorkers = new FakeWorkerFactory();
+  const first = await createCoreHarness({ workers: firstWorkers });
+  const dispatchGate = Promise.withResolvers<void>();
+  if (!Reflect.set(first.service, "startupGate", dispatchGate)) {
+    throw new Error("could not install deterministic ingress dispatch gate");
+  }
+  const target = { channelType: 1 as const, channelId: "dm-ingress-acked-failure" };
+  const message = inbound({
+    ...target,
+    messageId: "ingress-acked-failure",
+    text: "this acknowledged job fails before dispatch",
+  });
+  const key = {
+    botUid: first.bot.uid,
+    sourceKind: "recv" as const,
+    sourceId: recvIngressSourceId(target.channelType, target.channelId, message.messageId),
+  };
+  let restarted: CoreHarness | undefined;
+  let firstStopped = false;
+
+  try {
+    const receipt = first.service.receive(message);
+    await receipt.ackReady;
+    dispatchGate.reject(new Error("fixture pre-dispatch failure"));
+    const store = await openChannelStore(first.stateDir);
+    try {
+      await waitUntil(() => store.getIngressJobBySource(key)?.state === "unknown", "terminal unknown ingress");
+      expect(store.getIngressJobBySource(key)).toMatchObject({ state: "unknown", ackReady: true });
+    } finally {
+      store.close();
+    }
+    await waitUntil(
+      () => first.transport.sent.some(({ text }) => text.includes("不会自动重试")),
+      "actionable unknown receipt",
+    );
+    expect(first.workers.prompts).toHaveLength(0);
+
+    const duplicate = first.service.receive(message);
+    await duplicate.ackReady;
+    await settleTurns();
+    expect(first.workers.prompts).toHaveLength(0);
+    expect(first.transport.sent.filter(({ text }) => text.includes("不会自动重试"))).toHaveLength(1);
+
+    await first.service.stop();
+    firstStopped = true;
+    const transport = new FakeTransport({ bot: first.bot });
+    restarted = await createCoreHarness({
+      root: first.root,
+      bot: first.bot,
+      transport,
+      workers: firstWorkers,
+    });
+    const afterRestart = restarted.service.receive(message);
+    await afterRestart.ackReady;
+    await settleTurns();
+    expect(firstWorkers.prompts).toHaveLength(0);
+    expect(transport.sent.some(({ text }) => text.includes("不会自动重试"))).toBe(false);
+
+    await submitAndWaitForIngressHandoff(
+      restarted,
+      inbound({
+        ...target,
+        messageId: "ingress-acked-failure-later",
+        text: "a later ordinary message must proceed",
+      }),
+    );
+    await firstWorkers.waitForPromptCount(1);
+    expect(firstWorkers.prompts.map(({ text }) => text)).toEqual([
+      "a later ordinary message must proceed",
+    ]);
+  } finally {
+    dispatchGate.resolve();
+    if (!firstStopped) await first.service.stop().catch(() => {});
+    await closeOrRemove(restarted, first.root);
+  }
+});
+
 
 test("the same server message id in different chats creates two independent consumers", async () => {
   const harness = await createCoreHarness();
@@ -816,5 +904,375 @@ test("a stopped worker allows a fresh /new to recover an unknown transition afte
   } finally {
     if (!firstStopped) await first.service.stop().catch(() => {});
     await closeOrRemove(restarted, first.root);
+  }
+});
+
+test("repeated applied config card failures persist one stable result before handoff", async () => {
+  const root = await mkdtemp(join(tmpdir(), "oco-ingress-applied-config-recovery-"));
+  const store = await openChannelStore(root);
+  const target = { channelType: 1 as const, channelId: "dm-applied-config" };
+  const eventId = 731;
+  const action: BotCardAction = {
+    ...target,
+    messageId: "config-card",
+    actionId: "mode:queue",
+    operatorUid: "owner-1",
+    inputs: {},
+  };
+  const acceptedAction: IngressValidatedConfigAction = {
+    kind: "mode",
+    actionId: "mode:queue",
+    messageId: "config-card",
+    target,
+    ownerUid: "owner-1",
+    value: "queue",
+    cardSeq: 1,
+  };
+  let applies = 0;
+  let dispatches = 0;
+  let unknowns = 0;
+  store.setOwnerId("bot-1", "owner-1");
+  const transport = new FakeTransport();
+  transport.cardEditFailure = new Error("fixture text edit unavailable");
+  const snapshot: ConfigCardActionSnapshot = { ...acceptedAction, eventId };
+  let failedTextReceipts = 0;
+  const menu = createConfigMenuDesk({
+    store,
+    transport,
+    botUid: () => "bot-1",
+    stopping: () => false,
+    chatAllowed: () => true,
+    getAcceptedEvent: () => false,
+    applyChoice: async () => {
+      applies += 1;
+      return "Mode set to queue";
+    },
+    acceptAction: () => "accepted",
+    enqueueText: () => {
+      failedTextReceipts += 1;
+      if (failedTextReceipts === 2) {
+        transport.cardEditFailure = undefined;
+      }
+      throw new Error("fixture blocks the card fallback receipt");
+    },
+  });
+  const recoveryOutbox = createOutboxDelivery({
+    store,
+    transport,
+    botUid: () => "bot-1",
+    started: () => false,
+  });
+  let appliedReceiptWrites = 0;
+  let handoffPersistenceAttempts = 0;
+  const coordinator = new IngressCoordinator({
+    store,
+    botUid: () => "bot-1",
+    classify: () => ({
+      lane: "control",
+      action: null,
+      argument: "",
+      preparesBody: false,
+      sessionBarrier: false,
+      cancelsEarlier: false,
+    }),
+    authorize: async () => ({ kind: "consumed" }),
+    bindingSnapshot: () => null,
+    prepare: async () => { throw new Error("config event cannot prepare a body"); },
+    dispatch: async (job) => {
+      dispatches += 1;
+      const checkpoint = job.operationCheckpoint;
+      if (checkpoint?.kind !== "config-action") throw new Error("config checkpoint missing");
+      const reservation = menu.reserveApply("mode", target, `bot-event:${eventId}`);
+      const completion = menu.resumeAcceptedAction(snapshot, reservation, {
+        dispatchIntent: checkpoint.phase === "dispatch-intent",
+        appliedResult: checkpoint.phase === "applied" ? checkpoint.appliedResult : null,
+        markDispatchIntent: () => store.markIngressConfigActionDispatchIntent(job.id),
+        markAppliedResult: (result) => store.markIngressConfigActionApplied(job.id, result),
+        markUnknown: () => {
+          unknowns += 1;
+          store.markIngressUnknown(job.id);
+        },
+      }).finally(() => reservation.release());
+      return {
+        consumer: { kind: "operation", id: `bot-event:${eventId}` },
+        completion,
+        persistConsumer: () => ++handoffPersistenceAttempts > 1,
+      };
+    },
+    awaitDispatchReady: async () => {},
+    enqueueAppliedConfigReceipt: (job, result) => {
+      appliedReceiptWrites += 1;
+      const receipt = recoveryOutbox.enqueueText(
+        { channelType: job.channelType, channelId: job.channelId },
+        result,
+        null,
+        `config-applied:${job.id}`,
+      );
+      if (receipt === undefined) throw new Error("stable applied-result receipt was not persisted");
+    },
+  });
+
+  try {
+    expect(coordinator.acceptBotEvent(action, eventId, acceptedAction)).toBe("accepted");
+    await coordinator.settle();
+    expect({
+      applies,
+      dispatches,
+      failedTextReceipts,
+      appliedReceiptWrites,
+      handoffPersistenceAttempts,
+      unknowns,
+    }).toEqual({
+      applies: 1,
+      dispatches: 2,
+      failedTextReceipts: 2,
+      appliedReceiptWrites: 2,
+      handoffPersistenceAttempts: 2,
+      unknowns: 0,
+    });
+    const job = store.getIngressJobBySource({
+      botUid: "bot-1",
+      sourceKind: "bot-event",
+      sourceId: String(eventId),
+    });
+    expect(job).toMatchObject({
+      state: "handed-off",
+      consumerKind: "operation",
+      consumerId: `bot-event:${eventId}`,
+      operationCheckpoint: null,
+    });
+    if (job === null) throw new Error("applied config ingress job is missing");
+    expect(store.getOutbox(`config-applied:${job.id}`)).toMatchObject({
+      taskId: null,
+      kind: "text",
+      text: "Mode set to queue",
+      state: "pending",
+      clientMsgNo: `config-applied:${job.id}`,
+    });
+  } finally {
+    await coordinator.settle();
+    recoveryOutbox.abortAll();
+    recoveryOutbox.stopTimers();
+    await recoveryOutbox.settle();
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+test("exhausted applied-result persistence reports an error and remains retryable without reapplying", async () => {
+  const root = await mkdtemp(join(tmpdir(), "oco-ingress-applied-config-retry-"));
+  const store = await openChannelStore(root);
+  const target = { channelType: 1 as const, channelId: "dm-applied-config-retry" };
+  const eventId = 732;
+  const action: BotCardAction = {
+    ...target,
+    messageId: "config-card",
+    actionId: "mode:queue",
+    operatorUid: "owner-1",
+    inputs: {},
+  };
+  const acceptedAction: IngressValidatedConfigAction = {
+    kind: "mode",
+    actionId: "mode:queue",
+    messageId: "config-card",
+    target,
+    ownerUid: "owner-1",
+    value: "queue",
+    cardSeq: 1,
+  };
+  const recoveryOutbox = createOutboxDelivery({
+    store,
+    transport: new FakeTransport(),
+    botUid: () => "bot-1",
+    started: () => false,
+  });
+  let applies = 0;
+  let dispatches = 0;
+  let receiptAttempts = 0;
+  let reportedFailures = 0;
+  let reportedError = "";
+  const coordinator = new IngressCoordinator({
+    store,
+    botUid: () => "bot-1",
+    classify: () => ({
+      lane: "control",
+      action: null,
+      argument: "",
+      preparesBody: false,
+      sessionBarrier: false,
+      cancelsEarlier: false,
+    }),
+    authorize: async () => ({ kind: "consumed" }),
+    bindingSnapshot: () => null,
+    prepare: async () => { throw new Error("config event cannot prepare a body"); },
+    dispatch: async (job) => {
+      dispatches += 1;
+      const checkpoint = job.operationCheckpoint;
+      if (checkpoint?.kind !== "config-action") throw new Error("config checkpoint missing");
+      if (checkpoint.phase === "accepted") {
+        expect(store.markIngressConfigActionDispatchIntent(job.id)).toBe(true);
+        applies += 1;
+        expect(store.markIngressConfigActionApplied(job.id, "Mode set to queue")).toBe(true);
+      }
+      return {
+        consumer: { kind: "operation", id: `bot-event:${eventId}` },
+        completion: Promise.reject(new Error("card completion remains unavailable")),
+      };
+    },
+    awaitDispatchReady: async () => {},
+    enqueueAppliedConfigReceipt: (job, result) => {
+      receiptAttempts += 1;
+      if (receiptAttempts <= 6) throw new Error("temporary outbox persistence failure");
+      const receipt = recoveryOutbox.enqueueText(
+        { channelType: job.channelType, channelId: job.channelId },
+        result,
+        null,
+        `config-applied:${job.id}`,
+      );
+      if (receipt === undefined) throw new Error("stable applied-result receipt was not persisted");
+    },
+    onAppliedConfigRecoveryError: (_job, error) => {
+      reportedError = error.message;
+      reportedFailures += 1;
+    },
+  });
+
+  try {
+    expect(coordinator.acceptBotEvent(action, eventId, acceptedAction)).toBe("accepted");
+    await coordinator.settle();
+    expect({ applies, dispatches, receiptAttempts, reportedFailures, pending: coordinator.pendingCount() }).toEqual({
+      applies: 1,
+      dispatches: 4,
+      receiptAttempts: 6,
+      reportedFailures: 1,
+      pending: 1,
+    });
+    expect(reportedError).toContain("could not be durably queued and handed off");
+    expect(coordinator.acceptBotEvent(action, eventId, acceptedAction)).toBe("duplicate");
+    await coordinator.settle();
+    expect({ applies, dispatches, receiptAttempts, reportedFailures, pending: coordinator.pendingCount() }).toEqual({
+      applies: 1,
+      dispatches: 6,
+      receiptAttempts: 7,
+      reportedFailures: 1,
+      pending: 0,
+    });
+    const job = store.getIngressJobBySource({
+      botUid: "bot-1",
+      sourceKind: "bot-event",
+      sourceId: String(eventId),
+    });
+    if (job === null) throw new Error("applied config ingress job is missing");
+    expect(job.state).toBe("handed-off");
+    expect(store.getOutbox(`config-applied:${job.id}`)).toMatchObject({
+      text: "Mode set to queue",
+      state: "pending",
+      clientMsgNo: `config-applied:${job.id}`,
+    });
+  } finally {
+    await coordinator.settle();
+    recoveryOutbox.abortAll();
+    recoveryOutbox.stopTimers();
+    await recoveryOutbox.settle();
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+
+test("a pre-dispatch failure does not restore a permanent session barrier", async () => {
+  const root = await mkdtemp(join(tmpdir(), "oco-ingress-undispatched-recovery-"));
+  const store = await openChannelStore(root);
+  const target = { channelType: 1 as const, channelId: "dm-undispatched" };
+  let readyChecks = 0;
+  let dispatched = 0;
+  const makeCoordinator = (failReady: boolean) => new IngressCoordinator({
+    store,
+    botUid: () => "bot-1",
+    classify: (message) => message.text === "/new"
+      ? {
+          lane: "ordered",
+          action: "new",
+          argument: "",
+          preparesBody: false,
+          sessionBarrier: true,
+          cancelsEarlier: false,
+        }
+      : {
+          lane: "ordered",
+          action: null,
+          argument: "",
+          preparesBody: false,
+          sessionBarrier: false,
+          cancelsEarlier: false,
+        },
+    authorize: async (message) => message.text === "/new"
+      ? {
+          kind: "accepted",
+          purpose: { kind: "command", action: "new" },
+          preparesBody: false,
+          checkpoint: {
+            kind: "command",
+            action: "new",
+            argument: "",
+            phase: "admitted",
+            expectedBinding: null,
+          },
+        }
+      : { kind: "accepted", purpose: { kind: "ordinary" }, preparesBody: false, checkpoint: null },
+    bindingSnapshot: () => null,
+    prepare: async () => { throw new Error("body preparation is not expected"); },
+    dispatch: async (job) => {
+      dispatched += 1;
+      return { consumer: { kind: "task", id: job.sourceId } };
+    },
+    awaitDispatchReady: async () => {
+      if (failReady && readyChecks++ === 0) throw new Error("dispatch gate unavailable");
+    },
+  });
+  const coordinator = makeCoordinator(true);
+
+  try {
+    const failed = coordinator.receive(inbound({
+      ...target,
+      messageId: "new-before-dispatch-failure",
+      text: "/new",
+    }));
+    await failed.ackReady;
+    await coordinator.settle();
+    expect(store.getIngressJobBySource({
+      botUid: "bot-1",
+      sourceKind: "recv",
+      sourceId: recvIngressSourceId(target.channelType, target.channelId, "new-before-dispatch-failure"),
+    })).toMatchObject({ state: "unknown", operationCheckpoint: { kind: "command", phase: "admitted" } });
+    expect(dispatched).toBe(0);
+
+    const recovered = makeCoordinator(false);
+    recovered.restore("bot-1", store.listUnknownIngressJobs("bot-1"));
+    expect(recovered.pendingCount()).toBe(0);
+    const duplicate = recovered.receive(inbound({
+      ...target,
+      messageId: "new-before-dispatch-failure",
+      text: "/new",
+    }));
+    await duplicate.ackReady;
+    await recovered.settle();
+    expect(recovered.pendingCount()).toBe(0);
+    const next = recovered.receive(inbound({
+      ...target,
+      messageId: "ordinary-after-undispatched-failure",
+      text: "continue normally",
+    }));
+    await next.ackReady;
+    await recovered.settle();
+    expect(store.getIngressJobBySource({
+      botUid: "bot-1",
+      sourceKind: "recv",
+      sourceId: recvIngressSourceId(target.channelType, target.channelId, "ordinary-after-undispatched-failure"),
+    })?.state).toBe("handed-off");
+    expect(dispatched).toBe(1);
+  } finally {
+    await coordinator.settle();
+    store.close();
+    await rm(root, { recursive: true, force: true });
   }
 });

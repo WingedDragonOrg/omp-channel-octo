@@ -1,3 +1,4 @@
+import { sourceCliCommand } from "../fixtures/cli-process.ts";
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
@@ -852,7 +853,7 @@ function appendLogTail(previous: string, chunk: string): string {
 }
 
 async function launch(): Promise<CliRun> {
-  const child = Bun.spawn([process.execPath, join(checkout, "src/cli.ts"), "start", "--config", configPath], {
+  const child = Bun.spawn(sourceCliCommand(root, ["start", "--config", configPath]), {
     cwd: root,
     env: setupEnv,
     stdin: "ignore",

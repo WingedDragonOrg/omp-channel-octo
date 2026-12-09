@@ -1,3 +1,4 @@
+import { sourceCliCommand } from "../fixtures/cli-process.ts";
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -85,7 +86,7 @@ async function exit(child: Bun.Subprocess): Promise<number> {
   } finally { clearTimeout(timer); }
 }
 async function launch(): Promise<Bun.Subprocess> {
-  const child = Bun.spawn([process.execPath, join(checkout, "src/cli.ts"), "run", "--config", join(root, "config.json")], {
+  const child = Bun.spawn(sourceCliCommand(root, ["run", "--config", join(root, "config.json")]), {
     cwd: root, env: { HOME: root, TMPDIR: root, PATH: `${join(root, "bin")}:/usr/bin:/bin`, PI_CODING_AGENT_DIR: join(root, "agent"), PI_NO_TITLE: "1", LANG: "C", TZ: "UTC" },
     stdin: "ignore", stdout: "pipe", stderr: "pipe",
   });

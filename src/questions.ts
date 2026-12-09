@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { throwIfAborted } from "./abort.ts";
 import {
   askAnsweredText,
@@ -25,8 +25,9 @@ import type {
   InboundMessage,
 } from "./contracts.ts";
 import { safeErrorMessage } from "./errors.ts";
+import { stableTextOutboxIds, type OutboxTextEnqueueReceipt } from "./outbox.ts";
 import type { ChannelStore } from "./store/index.ts";
-import type { QuestionCloseReason, QuestionRecord, TaskRecord } from "./store/store-records.ts";
+import type { OutboxInsert, QuestionCloseReason, QuestionRecord, TaskRecord } from "./store/store-records.ts";
 import { targetKey } from "./target.ts";
 
 /**
@@ -37,6 +38,8 @@ const ASK_STOPPED_MESSAGE = "ask wait stopped: the turn was halted after the que
 /** Card rewrite budget; a card edit never gates the answer, which is durable before it starts. */
 const ASK_CARD_EDIT_TIMEOUT_MS = 5_000;
 const ASK_CARD_SEND_TIMEOUT_MS = 10_000;
+const ASK_TEXT_DELIVERY_UNCERTAIN = "问题文字多次发送仍未能确认（可能已送达）；后续普通消息不会自动作为该题答案，请明确重新提问或说明答复。";
+const ASK_LEGACY_TEXT_DELIVERY_UNKNOWN = "此前问题的文字投递状态无法确认，已关闭；请重新提问。后续普通消息不会自动作为该题答案。";
 /** 显式 `/cancel`、任务不再恢复、恢复后没认领到等待三种终态在卡片上的说明；行本身都已是 cancelled。 */
 const CANCELLED_NOTE = "任务已取消：该问题不再接受回答。";
 const INTERRUPTED_NOTE = "任务已中断：该问题不再接受回答。";
@@ -141,6 +144,21 @@ function parseQuestionPayload(question: QuestionRecord): Record<string, unknown>
     return null;
   }
 }
+function questionTextOutboxIds(payload: Record<string, unknown>): string[] | null {
+  const ids = payload.textOutboxIds;
+  if (!Array.isArray(ids) || ids.length === 0 || !ids.every((id) => typeof id === "string")) {
+    return null;
+  }
+  return ids as string[];
+}
+
+function questionTextGroupKey(questionIds: readonly string[]): string {
+  return createHash("sha256").update(JSON.stringify(questionIds)).digest("hex");
+}
+
+function questionTextHash(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
 
 /** One question payload as the card understands it: text, options, multi select. */
 function askQuestionFromPayload(payload: Record<string, unknown>): AskCardQuestion | null {
@@ -213,7 +231,12 @@ export interface QuestionDeskDeps {
   readonly transport: ChannelTransport;
   botUid(): string | undefined;
   stopping(): boolean;
-  enqueueText(target: ChatTarget, text: string, taskId: string | null): void;
+  enqueueText(
+    target: ChatTarget,
+    text: string,
+    taskId: string | null,
+    stableIdPrefix?: string,
+  ): OutboxTextEnqueueReceipt | void;
   /** Atomically persists an ask continuation as a durable task; never performs worker/RPC work. */
   persistWakeTurn(message: InboundMessage, text: string, sourceId: string): string;
   /** Signals a task already committed by persistWakeTurn; post-commit only. */
@@ -348,6 +371,35 @@ export function createQuestionDesk(deps: QuestionDeskDeps): QuestionDesk {
     if (uid === undefined) throw new Error("Bot 身份未注册");
     return uid;
   }
+  function failQuestionTextDelivery(
+    questionIds: readonly string[],
+    target: ChatTarget,
+    taskId: string,
+    stablePrefix: string,
+    noticeText = ASK_TEXT_DELIVERY_UNCERTAIN,
+  ): void {
+    const botUid = currentBotUid();
+    const noticePrefix = `ask-text-status:${questionTextGroupKey([stablePrefix])}`;
+    const notice: OutboxInsert = {
+      id: noticePrefix,
+      botUid,
+      ...target,
+      taskId: null,
+      kind: "text",
+      text: noticeText,
+      path: null,
+      fileKind: null,
+      clientMsgNo: noticePrefix,
+    };
+    const closed = deps.store.failQuestionTextDelivery(
+      botUid,
+      target,
+      taskId,
+      questionIds,
+      notice,
+    );
+    if (closed > 0) deps.enqueueText(target, noticeText, null, noticePrefix);
+  }
 
   function observeTextAnswer(message: InboundMessage, taskId: string): void {
     try {
@@ -358,8 +410,177 @@ export function createQuestionDesk(deps: QuestionDeskDeps): QuestionDesk {
   }
 
   function captureTextRoute(target: ChatTarget): TextQuestionRouteSnapshot {
-    const questionIds = deps.store.listPendingQuestions(currentBotUid(), target).map(({ id }) => id);
+    const botUid = currentBotUid();
+    const questions = deps.store.listPendingQuestions(botUid, target);
+    const routedIds = new Set<string>();
+    const deliveredTextGroups = new Map<string, Set<string>>();
+    const questionsWithoutText: Array<{
+      question: QuestionRecord;
+      askGroup: string | null;
+      taskCanStillDeliver: boolean;
+    }> = [];
+    for (const question of questions) {
+      if (question.cardMessageId !== null || sendingQuestions.has(question.id)) {
+        routedIds.add(question.id);
+        continue;
+      }
+      const payload = parseQuestionPayload(question);
+      const askGroup = typeof payload?.askGroup === "string" && payload.askGroup.length > 0
+        ? payload.askGroup
+        : null;
+      const ids = payload === null ? null : questionTextOutboxIds(payload);
+      const task = deps.store.getTask(question.taskId);
+      const taskCanStillDeliver = task !== null && (task.state === "queued" || task.state === "running");
+      if (ids === null) {
+        questionsWithoutText.push({ question, askGroup, taskCanStillDeliver });
+        continue;
+      }
+      const rows = ids.map((id) => deps.store.getOutbox(id));
+      if (rows.some((row) =>
+        row === null
+        || row.botUid !== botUid
+        || row.channelType !== target.channelType
+        || row.channelId !== target.channelId
+        || row.taskId !== question.taskId
+        || row.kind !== "text"
+        || row.clientMsgNo !== row.id
+      )) {
+        if (!taskCanStillDeliver) {
+          failQuestionTextDelivery(
+            [question.id],
+            target,
+            question.taskId,
+            ids[0]!,
+            ASK_LEGACY_TEXT_DELIVERY_UNKNOWN,
+          );
+        }
+        continue;
+      }
+      if (rows.some((row) => row?.state === "dead")) {
+        failQuestionTextDelivery([question.id], target, question.taskId, ids[0]!);
+        continue;
+      }
+      const expectedHash = payload?.textOutboxHash;
+      const allSent = rows.every((row) => row?.state === "sent");
+      if (
+        typeof expectedHash === "string"
+        && allSent
+        && questionTextHash(rows.map((row) => row?.text ?? "").join("")) === expectedHash
+      ) {
+        routedIds.add(question.id);
+        if (askGroup !== null) {
+          const groups = deliveredTextGroups.get(question.taskId) ?? new Set<string>();
+          groups.add(askGroup);
+          deliveredTextGroups.set(question.taskId, groups);
+        }
+      } else if (allSent && !taskCanStillDeliver) {
+        failQuestionTextDelivery(
+          [question.id],
+          target,
+          question.taskId,
+          ids[0]!,
+          ASK_LEGACY_TEXT_DELIVERY_UNKNOWN,
+        );
+      }
+    }
+    for (const { question, askGroup, taskCanStillDeliver } of questionsWithoutText) {
+      if (askGroup !== null && deliveredTextGroups.get(question.taskId)?.has(askGroup)) {
+        // The first confirmed text prompt for an ask call answers its still-pending siblings too.
+        routedIds.add(question.id);
+      } else if (!taskCanStillDeliver) {
+        failQuestionTextDelivery(
+          [question.id],
+          target,
+          question.taskId,
+          `legacy:${question.id}`,
+          ASK_LEGACY_TEXT_DELIVERY_UNKNOWN,
+        );
+      }
+    }
+    const questionIds = questions.flatMap(({ id }) => routedIds.has(id) ? [id] : []);
     return questionIds.length === 0 ? { kind: "none" } : { kind: "questions", questionIds };
+  }
+  function persistQuestionTextOutbox(
+    specs: readonly AskSpec[],
+    text: string,
+  ): { prefix: string; ids: string[] } {
+    const rows = specs.map((spec) => {
+      const question = deps.store.getQuestion(spec.id);
+      if (question === null || question.state !== "pending") {
+        throw new Error("question closed before its text was queued");
+      }
+      const payload = parseQuestionPayload(question);
+      if (payload === null) throw new Error("question text identity could not be persisted");
+      return { spec, payload, existingIds: questionTextOutboxIds(payload) };
+    });
+    const priorIds = rows.find(({ existingIds }) => existingIds !== null)?.existingIds ?? null;
+    if (rows.some(({ existingIds }) =>
+      existingIds !== null && JSON.stringify(existingIds) !== JSON.stringify(priorIds)
+    )) throw new Error("question text outbox identities disagree");
+    const prefix = priorIds?.[0] ?? `ask-text:${questionTextGroupKey(specs.map(({ id }) => id))}`;
+    const ids = stableTextOutboxIds(prefix, text);
+    if (priorIds !== null && JSON.stringify(priorIds) !== JSON.stringify(ids)) {
+      throw new Error("question text changed while reusing its delivery identity");
+    }
+    const hash = questionTextHash(text);
+    const updates = rows.map(({ spec, payload }) => {
+      if (typeof payload.textOutboxHash === "string" && payload.textOutboxHash !== hash) {
+        throw new Error("question text changed while reusing its delivery identity");
+      }
+      payload.textOutboxIds = ids;
+      payload.textOutboxHash = hash;
+      spec.payload.textOutboxIds = ids;
+      spec.payload.textOutboxHash = hash;
+      return { id: spec.id, payload: JSON.stringify(payload) };
+    });
+    const written = deps.store.updateQuestionPayloads(updates);
+    if (written !== updates.length) throw new Error("question text identity could not be persisted completely");
+    return { prefix, ids };
+  }
+
+  async function enqueueQuestionText(
+    specs: readonly AskSpec[],
+    target: ChatTarget,
+    text: string,
+    taskId: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const questionIds = specs.map(({ id }) => id);
+    const fallbackPrefix = `ask-text:${questionTextGroupKey(questionIds)}`;
+    let prefix = fallbackPrefix;
+    try {
+      prefix = persistQuestionTextOutbox(specs, text).prefix;
+    } catch (error) {
+      if (signal.aborted || deps.stopping()) throw error;
+      failQuestionTextDelivery(questionIds, target, taskId, prefix);
+      throw new Error(`question text identity could not be persisted: ${safeErrorMessage(error, "unknown failure")}`);
+    }
+    let receipt: OutboxTextEnqueueReceipt | void;
+    try {
+      receipt = deps.enqueueText(target, text, taskId, prefix);
+    } catch (error) {
+      if (signal.aborted || deps.stopping()) throw error;
+      failQuestionTextDelivery(questionIds, target, taskId, prefix);
+      throw new Error(`question text delivery could not be confirmed: ${safeErrorMessage(error, "unknown outcome")}`);
+    }
+    if (receipt === undefined) {
+      failQuestionTextDelivery(questionIds, target, taskId, prefix);
+      throw new Error("question text delivery tracking is unavailable");
+    }
+    let state: "sent" | "dead";
+    try {
+      state = await receipt.wait(signal);
+    } catch (error) {
+      if (signal.aborted || deps.stopping()) throw error;
+      failQuestionTextDelivery(questionIds, target, taskId, prefix);
+      throw new Error(
+        `question text delivery could not be verified: ${safeErrorMessage(error, "unknown delivery outcome")}`,
+      );
+    }
+    if (state === "dead") {
+      failQuestionTextDelivery(questionIds, target, taskId, prefix);
+      throw new Error("question text delivery could not be confirmed; the question was closed");
+    }
   }
 
   /**
@@ -784,8 +1005,17 @@ function takeOver(
     // 先把身份写进每一行：Store 按行写、全成或全不成；写不进去就整轮失败。
     const updates = specs.map((spec, index) => {
       const id = claimed[index]!.questionId;
-      const payload = JSON.stringify({ ...spec.payload, id });
-      return { id, payload };
+      const saved = deps.store.getQuestion(id);
+      const savedPayload = saved === null ? null : parseQuestionPayload(saved);
+      const savedIds = savedPayload === null ? null : questionTextOutboxIds(savedPayload);
+      const payload: Record<string, unknown> = { ...spec.payload, id };
+      if (savedPayload !== null && savedIds !== null) {
+        payload.textOutboxIds = savedIds;
+        if (typeof savedPayload.textOutboxHash === "string") {
+          payload.textOutboxHash = savedPayload.textOutboxHash;
+        }
+      }
+      return { id, payload: JSON.stringify(payload) };
     });
     const written = deps.store.updateQuestionPayloads(updates);
     if (written !== updates.length) {
@@ -797,6 +1027,15 @@ function takeOver(
   specs.forEach((spec, index) => {
     spec.id = claimed[index]!.questionId;
     spec.payload.id = spec.id;
+    const saved = deps.store.getQuestion(spec.id);
+    const savedPayload = saved === null ? null : parseQuestionPayload(saved);
+    const savedIds = savedPayload === null ? null : questionTextOutboxIds(savedPayload);
+    if (savedPayload !== null && savedIds !== null) {
+      spec.payload.textOutboxIds = savedIds;
+      if (typeof savedPayload.textOutboxHash === "string") {
+        spec.payload.textOutboxHash = savedPayload.textOutboxHash;
+      }
+    }
     spec.reused = true;
   });
   for (const entry of claimed) entry.claimed = true;
@@ -1042,7 +1281,11 @@ async function askQuestionSet(
       questionTimers.set(spec.id, timer);
     });
     throwIfAborted(signal);
-    const messageId = restoredSetCard(specs) ?? await deliverQuestionSet(specs, target, signal);
+    const hasPriorTextDelivery = specs.some(
+      ({ reused, payload }) => reused && questionTextOutboxIds(payload) !== null,
+    );
+    const messageId = restoredSetCard(specs)
+      ?? (hasPriorTextDelivery ? null : await deliverQuestionSet(specs, target, signal));
     throwIfAborted(signal);
     if (messageId !== null) {
       const settled = await Promise.all(completions.map(({ promise }) => promise));
@@ -1059,7 +1302,13 @@ async function askQuestionSet(
     if (editorQuestionSet) {
       const pending = specs.filter(({ id }) => deps.store.getQuestion(id)?.state === "pending");
       if (pending.length > 0) {
-        deps.enqueueText(target, formatQuestionSet(pending.map(({ payload }) => payload)), task.id);
+        await enqueueQuestionText(
+          pending,
+          target,
+          formatQuestionSet(pending.map(({ payload }) => payload)),
+          task.id,
+          signal,
+        );
       }
       const settled = await Promise.all(completions.map(({ promise }) => promise));
       return specs.map(({ id, sourceId }, index) => {
@@ -1070,7 +1319,7 @@ async function askQuestionSet(
     const answers: Array<{ id: string; questionId: string; answer: string; answeredBy: string | null }> = [];
     for (const [index, spec] of specs.entries()) {
       if (deps.store.getQuestion(spec.id)?.state === "pending") {
-        await deliverQuestion(spec.payload, target, spec.id, task.id, signal);
+        await deliverQuestion(spec.payload, target, spec.id, task.id, signal, !hasPriorTextDelivery);
       }
       const answer = await completions[index]!.promise;
       answers.push({ id: spec.sourceId ?? spec.id, questionId: spec.id, answer: answer.answer, answeredBy: answer.answeredBy });
@@ -1297,9 +1546,10 @@ async function deliverQuestion(
   questionId: string,
   taskId: string,
   signal: AbortSignal,
+  allowCard = true,
 ): Promise<void> {
   const ask = askQuestionFromPayload(payload);
-  if (ask !== null) {
+  if (ask !== null && allowCard && questionTextOutboxIds(payload) === null) {
     sendingQuestions.add(questionId);
     try {
       const receipt = await deps.transport.sendCard(
@@ -1328,7 +1578,13 @@ async function deliverQuestion(
     }
   }
   if (deps.store.getQuestion(questionId)?.state === "pending") {
-    deps.enqueueText(target, formatQuestion(payload), taskId);
+    await enqueueQuestionText(
+      [{ id: questionId, sourceId: null, payload, reused: true }],
+      target,
+      formatQuestion(payload),
+      taskId,
+      signal,
+    );
   }
 }
 

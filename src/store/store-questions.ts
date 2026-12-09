@@ -5,8 +5,9 @@
 
 import { Database } from "bun:sqlite";
 import type { ChatTarget } from "../contracts.ts";
-import type { QuestionCloseReason, QuestionInsert, QuestionRecord } from "./store-records.ts";
+import type { OutboxInsert, QuestionCloseReason, QuestionInsert, QuestionRecord } from "./store-records.ts";
 import { asNumber, query, questionFromRow, run, type SqlValue, targetValues, targetWhere, transaction } from "./store-schema.ts";
+import { enqueueOutbox, getOutbox } from "./store-outbox.ts";
 
 export function createQuestion(db: Database, record: QuestionInsert): void {
   run(db,
@@ -80,6 +81,51 @@ export function cancelQuestion(db: Database, id: string, reason: QuestionCloseRe
     "UPDATE questions SET state = 'cancelled', answered_at = ?, closed_reason = ? WHERE id = ? AND state = 'pending'",
     [Date.now(), reason, id],
   ).changes === 1;
+}
+
+/** Close failed text-only questions and enqueue their stable user notice in one transaction. */
+export function failQuestionTextDelivery(
+  db: Database,
+  botUid: string,
+  target: ChatTarget,
+  taskId: string,
+  questionIds: readonly string[],
+  notice: OutboxInsert,
+): number {
+  if (
+    notice.botUid !== botUid
+    || notice.channelType !== target.channelType
+    || notice.channelId !== target.channelId
+    || notice.taskId !== null
+    || notice.kind !== "text"
+    || notice.text === null
+    || notice.clientMsgNo !== notice.id
+  ) throw new Error("question text failure notice identity does not match its chat");
+
+  return transaction(db, () => {
+    const existingNotice = getOutbox(db, notice.id);
+    if (existingNotice !== null && (
+      existingNotice.botUid !== notice.botUid
+      || existingNotice.channelType !== notice.channelType
+      || existingNotice.channelId !== notice.channelId
+      || existingNotice.taskId !== notice.taskId
+      || existingNotice.kind !== notice.kind
+      || existingNotice.text !== notice.text
+      || existingNotice.clientMsgNo !== notice.clientMsgNo
+    )) throw new Error("question text failure notice identity conflicts with an existing outbox row");
+
+    const closedAt = Date.now();
+    let closed = 0;
+    for (const id of new Set(questionIds)) {
+      closed += run(db,
+        `UPDATE questions SET state = 'cancelled', answered_at = ?, closed_reason = 'cancelled'
+         WHERE id = ? AND task_id = ? AND bot_uid = ? AND ${targetWhere(target)} AND state = 'pending'`,
+        [closedAt, id, taskId, botUid, ...targetValues(target)],
+      ).changes;
+    }
+    if (closed > 0 && existingNotice === null) enqueueOutbox(db, notice);
+    return closed;
+  });
 }
 
 /**

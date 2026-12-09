@@ -1,3 +1,4 @@
+import { sourceCliCommand } from "../fixtures/cli-process.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { Database } from "bun:sqlite";
@@ -385,7 +386,7 @@ async function waitForWorkerCleanup(): Promise<void> {
   });
 }
 async function launch(): Promise<Bun.Subprocess> {
-  const launched = Bun.spawn([process.execPath, join(checkout, "src/cli.ts"), "run", "--config", configPath], {
+  const launched = Bun.spawn(sourceCliCommand(root, ["run", "--config", configPath]), {
     cwd: root,
     env: {
       HOME: root,

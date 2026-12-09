@@ -29,7 +29,8 @@ const MAX_ARGV_BYTES = 16 * 1024;
 const MAX_CONDITION_BYTES = 4_096;
 const MAX_STDOUT_BYTES = 16 * 1024;
 const PROCESS_STOP_GRACE_MS = 2_000;
-
+const FAILURE_NOTICE_PAGE_SIZE = 50;
+const FAILURE_NOTICE_RETRY_MS = 30_000;
 interface CheckJob {
   record: WatchRecord;
   controller: AbortController;
@@ -48,6 +49,7 @@ export class WatchCoordinator {
   private stopPromise: Promise<void> | null = null;
   private pumpPromise: Promise<void> | null = null;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private failureNoticeRetryAt: number | undefined;
 
   constructor(private readonly options: WatchCoordinatorOptions) {
     this.now = options.now ?? Date.now;
@@ -344,8 +346,11 @@ export class WatchCoordinator {
     }
     const botUid = this.options.botUid();
     if (botUid) this.revokeUnpermitted(botUid);
-    if (this.options.enabled() && !this.closed) await this.dispatchQueuedWakes();
     if (!this.options.enabled() || this.closed || this.stopping || !botUid) return;
+    await this.dispatchFailureNotices(botUid);
+    if (this.stopping || this.closed || !this.options.enabled() || this.options.botUid() !== botUid) return;
+    await this.dispatchQueuedWakes();
+    if (this.stopping || this.closed || !this.options.enabled() || this.options.botUid() !== botUid) return;
     const due = this.options.store.claimDueWatches(now, 2, botUid);
     for (const record of due) this.launchCheck(record);
   }
@@ -361,6 +366,43 @@ export class WatchCoordinator {
       if (permitted) continue;
       const revoked = this.options.store.stopWatches(botUid, record.target, record.id, this.now(), "permission-revoked");
       if (revoked.length > 0) this.jobs.get(record.id)?.controller.abort();
+    }
+  }
+
+  private async dispatchFailureNotices(botUid: string): Promise<void> {
+    if (this.failureNoticeRetryAt !== undefined && this.failureNoticeRetryAt > this.now()) return;
+    this.failureNoticeRetryAt = undefined;
+    let afterId: string | undefined;
+    while (!this.closed && !this.stopping && this.options.enabled() && this.options.botUid() === botUid) {
+      const records = this.options.store.listWatchFailureNotices(botUid, FAILURE_NOTICE_PAGE_SIZE, afterId);
+      if (records.length === 0) return;
+      for (const listed of records) {
+        afterId = listed.id;
+        if (this.closed || this.stopping || !this.options.enabled() || this.options.botUid() !== botUid) return;
+        const record = this.options.store.getWatch(botUid, listed.id);
+        if (
+          !record ||
+          record.botUid !== botUid ||
+          record.state !== "failed" ||
+          record.failures < 3 ||
+          record.stopReason !== "three-consecutive-failures" ||
+          !this.options.store.isCurrentWatchFailureNotice(botUid, record.target, record.id)
+        ) continue;
+        let permitted = false;
+        try {
+          permitted = this.options.permitted(record.target);
+        } catch {
+          permitted = false;
+        }
+        if (!permitted) continue;
+        try {
+          await this.options.notifyFailure(record, formatFailureNotice(record));
+        } catch {
+          this.failureNoticeRetryAt = this.now() + FAILURE_NOTICE_RETRY_MS;
+          console.error(`[watch] failure notice enqueue failed watch=${record.id}`);
+        }
+      }
+      if (records.length < FAILURE_NOTICE_PAGE_SIZE) return;
     }
   }
 
@@ -542,7 +584,9 @@ export class WatchCoordinator {
         if (record.wakeStatus === "queued" && !this.dispatching.has(record.id)) nextAt = now;
       }
     }
+    if (this.failureNoticeRetryAt !== undefined) nextAt = Math.min(nextAt, this.failureNoticeRetryAt);
     if (Number.isFinite(nextAt)) this.schedule(Math.max(0, nextAt - now));
+
   }
 
   private releaseUse(id: string, release: () => void): void {
@@ -574,4 +618,8 @@ function formatWake(record: WatchRecord): string {
     evidence,
     `Source task ID: ${record.sourceTaskId}`,
   ].join("\n");
+}
+
+function formatFailureNotice(record: WatchRecord): string {
+  return `watch:${record.id} 已连续三次采集或判定失败，已自动停止。使用 /watch ${record.id} 查看最近一次失败原因。`;
 }

@@ -117,7 +117,7 @@ export class ChatAuthorization {
     // The 免@ exemption belongs to the owner: a member's unmentioned message never runs — and
     // never triggers the upstream lookup either, so a rejected member costs no request.
     if (senderId !== ownerId) return false;
-    return await this.groupAllowsNoMention(message);
+    return await this.groupAllowsNoMention(message, bot);
   }
 
   /**
@@ -253,12 +253,33 @@ export class ChatAuthorization {
       throw new Error("本地状态盘写入失败，未记录开通结果。");
     }
   }
+  /** The failed lookup is cached below; scheduling here yields one owner notice per failure window. */
+  private noticeMentionPrefFailure(message: InboundMessage, bot: BotIdentity): void {
+    const botName = bot.name.trim().length > 0 ? bot.name.trim() : bot.uid;
+    try {
+      const receipt = this.deps.enqueueText(
+        message,
+        `免@状态查询失败，当前消息未被接受；请重新 @${botName} 发送。`,
+        null,
+      );
+      if (receipt !== undefined) {
+        this.deps.trackOperation(receipt.wait(this.deps.shutdownSignal).then(
+          () => {},
+          () => {
+            console.error("[authorization] group mention preference failure notice failed");
+          },
+        ));
+      }
+    } catch {
+      console.error("[authorization] group mention preference failure notice failed");
+    }
+  }
 
   /**
    * 群级免@：服务器把 bot owner 的意图与群级开关 AND 后给出 `effective`，为真时群里不必 @Bot。
    * 结果按群缓存，查询失败一律保持「需要 @」，不因错误内容放宽权限。
    */
-  private async groupAllowsNoMention(message: InboundMessage): Promise<boolean> {
+  private async groupAllowsNoMention(message: InboundMessage, bot: BotIdentity): Promise<boolean> {
     // 线程的免@开关属于父群；线程自身没有独立设置。
     const groupId =
       message.channelType === 5 ? threadParentGroupId(message.channelId) : message.channelId.trim();
@@ -284,6 +305,7 @@ export class ChatAuthorization {
       } catch {
         // 停机中止查询不是「需要 @」的结论：未接受的入站以有界取消拒绝，重投后重新判定。
         if (this.deps.shutdownSignal.aborted) throw new InboundShutdownError();
+        this.noticeMentionPrefFailure(message, bot);
         // 保留「需要 @」的既有行为，只做短暂负缓存，避免查询失败时长挂入站处理。
       }
       this.mentionPrefs.set(groupId, { effective, expiresAt: Date.now() + ttl });
