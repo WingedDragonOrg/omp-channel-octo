@@ -101,6 +101,24 @@ test("settlement durably stores the actual local cleanup result", () =>
       localResult: "worktree removed; empty entry removed",
     });
   }));
+test("unknown local cleanup retains its known partial result", () =>
+  withStore((store) => {
+    const cleanup = store.reserveThreadWorkspaceCleanup({
+      id: "partial-cleanup",
+      botUid,
+      target: thread("group____partial"),
+    });
+    store.markThreadWorkspaceCleanupDeleted(botUid, cleanup.id);
+    store.markThreadWorkspaceCleanupUnknown(botUid, cleanup.id, "worktree removed; branch cleanup failed");
+
+    expect(store.getThreadWorkspaceCleanup(botUid, cleanup.id)).toMatchObject({
+      phase: "unknown",
+      remoteOutcome: "deleted",
+      localOutcome: "unknown",
+      localResult: "worktree removed; branch cleanup failed",
+    });
+  }));
+
 
 test("legacy cleanup phases migrate without guessing unknown outcomes", async () => {
   const stateDir = await mkdtemp(join(tmpdir(), "oco-thread-delete-migration-"));

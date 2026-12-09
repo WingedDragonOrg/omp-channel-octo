@@ -437,6 +437,9 @@ test("a successful remote delete stays deleted when local cleanup is interrupted
     }, "inspect-interrupted-local");
     expect(inspected.value).toBeDefined();
     expectOutcomes(inspected.value!, "deleted", "unknown");
+    expect(outcomeFields(inspected.value!).localResult).toEqual(
+      expect.stringContaining("fixture removal interrupted"),
+    );
     expect(transport.managementCalls.filter(call => call.action === "thread-delete")).toHaveLength(1);
   } finally {
     if (harness !== undefined) await closeCoreHarness(harness);
@@ -642,6 +645,13 @@ test("verify rejects exact persisted DELETE evidence while the same thread still
       remoteOutcome: "deleted",
       localOutcome: "pending",
     })]);
+    const afterReconciliation = await runManagement(harness, driver, {
+      action: "thread-delete-reconcile",
+      mode: "inspect",
+      short_id: "evidence-confirmed-topic",
+    }, "inspect-reconciled-evidence-offline");
+    expect(afterReconciliation.value).toBeDefined();
+    expectOutcomes(afterReconciliation.value!, "deleted", "pending");
     expect(transport.managementCalls.filter(call => call.action === "thread-delete")).toHaveLength(0);
   } finally {
     if (harness !== undefined) await closeCoreHarness(harness);

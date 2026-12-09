@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { expect, test, vi } from "bun:test";
 import { mkdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -46,6 +46,10 @@ function threadRecord(shortId: string): ThreadSummary {
 
 /** 记录归档时刻该聊天已收到的正文：回复必须先于归档送达，否则迟到的回复会把归档解档。 */
 class ArchiveTracingTransport extends FakeTransport {
+  constructor() {
+    super({ bot: { uid: `archive-fixture-${randomUUID()}`, name: "Fixture Bot" } });
+  }
+
   readonly archiveOrder: Array<{ shortId: string; sentBefore: string[] }> = [];
 
   override async archiveThread(
@@ -151,7 +155,7 @@ test("group dispatch freezes scoped management/file tools to the current target 
   });
   try {
     const cwd = join(harness.root, "tool cwd");
-    await mkdir(cwd, { recursive: true });
+    await prepareGitFixtureRepository(cwd);
     await writeFile(join(cwd, "picture.png"), "fixture image bytes", "utf8");
     harness.transport.setGroupContext(GROUP_TOOLS, {
       content: "initial group context",
@@ -589,8 +593,8 @@ test("thread dispatch queues the task in the target thread and reports it in bot
   });
   try {
     const cwd = join(harness.root, "dispatch cwd");
-    const workspace = join(harness.root, "worktrees", "thread-1");
-    await mkdir(cwd, { recursive: true });
+    const workspace = join(harness.stateDir, "thread-workspaces", "handoff-thread", "dispatch-cwd");
+    await prepareGitFixtureRepository(cwd);
     await harness.service.submitInbound(
       inbound({ messageId: "dispatch-bind", ...GROUP_TOOLS, text: `/new ${cwd}`, mentionedUserIds: [harness.bot.uid] }),
     );
@@ -817,6 +821,7 @@ test("a dispatch into a running thread joins that turn in steer mode", async () 
 
 test("create-thread worktree_name binds the new thread to a workspace of its own", async () => {
   const harness = await createCoreHarness({
+    worktreePort: (root) => new GitBackedTestWorktrees(root),
     prompt: async ({ append, promptContext }) => {
       const management = (promptContext?.tools ?? []).find(({ name }) => name === "octo_management");
       if (!management) throw new Error("management tool missing");
@@ -836,7 +841,7 @@ test("create-thread worktree_name binds the new thread to a workspace of its own
     const worktrees = harness.worktrees;
     if (!worktrees) throw new Error("expected a worktree port in the harness");
     const cwd = join(harness.root, "isolate cwd");
-    await mkdir(cwd, { recursive: true });
+    await prepareGitFixtureRepository(cwd);
     await harness.service.submitInbound(
       inbound({ messageId: "isolate-bind", ...GROUP_TOOLS, text: `/new ${cwd}`, mentionedUserIds: [harness.bot.uid] }),
     );
@@ -851,9 +856,10 @@ test("create-thread worktree_name binds the new thread to a workspace of its own
     await waitForPrompts(harness, 1);
     await waitForStatus(harness.service, GROUP_TOOLS, (status) => status.state === "completed");
 
-    const workspace = join(harness.root, "worktrees", "thread-1");
-    expect(worktrees.requests).toEqual([
-      { baseDir: cwd, label: "owl-workspace", threadId: "thread-1", sync: true },
+    const workspace = join(harness.stateDir, "thread-workspaces", "owl-workspace", "isolate-cwd");
+    expect(worktrees.requests).toHaveLength(1);
+    expect(worktrees.requests).toMatchObject([
+      { baseDir: cwd, label: "owl-workspace", threadId: "thread-1", sync: true, path: workspace },
     ]);
     expect(await readText(join(cwd, "worktree.log"))).toBe(
       `thread-1|${workspace}|thread-1|none\n`,
@@ -899,7 +905,7 @@ test("create-thread worktree_name leaves failed workspace non-dispatchable", asy
     if (!worktrees) throw new Error("expected a worktree port in the harness");
     worktrees.failure = new Error("目录不是 git 仓库，无法创建隔离工作区：/fixture/non-repo");
     const cwd = join(harness.root, "reused cwd");
-    await mkdir(cwd, { recursive: true });
+    await prepareGitFixtureRepository(cwd);
     await harness.service.submitInbound(
       inbound({ messageId: "isolate-fail-bind", ...GROUP_TOOLS, text: `/new ${cwd}`, mentionedUserIds: [harness.bot.uid] }),
     );
@@ -1061,6 +1067,7 @@ test("thread-listen query and update persist the policy used by dispatched tasks
     },
   });
   try {
+    await prepareGitFixtureRepository(join(harness.root, "tmp"));
     await harness.service.submitInbound(
       inbound({
         messageId: "listen-handoff",
@@ -1072,7 +1079,7 @@ test("thread-listen query and update persist the policy used by dispatched tasks
     await waitForSignal(relaySeen.promise, "thread merge relay notice");
 
     const groupLog = await readText(join(harness.root, "tmp", "listen.log"));
-    const threadLog = await readText(join(harness.root, "worktrees", "thread-1", "listen.log"));
+    const threadLog = await readText(join(harness.stateDir, "thread-workspaces", "listen-thread", "tmp", "listen.log"));
     expect(groupLog).toContain("merge|task|task|queued\n");
     expect(groupLog).toContain("task-notice\n");
     expect(threadLog).toBe("thread:检查部署状态\n");
@@ -1183,6 +1190,7 @@ test("thread-merge merges the bound workspace through the port and reports wt's 
   let mergeCallCount = 0;
   const secondMergeFinished = Promise.withResolvers<void>();
   const harness = await createCoreHarness({
+    worktreePort: (root) => new GitBackedTestWorktrees(root),
     prompt: async ({ promptContext, text }) => {
       const management = (promptContext?.tools ?? []).find(({ name }) => name === "octo_management");
       if (text.startsWith("[子区合并回传]")) {
@@ -1267,7 +1275,7 @@ test("thread-merge merges the bound workspace through the port and reports wt's 
     const worktrees = harness.worktrees;
     if (!worktrees) throw new Error("expected a worktree port in the harness");
     const cwd = join(harness.root, "merge cwd");
-    await mkdir(cwd, { recursive: true });
+    await prepareGitFixtureRepository(cwd);
     await harness.service.submitInbound(
       inbound({ messageId: "merge-bind", ...GROUP_TOOLS, text: `/new ${cwd}`, mentionedUserIds: [harness.bot.uid] }),
     );
@@ -1283,7 +1291,7 @@ test("thread-merge merges the bound workspace through the port and reports wt's 
     await waitForStatus(harness.service, GROUP_TOOLS, (status) => status.state === "completed");
 
     const thread = { channelId: "group-tools____thread-1", channelType: 5 as const };
-    const workspace = join(harness.root, "worktrees", "thread-1");
+    const workspace = join(harness.stateDir, "thread-workspaces", "merge-workspace", "merge-cwd");
     await waitForStatus(harness.service, thread, (status) => status.cwd === workspace);
     await harness.service.submitInbound(
       inbound({
@@ -1469,7 +1477,7 @@ test("thread-merge reports the port's failure and refuses a thread without a wor
     const worktrees = harness.worktrees;
     if (!worktrees) throw new Error("expected a worktree port in the harness");
     const cwd = join(harness.root, "merge failure cwd");
-    await mkdir(cwd, { recursive: true });
+    await prepareGitFixtureRepository(cwd);
     await harness.service.submitInbound(
       inbound({ messageId: "merge-fail-bind", ...GROUP_TOOLS, text: `/new ${cwd}`, mentionedUserIds: [harness.bot.uid] }),
     );
@@ -1499,7 +1507,7 @@ test("thread-merge reports the port's failure and refuses a thread without a wor
 
     // A failing wt merge surfaces as one bounded line.
     const thread = { channelId: "group-tools____thread-1", channelType: 5 as const };
-    const workspace = join(harness.root, "worktrees", "thread-1");
+    const workspace = join(harness.stateDir, "thread-workspaces", "merge-failure", "merge-failure-cwd");
     await waitForStatus(harness.service, thread, (status) => status.cwd === workspace);
     worktrees.mergeFailure = new WorktreeMergeExecutionError(
       1,
@@ -1705,6 +1713,7 @@ test("shared direct merge refusal suppresses only its task and preserves later t
 
 test("thread-delete removes each deleted thread's bound workspace", async () => {
   const harness = await createCoreHarness({
+    worktreePort: (root) => new GitBackedTestWorktrees(root),
     prompt: async ({ promptContext, text }) => {
       const management = (promptContext?.tools ?? []).find(({ name }) => name === "octo_management");
       if (!management) throw new Error("management tool missing");
@@ -1731,7 +1740,7 @@ test("thread-delete removes each deleted thread's bound workspace", async () => 
     const worktrees = harness.worktrees;
     if (!worktrees) throw new Error("expected a worktree port in the harness");
     const cwd = join(harness.root, "cleanup cwd");
-    await mkdir(cwd, { recursive: true });
+    await prepareGitFixtureRepository(cwd);
     await harness.service.submitInbound(
       inbound({ messageId: "cleanup-bind", ...GROUP_TOOLS, text: `/new ${cwd}`, mentionedUserIds: [harness.bot.uid] }),
     );
@@ -1758,7 +1767,7 @@ test("thread-delete removes each deleted thread's bound workspace", async () => 
     await waitForPrompts(harness, 2);
     await waitForStatus(harness.service, GROUP_TOOLS, (status) => status.state === "completed");
     expect(worktrees.removals).toEqual([
-      { path: join(harness.root, "worktrees", "thread-1"), force: false, repo: cwd, branch: "thread-1" },
+      { path: join(harness.stateDir, "thread-workspaces", "cleanup-one", "cleanup-cwd"), force: false, repo: cwd, branch: "thread-1", deleteBranch: false },
     ]);
 
     // Deleting a thread whose workspace is already gone remains successful.
@@ -1774,8 +1783,8 @@ test("thread-delete removes each deleted thread's bound workspace", async () => 
     await waitForPrompts(harness, 3);
     await waitForStatus(harness.service, GROUP_TOOLS, (status) => status.state === "completed");
     expect(worktrees.removals).toEqual([
-      { path: join(harness.root, "worktrees", "thread-1"), force: false, repo: cwd, branch: "thread-1" },
-      { path: join(harness.root, "worktrees", "thread-2"), force: false, repo: cwd, branch: "thread-2" },
+      { path: join(harness.stateDir, "thread-workspaces", "cleanup-one", "cleanup-cwd"), force: false, repo: cwd, branch: "thread-1", deleteBranch: false },
+      { path: join(harness.stateDir, "thread-workspaces", "cleanup-two", "cleanup-cwd"), force: false, repo: cwd, branch: "thread-2", deleteBranch: false },
     ]);
     await expect(harness.transport.listThreads("group-tools")).resolves.toEqual([]);
 
@@ -1786,6 +1795,7 @@ test("thread-delete removes each deleted thread's bound workspace", async () => 
 
 test("thread-delete keeps a dirty workspace unless force discards it", async () => {
   const harness = await createCoreHarness({
+    worktreePort: (root) => new GitBackedTestWorktrees(root),
     prompt: async ({ promptContext, text }) => {
       const management = (promptContext?.tools ?? []).find(({ name }) => name === "octo_management");
       if (!management) throw new Error("management tool missing");
@@ -1812,7 +1822,7 @@ test("thread-delete keeps a dirty workspace unless force discards it", async () 
     const worktrees = harness.worktrees;
     if (!worktrees) throw new Error("expected a worktree port in the harness");
     const cwd = join(harness.root, "dirty cwd");
-    await mkdir(cwd, { recursive: true });
+    await prepareGitFixtureRepository(cwd);
     await harness.service.submitInbound(
       inbound({ messageId: "dirty-bind", ...GROUP_TOOLS, text: `/new ${cwd}`, mentionedUserIds: [harness.bot.uid] }),
     );
@@ -1842,7 +1852,7 @@ test("thread-delete keeps a dirty workspace unless force discards it", async () 
     await waitForStatus(harness.service, GROUP_TOOLS, (status) => status.state === "completed");
 
     expect(worktrees.removals).toEqual([
-      { path: join(harness.root, "worktrees", "thread-1"), force: false, repo: cwd, branch: "thread-1" },
+      { path: join(harness.stateDir, "thread-workspaces", "dirty-one", "dirty-cwd"), force: false, repo: cwd, branch: "thread-1", deleteBranch: false },
     ]);
     await expect(harness.transport.listThreads("group-tools")).resolves.toMatchObject([
       { shortId: "thread-2" },
@@ -1860,8 +1870,8 @@ test("thread-delete keeps a dirty workspace unless force discards it", async () 
     await waitForPrompts(harness, 3);
     await waitForStatus(harness.service, GROUP_TOOLS, (status) => status.state === "completed");
     expect(worktrees.removals).toEqual([
-      { path: join(harness.root, "worktrees", "thread-1"), force: false, repo: cwd, branch: "thread-1" },
-      { path: join(harness.root, "worktrees", "thread-2"), force: true, repo: cwd, branch: "thread-2" },
+      { path: join(harness.stateDir, "thread-workspaces", "dirty-one", "dirty-cwd"), force: false, repo: cwd, branch: "thread-1", deleteBranch: false },
+      { path: join(harness.stateDir, "thread-workspaces", "dirty-two", "dirty-cwd"), force: true, repo: cwd, branch: "thread-2", deleteBranch: false },
     ]);
     await expect(harness.transport.listThreads("group-tools")).resolves.toEqual([]);
   } finally {
@@ -1937,6 +1947,7 @@ test("a default-pipeline merge schedules the thread's archive beside the merge r
   const transport = new ArchiveTracingTransport();
   const log: string[] = [];
   const harness = await createCoreHarness({
+    worktreePort: (root) => new GitBackedTestWorktrees(root),
     transport,
     prompt: async ({ emit, promptContext, text }) => {
       const management = (promptContext?.tools ?? []).find(({ name }) => name === "octo_management");
@@ -1965,7 +1976,7 @@ test("a default-pipeline merge schedules the thread's archive beside the merge r
     const worktrees = harness.worktrees;
     if (!worktrees) throw new Error("expected a worktree port in the harness");
     const cwd = join(harness.root, "merge archive cwd");
-    await mkdir(cwd, { recursive: true });
+    await prepareGitFixtureRepository(cwd);
     await harness.service.submitInbound(
       inbound({ messageId: "merge-archive-bind", ...GROUP_TOOLS, text: `/new ${cwd}`, mentionedUserIds: [harness.bot.uid] }),
     );
@@ -1981,7 +1992,7 @@ test("a default-pipeline merge schedules the thread's archive beside the merge r
     await waitForStatus(harness.service, GROUP_TOOLS, (status) => status.state === "completed");
 
     const thread = { channelId: "group-tools____thread-1", channelType: 5 as const };
-    const workspace = join(harness.root, "worktrees", "thread-1");
+    const workspace = join(harness.stateDir, "thread-workspaces", "archive-workspace", "merge-archive-cwd");
     await waitForStatus(harness.service, thread, (status) => status.cwd === workspace);
     await harness.service.submitInbound(
       inbound({
@@ -2289,6 +2300,7 @@ test("threads inherit the parent group allowlist without their own entry", async
 
 test("channel_control schedules a restart that runs once every chat is idle", async () => {
   const requests: number[] = [];
+  const restartRequested = Promise.withResolvers<void>();
   const toolCalled = Promise.withResolvers<void>();
   const secondStarted = Promise.withResolvers<void>();
   const releaseFirst = Promise.withResolvers<void>();
@@ -2298,6 +2310,7 @@ test("channel_control schedules a restart that runs once every chat is idle", as
     restart: {
       request: async () => {
         requests.push(Date.now());
+        restartRequested.resolve();
       },
     },
     prompt: async ({ promptContext, text }) => {
@@ -2338,10 +2351,7 @@ test("channel_control schedules a restart that runs once every chat is idle", as
     expect(requests).toHaveLength(0);
 
     releaseSecond.resolve();
-    await waitForPrompts(harness, 2);
-    for (let attempt = 0; attempt < 2000 && requests.length === 0; attempt += 1) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
-    }
+    await waitForSignal(restartRequested.promise, "deferred restart after both tasks finish");
     expect(requests).toHaveLength(1);
   } finally {
     releaseFirst.resolve();

@@ -317,10 +317,9 @@ export class ChannelStore {
     return reconcileThreadWorkspaceCleanupDeleted(this.db, botUid, id);
   }
 
-  markThreadWorkspaceCleanupUnknown(botUid: string, id: string): void {
-    markThreadWorkspaceCleanupUnknown(this.db, botUid, id);
+  markThreadWorkspaceCleanupUnknown(botUid: string, id: string, localResult?: string | null): void {
+    markThreadWorkspaceCleanupUnknown(this.db, botUid, id, localResult);
   }
-
   finishThreadWorkspaceCleanup(botUid: string, id: string, result?: string | null): void {
     finishThreadWorkspaceCleanup(this.db, botUid, id, result);
   }

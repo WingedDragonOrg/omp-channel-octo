@@ -1140,6 +1140,7 @@ export function markThreadWorkspaceCleanupDeleted(
   });
 }
 
+
 /**
  * Recognize an exact previously persisted Loop deletion result. This does not query the remote
  * service or manufacture Loop evidence; callers must first establish that no remote conflict exists.
@@ -1182,7 +1183,12 @@ export function reconcileThreadWorkspaceCleanupDeleted(
   });
 }
 
-export function markThreadWorkspaceCleanupUnknown(db: Database, botUid: string, id: string): void {
+export function markThreadWorkspaceCleanupUnknown(
+  db: Database,
+  botUid: string,
+  id: string,
+  localResult?: string | null,
+): void {
   transaction(db, () => {
     const record = getThreadWorkspaceCleanup(db, botUid, id);
     if (record === null) return;
@@ -1195,15 +1201,20 @@ export function markThreadWorkspaceCleanupUnknown(db: Database, botUid: string, 
       ? "deleted"
       : "unknown";
     const localOutcome = record.phase === "cleaning" ? "unknown" : record.localOutcome;
+    const persistedLocalResult = record.phase === "cleaning" ? localResult ?? null : null;
     const now = Date.now();
     run(
       db,
       `UPDATE thread_workspace_cleanups
-       SET phase = 'unknown', remote_outcome = ?, local_outcome = ?, ownership_json = ?, updated_at = ?
+       SET phase = 'unknown', remote_outcome = ?, local_outcome = ?,
+         local_result = CASE WHEN ? IS NULL THEN local_result ELSE ? END,
+         ownership_json = ?, updated_at = ?
        WHERE bot_uid = ? AND id = ? AND phase IN ('reserved', 'cleaning')`,
       [
         remoteOutcome,
         localOutcome,
+        persistedLocalResult,
+        persistedLocalResult,
         ownership === null ? null : JSON.stringify(ownership),
         now,
         botUid,

@@ -901,25 +901,33 @@ async function executePlan(
       },
     });
   } catch (error) {
-    host.store.markThreadWorkspaceCleanupUnknown(host.botUid, cleanupId!);
+    host.store.markThreadWorkspaceCleanupUnknown(host.botUid, cleanupId!, boundedError(error));
     host.store.markLoopThreadReconciliationUnknown(host.botUid, planId, boundedError(error));
     return JSON.stringify({ mode: "execute", plan_id: planId, state: "unknown", reason: `本地清理结果不确定，资源保留：${boundedError(error)}` });
   }
+  const localResult = result.messages.join("；").slice(0, MAX_ERROR_CHARS) || null;
   if (result.unknown || host.store.getLoopThreadReconciliation(host.botUid, planId)?.state === "unknown") {
-    host.store.markThreadWorkspaceCleanupUnknown(host.botUid, cleanupId!);
-    host.store.markLoopThreadReconciliationUnknown(host.botUid, planId, result.messages.join("；").slice(0, MAX_ERROR_CHARS));
+    host.store.markThreadWorkspaceCleanupUnknown(host.botUid, cleanupId!, localResult);
+    host.store.markLoopThreadReconciliationUnknown(host.botUid, planId, localResult ?? "本地清理结果未知");
     return JSON.stringify({ mode: "execute", plan_id: planId, state: "unknown", messages: result.messages });
   }
   if (!result.complete) {
-    const error = result.messages.join("；").slice(0, MAX_ERROR_CHARS) || "local cleanup did not complete";
+    const error = localResult ?? "local cleanup did not complete";
+    try {
+      host.store.finishThreadWorkspaceCleanup(host.botUid, cleanupId!, error);
+    } catch (settleError) {
+      host.store.markThreadWorkspaceCleanupUnknown(host.botUid, cleanupId!, error);
+      host.store.markLoopThreadReconciliationUnknown(host.botUid, planId, boundedError(settleError));
+      return JSON.stringify({ mode: "execute", plan_id: planId, state: "unknown", reason: "已知本地清理结果无法持久化；资源保留。" });
+    }
     host.store.recordLoopThreadReconciliationCleanupState(host.botUid, planId, "blocked", error);
     host.store.blockLoopThreadReconciliation(host.botUid, planId, error);
     return JSON.stringify({ mode: "execute", plan_id: planId, state: "blocked", messages: result.messages, remote_delete: "confirmed", retry: "new preview and owner approval required; remote delete will not be replayed" });
   }
   try {
-    host.store.finishThreadWorkspaceCleanup(host.botUid, cleanupId!, result.messages.length === 0 ? null : result.messages.join("；"));
+    host.store.finishThreadWorkspaceCleanup(host.botUid, cleanupId!, localResult);
   } catch (error) {
-    host.store.markThreadWorkspaceCleanupUnknown(host.botUid, cleanupId!);
+    host.store.markThreadWorkspaceCleanupUnknown(host.botUid, cleanupId!, localResult);
     host.store.markLoopThreadReconciliationUnknown(host.botUid, planId, `local cleanup succeeded but tombstone settlement failed: ${boundedError(error)}`);
     return JSON.stringify({ mode: "execute", plan_id: planId, state: "unknown", reason: "本地清理结果与 tombstone 结算不一致；不会重放。" });
   }
