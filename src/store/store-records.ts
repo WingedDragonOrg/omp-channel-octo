@@ -715,6 +715,8 @@ export interface ThreadWorkspaceOperationRecord {
 }
 
 export type ThreadWorkspaceCleanupPhase = "reserved" | "cleaning" | "unknown" | "settled";
+export type ThreadWorkspaceCleanupRemoteOutcome = "pending" | "deleted" | "unknown";
+export type ThreadWorkspaceCleanupLocalOutcome = "pending" | "settled" | "unknown";
 
 export interface ThreadWorkspaceCleanupInput {
   id: string;
@@ -728,7 +730,11 @@ export interface ThreadWorkspaceCleanupRecord extends ChatTarget {
   botUid: string;
   channelType: 5;
   channelId: string;
+  /** Legacy Loop-facing phase; remote and local outcomes below are authoritative independently. */
   phase: ThreadWorkspaceCleanupPhase;
+  remoteOutcome: ThreadWorkspaceCleanupRemoteOutcome;
+  localOutcome: ThreadWorkspaceCleanupLocalOutcome;
+  localResult: string | null;
   ownership: ThreadWorkspaceRecord | null;
   binding: BindingRecord | null;
   createdAt: number;

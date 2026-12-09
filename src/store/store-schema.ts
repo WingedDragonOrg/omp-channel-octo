@@ -216,6 +216,9 @@ export function applySchema(db: Database): void {
       bot_uid TEXT NOT NULL,
       channel_type INTEGER NOT NULL CHECK(channel_type = 5),
       channel_id TEXT NOT NULL,
+      remote_outcome TEXT NOT NULL CHECK(remote_outcome IN ('pending', 'deleted', 'unknown')),
+      local_outcome TEXT NOT NULL CHECK(local_outcome IN ('pending', 'settled', 'unknown')),
+      local_result TEXT,
       phase TEXT NOT NULL CHECK(phase IN ('reserved', 'cleaning', 'unknown', 'settled')),
       ownership_json TEXT,
       binding_json TEXT,
@@ -975,6 +978,7 @@ export function applySchema(db: Database): void {
     }
   }
   migrateThreadWorkspaceOperationPhases(db);
+  migrateThreadWorkspaceCleanupOutcomes(db);
   migrateSchedulerOrder(db);
   db.exec("UPDATE host_merge_progress_cards SET delivery_state = 'bound' WHERE delivery_state = 'unknown' AND message_id IS NOT NULL");
   migrateWorkerLedgerNullableSessionFile(db);
@@ -1327,6 +1331,51 @@ function migrateThreadWorkspaceOperationPhases(db: Database): void {
     `);
   });
 }
+
+function migrateThreadWorkspaceCleanupOutcomes(db: Database): void {
+  const columns = new Set(
+    query(db, "PRAGMA table_info(thread_workspace_cleanups)").map((row) => asString(row.name)),
+  );
+  const remoteOutcomeWasMissing = !columns.has("remote_outcome");
+  const localOutcomeWasMissing = !columns.has("local_outcome");
+  const localResultWasMissing = !columns.has("local_result");
+  if (!remoteOutcomeWasMissing && !localOutcomeWasMissing && !localResultWasMissing) return;
+
+  transaction(db, () => {
+    if (remoteOutcomeWasMissing) {
+      db.exec(
+        "ALTER TABLE thread_workspace_cleanups ADD COLUMN remote_outcome TEXT NOT NULL DEFAULT 'pending' CHECK(remote_outcome IN ('pending', 'deleted', 'unknown'))",
+      );
+      db.exec(`
+        UPDATE thread_workspace_cleanups
+        SET remote_outcome = CASE phase
+          WHEN 'cleaning' THEN 'deleted'
+          WHEN 'settled' THEN 'deleted'
+          WHEN 'unknown' THEN 'unknown'
+          ELSE 'pending'
+        END
+      `);
+    }
+    if (localOutcomeWasMissing) {
+      db.exec(
+        "ALTER TABLE thread_workspace_cleanups ADD COLUMN local_outcome TEXT NOT NULL DEFAULT 'pending' CHECK(local_outcome IN ('pending', 'settled', 'unknown'))",
+      );
+      db.exec(`
+        UPDATE thread_workspace_cleanups
+        SET local_outcome = CASE phase
+          WHEN 'cleaning' THEN 'pending'
+          WHEN 'settled' THEN 'settled'
+          WHEN 'unknown' THEN 'unknown'
+          ELSE 'pending'
+        END
+      `);
+    }
+    if (localResultWasMissing) {
+      db.exec("ALTER TABLE thread_workspace_cleanups ADD COLUMN local_result TEXT");
+    }
+  });
+}
+
 
 function migrateThreadListen(db: Database): void {
   const taskColumns = new Set(

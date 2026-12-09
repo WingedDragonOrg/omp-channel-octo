@@ -12,7 +12,7 @@ import type { TaskFileLinkContext } from "./store-records.ts";
 import type { LoopBinding, LoopInput, LoopTask, LoopTaskKey, LoopTaskRoute, LoopTaskRouteEnding, LoopTaskRouteEndingReason, LoopTaskRouteEndingState, LoopThreadCreation, LoopThreadCreationAttempt, LoopWorkspace } from "../loop/types.ts";
 import type { SessionContextSnapshotRecord, TanOperation, ReferenceHistoryEntry, ReferenceHistorySnapshot } from "./store-records.ts";
 export type { OutboxInsert, TanOperation, ReferenceHistoryEntry, ReferenceHistorySnapshot } from "./store-records.ts";
-export type { ThreadWorkspaceCleanupInput, ThreadWorkspaceCleanupPhase, ThreadWorkspaceCleanupRecord } from "./store-records.ts";
+export type { ThreadWorkspaceCleanupInput, ThreadWorkspaceCleanupLocalOutcome, ThreadWorkspaceCleanupPhase, ThreadWorkspaceCleanupRecord, ThreadWorkspaceCleanupRemoteOutcome } from "./store-records.ts";
 export type { TaskSettlementEvidence, TaskSettlementHostCallReceiptRecord, TaskSettlementReceiptRecord, TaskSettlementReceiptSettledBy } from "./store-records.ts";
 import type { ThreadWorkspaceProjectRecord } from "./store-records.ts";
 import type {
@@ -69,7 +69,7 @@ import { advanceHistoryLedger, clearContextLedger, commitContextInjection, commi
 import { acknowledgeTextOutbox, beginTextCreate, bindTextOutbox, commitTextStream, countPendingOutbox, countUnknownOutbox, enqueueOutbox, failTextOutbox, getBotEventCursor, getLatestFinalAssistantText, getOutbox, listPendingOutbox, listPendingOutboxTargets, listTextStream, markOutboxDead, markOutboxFailure, markOutboxSent, setBotEventCursor, updateTextOutbox } from "./store-outbox.ts";
 import { answerClosedQuestion, answerQuestion, answerQuestions, cancelQuestion, cancelQuestions, cancelTaskQuestions, createQuestion, getQuestion, listPendingQuestions, listQuestionsByCard, listTaskQuestions, markQuestionsSettled, pendingQuestionIds, reserveQuestionCardSeq, setQuestionCard, setQuestionsCard, updateQuestionPayloads } from "./store-questions.ts";
 import { acceptChatGrantOperation, getChatGrantOperation, getChatGrantOperationByEvent, listPendingChatGrantOperations, markChatGrantConfigMirror, markChatGrantResultDelivered, nextChatGrantCardEditSeq } from "./store-grants.ts";
-import { acceptThreadWorkspaceOperation, addThreadWorkspaceIntentChannel, commitThreadWorkspaceBatch, completeThreadCreatorIntent, completeThreadWorkspaceIntent, failThreadWorkspaceIntent, finishThreadWorkspaceCleanup, finishThreadWorkspaceOperation, getLatestThreadWorkspaceOperation, getThreadWorkspace, getThreadWorkspaceCleanup, getThreadWorkspaceIntent, getThreadWorkspaceOperation, isThreadWorkspaceCleanupBlocked, isThreadWorkspaceIntentBlocked, isThreadWorkspaceOperationBlocked, isWorkspaceDirectoryOwned, listThreadWorkspaceCleanups, listThreadWorkspaceIntents, listThreadWorkspaceOperations, listThreadWorkspaces, listWorkspaceCwds, markThreadWorkspaceCleanupDeleted, markThreadWorkspaceCleanupUnknown, recoverThreadWorkspaceCleanups, releaseThreadWorkspaceCleanup, requestThreadWorkspaceOperationCancellation, reserveThreadWorkspaceCleanup, saveThreadWorkspace, saveThreadWorkspaceIntent, saveThreadWorkspaceWithOutbox, saveThreadWorkspaces, updateThreadWorkspaceOperation, updateThreadWorkspaceProjectIfMatches, workspaceDirectories } from "./store-workspaces.ts";
+import { acceptThreadWorkspaceOperation, addThreadWorkspaceIntentChannel, commitThreadWorkspaceBatch, completeThreadCreatorIntent, completeThreadWorkspaceIntent, failThreadWorkspaceIntent, finishThreadWorkspaceCleanup, finishThreadWorkspaceOperation, getLatestThreadWorkspaceOperation, getThreadWorkspace, getThreadWorkspaceCleanup, getThreadWorkspaceIntent, getThreadWorkspaceOperation, isThreadWorkspaceCleanupBlocked, isThreadWorkspaceIntentBlocked, isThreadWorkspaceOperationBlocked, isWorkspaceDirectoryOwned, listThreadWorkspaceCleanups, listThreadWorkspaceIntents, listThreadWorkspaceOperations, listThreadWorkspaces, listWorkspaceCwds, markThreadWorkspaceCleanupDeleted, markThreadWorkspaceCleanupUnknown, reconcileThreadWorkspaceCleanupDeleted, recoverThreadWorkspaceCleanups, releaseThreadWorkspaceCleanup, requestThreadWorkspaceOperationCancellation, reserveThreadWorkspaceCleanup, saveThreadWorkspace, saveThreadWorkspaceIntent, saveThreadWorkspaceWithOutbox, saveThreadWorkspaces, updateThreadWorkspaceOperation, updateThreadWorkspaceProjectIfMatches, workspaceDirectories } from "./store-workspaces.ts";
 import { completeThreadFork, getThreadFork, getThreadForkByTarget, listThreadForks, saveThreadFork } from "./store-forks.ts";
 import { advanceThreadArchiveGeneration, beginThreadMerge, claimThreadTaskDispatchIntent, claimThreadMergeDispatchIntent, ensureThreadListen, getThreadArchiveGeneration, getThreadListen, getThreadMergeEvent, getThreadTaskEvent, isThreadMergeEventPending, isThreadTaskEventPending, listPendingThreadMergeEvents, listPendingThreadTaskEvents, listThreadMergeEvents, listThreadTaskEvents, markThreadMergeEventDelivered, markThreadTaskEventDelivered, recordCreatedThreadListen, saveThreadMergeEvent, saveThreadTaskEvent, setThreadListen } from "./store-thread-listen.ts";
 import { addThreadReferences, captureReferenceHistorySnapshot as captureHistorySnapshot, deleteThreadReferences, getThreadReferences, isThreadReferencesDeleted, listReferenceHistory as readReferenceHistory } from "./store-references.ts";
@@ -313,12 +313,16 @@ export class ChannelStore {
     return markThreadWorkspaceCleanupDeleted(this.db, botUid, id);
   }
 
+  reconcileThreadWorkspaceCleanupDeleted(botUid: string, id: string): ThreadWorkspaceCleanupRecord {
+    return reconcileThreadWorkspaceCleanupDeleted(this.db, botUid, id);
+  }
+
   markThreadWorkspaceCleanupUnknown(botUid: string, id: string): void {
     markThreadWorkspaceCleanupUnknown(this.db, botUid, id);
   }
 
-  finishThreadWorkspaceCleanup(botUid: string, id: string): void {
-    finishThreadWorkspaceCleanup(this.db, botUid, id);
+  finishThreadWorkspaceCleanup(botUid: string, id: string, result?: string | null): void {
+    finishThreadWorkspaceCleanup(this.db, botUid, id, result);
   }
 
   releaseThreadWorkspaceCleanup(botUid: string, id: string): void {

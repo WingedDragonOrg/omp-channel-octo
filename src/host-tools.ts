@@ -148,6 +148,7 @@ export interface HostToolHost {
     | "finishThreadWorkspaceOperation"
     | "reserveThreadWorkspaceCleanup"
     | "markThreadWorkspaceCleanupDeleted"
+    | "reconcileThreadWorkspaceCleanupDeleted"
     | "markThreadWorkspaceCleanupUnknown"
     | "finishThreadWorkspaceCleanup"
     | "releaseThreadWorkspaceCleanup"
@@ -274,6 +275,7 @@ const MANAGEMENT_BASE_ACTIONS = [
   "thread-join",
   "thread-leave",
   "thread-delete",
+  "thread-delete-reconcile",
   "thread-merge",
   "thread-archive",
   "thread-send-parent",
@@ -291,6 +293,8 @@ const MAX_MANAGEMENT_NOTICE_CHARS = 2_000;
 const MAX_MANAGEMENT_TASK_CHARS = 4_000;
 const MAX_MANAGEMENT_ERROR_CHARS = 200;
 const MAX_MANAGEMENT_WORKTREE_NAME_CHARS = 100;
+
+type ThreadDeleteLocalResult = { outcome: "settled" | "unknown"; result: string | null };
 
 function truncateForTool(value: string, maxChars: number): string {
   return value.length > maxChars ? `${value.slice(0, maxChars)}…` : value;
@@ -1340,7 +1344,7 @@ export function createHostTools(host: HostToolHost, task: TaskRecord): HostTool[
     parameters: {
       type: "object",
       properties: {
-        action: { type: "string", enum: actions, description: `${actions.join(" | ")}. thread-create-reconcile 先 verify/preview，再由持久 owner 答复精确清单，最后用 plan_id execute；不接受 confirm 参数。` },
+        action: { type: "string", enum: actions, description: `${actions.join(" | ")}. thread-delete-reconcile 的 inspect/verify 只读原身份记录与精确证据，不会再次删除或重放清理；thread-create-reconcile 先 verify/preview，再由持久 owner 答复精确清单，最后用 plan_id execute；不接受 confirm 参数。` },
         short_id: {
           type: "string",
           description:
@@ -1355,8 +1359,8 @@ export function createHostTools(host: HostToolHost, task: TaskRecord): HostTool[
         },
         mode: {
           type: "string",
-          enum: ["verify", "preview", "execute"],
-          description: "thread-create-reconcile：verify 只读核实；preview 生成精确清单并要求 owner 答复；execute 重新验证并执行已授权的 plan_id。",
+          enum: ["inspect", "verify", "preview", "execute"],
+          description: "thread-delete-reconcile：inspect 只读本地记录，verify 核对远端与同范围持久证据；thread-create-reconcile：verify/preview/execute 按精确 operation 与授权清单核对。",
         },
         operation_id: {
           type: "string",
@@ -1842,54 +1846,28 @@ async function runManagementTool(
           host.askQuestions(currentTask, questionTarget, questionArgs, questionSignal, questionToolCallId),
       }, task, groupId, request, signal);
     }
+    case "thread-delete-reconcile": {
+      for (const key of Object.keys(args)) {
+        if (key !== "action" && key !== "short_id" && key !== "mode") {
+          throw new Error(`thread-delete-reconcile 不接受参数 ${key}`);
+        }
+      }
+      const mode = optionalText("mode");
+      if (mode !== "inspect" && mode !== "verify") {
+        throw new Error("thread-delete-reconcile mode 必须是 inspect 或 verify");
+      }
+      return reconcileThreadDelete(host, groupId, threadId(), mode, signal);
+    }
     case "thread-delete": {
-      const shortId = threadId();
-      const force = optionalBoolean("force") ?? false;
-      const deletedTarget: ChatTarget = {
-        channelId: threadChannelId(groupId, shortId),
-        channelType: 5,
-      };
-      const cleanupId = `thread-delete:${createHash("sha256")
-        .update(JSON.stringify([host.botUid, task.id, toolCallId ?? randomUUID(), deletedTarget.channelId]))
-        .digest("hex")}`;
-      const reservation = host.store.reserveThreadWorkspaceCleanup({
-        id: cleanupId,
-        botUid: host.botUid,
-        target: deletedTarget,
-      });
-      if (reservation.phase === "settled") return `已删除线程 ${shortId}；工作区清理状态已记录`;
-      if (reservation.phase !== "reserved") throw new Error("线程删除结果尚未确认，资源已保留");
-      try {
-        await deleteThread(host, groupId, shortId, signal);
-      } catch (error) {
-        if (error instanceof Error && error.cause instanceof OctoError
-          && error.cause.permanent && error.cause.status !== undefined) {
-          host.store.releaseThreadWorkspaceCleanup(host.botUid, cleanupId);
-        } else {
-          host.store.markThreadWorkspaceCleanupUnknown(host.botUid, cleanupId);
-        }
-        throw error;
-      }
-      const cleanup = host.store.markThreadWorkspaceCleanupDeleted(host.botUid, cleanupId);
-      if (cleanup.phase !== "cleaning") throw new Error("线程已删除，但工作区归属已变化；资源已保留");
-      host.watches.deleteChat(deletedTarget);
-      host.deleteThreadReferences(deletedTarget);
-      await host.markThreadRoutesEnded(deletedTarget);
-      let cleaned: string | null;
-      try {
-        cleaned = await cleanupThreadWorkspace(host, task, cleanup, force, signal);
-        if (signal.aborted) {
-          host.store.markThreadWorkspaceCleanupUnknown(host.botUid, cleanupId);
-        } else {
-          host.store.finishThreadWorkspaceCleanup(host.botUid, cleanupId);
-        }
-      } catch (error) {
-        host.store.markThreadWorkspaceCleanupUnknown(host.botUid, cleanupId);
-        throw error;
-      }
-      return cleaned === null
-        ? `已删除线程 ${shortId}`
-        : `已删除线程 ${shortId}；${cleaned}`;
+      return runThreadDelete(
+        host,
+        task,
+        groupId,
+        threadId(),
+        optionalBoolean("force") ?? false,
+        signal,
+        toolCallId,
+      );
     }
     case "thread-merge": {
       if (currentShortId === null) {
@@ -2096,10 +2074,9 @@ async function runManagementTool(
 }
 
 /**
- * Deletes one thread, retrying once on a fresh connection when the server answers with a
- * transient storage failure (5xx, or the `store_failed` internal error the bot API wraps as
- * HTTP 400). The server's delete is idempotent, so the retry cannot delete anything twice;
- * a final failure surfaces as one bounded single-line error.
+ * Deletes one thread, retaining the existing bounded retry for an explicit transient server
+ * failure. Durable cleanup identity prevents a later tool-call re-entry from resending DELETE
+ * after its outcome became unknown. A failed bounded retry remains unknown.
  */
 async function deleteThread(
   host: HostToolHost,
@@ -2119,8 +2096,7 @@ async function deleteThread(
   try {
     await transport.deleteThread(groupId, shortId, signal, { freshConnection: true });
   } catch (error) {
-    throw new Error(boundedManagementError(error, "删除线程失败"));
-  }
+    throw new Error(boundedManagementError(error, "删除线程失败"), { cause: error });
 }
 
 /**
@@ -2133,26 +2109,31 @@ async function cleanupThreadWorkspace(
   cleanup: ThreadWorkspaceCleanupRecord,
   force: boolean,
   signal?: AbortSignal,
-): Promise<string | null> {
+): Promise<ThreadDeleteLocalResult> {
   const ownership = cleanup.ownership;
   if (ownership !== null) {
     return cleanupOwnedThreadWorkspace(host, task, ownership, force, signal);
   }
 
   const binding = cleanup.binding;
-  if (!binding || binding.cwdPinned !== true || !host.worktrees) return null;
+  if (!binding || binding.cwdPinned !== true || !host.worktrees) {
+    return { outcome: "settled", result: null };
+  }
   const lease = await host.tryAcquireDestructiveResources([binding.cwd], task);
-  if (!lease) return "工作区正被其他任务使用，资源已保留";
+  if (!lease) return { outcome: "settled", result: "工作区正被其他任务使用，资源已保留" };
   try {
     await lease.ready;
     const outcome = await host.worktrees.remove({ path: binding.cwd, force }, signal);
-    return outcome.kind === "missing"
-      ? "隔离工作区已不存在"
-      : outcome.branchOutcome === "deleted"
-        ? "隔离工作区已清理（分支已删除）"
-        : "隔离工作区已清理";
+    return {
+      outcome: "settled",
+      result: outcome.kind === "missing"
+        ? "隔离工作区已不存在"
+        : outcome.branchOutcome === "deleted"
+          ? "隔离工作区已清理（分支已删除）"
+          : "隔离工作区已清理",
+    };
   } catch (error) {
-    return cleanupFailureMessage(error, force);
+    return { outcome: signal?.aborted === true ? "unknown" : "settled", result: cleanupFailureMessage(error, force) };
   } finally {
     lease.complete();
   }
@@ -2164,20 +2145,12 @@ async function cleanupOwnedThreadWorkspace(
   ownership: ThreadWorkspaceRecord,
   force: boolean,
   signal?: AbortSignal,
-): Promise<string | null> {
-  ownership.status = "failed";
-  ownership.error = "线程已删除；本地工作区清理尚未完成";
-  try {
-    host.store.saveThreadWorkspace(ownership);
-  } catch (error) {
-    return `清理前无法持久化工作区状态，资源已保留：${boundedManagementError(error, "存储失败")}`;
-  }
-
+): Promise<ThreadDeleteLocalResult> {
   const ownedPaths = threadWorkspaceCleanupPaths(ownership, false);
   const lease = ownedPaths.length === 0
     ? { ready: Promise.resolve(), complete() {} }
     : await host.tryAcquireDestructiveResources(ownedPaths, task);
-  if (!lease) return "工作区正被其他任务使用，资源已保留";
+  if (!lease) return { outcome: "settled", result: "工作区正被其他任务使用，资源已保留" };
   const result = await cleanupOwnedWorkspace({
     ownership,
     store: host.store,
@@ -2187,9 +2160,12 @@ async function cleanupOwnedThreadWorkspace(
     lease,
     ...(signal === undefined ? {} : { signal }),
   });
-  return result.messages.length === 0
-    ? null
-    : truncateForTool(result.messages.join("；"), MAX_MANAGEMENT_ERROR_CHARS);
+  return {
+    outcome: result.unknown ? "unknown" : "settled",
+    result: result.messages.length === 0
+      ? null
+      : truncateForTool(result.messages.join("；"), MAX_MANAGEMENT_ERROR_CHARS),
+  };
 }
 
 function cleanupFailureMessage(error: unknown, force: boolean): string {
@@ -2202,6 +2178,230 @@ function cleanupFailureMessage(error: unknown, force: boolean): string {
   );
   return `${prefix}${reason}${suffix}`;
 }
+
+
+function localCleanupSummary(record: ThreadWorkspaceCleanupRecord): string {
+  if (record.localOutcome === "settled") {
+    return record.localResult === null
+      ? "已记录（无本地资源需要清理）"
+      : `已记录：${record.localResult}`;
+  }
+  if (record.localOutcome === "unknown") return "结果未知；未重放清理";
+  return "尚未结算；未重放清理";
+}
+
+function threadDeleteReplayMessage(shortId: string, record: ThreadWorkspaceCleanupRecord): string {
+  const remote = record.remoteOutcome === "deleted"
+    ? "已确认删除"
+    : record.remoteOutcome === "unknown"
+      ? "结果未知"
+      : "尚未确认";
+  return `线程 ${shortId}；远端：${remote}；本地：${localCleanupSummary(record)}；未重新发送 DELETE。`;
+}
+
+function threadDeleteCleanupView(record: ThreadWorkspaceCleanupRecord) {
+  return {
+    id: record.id,
+    channelId: record.channelId,
+    phase: record.phase,
+    remoteOutcome: record.remoteOutcome,
+    localOutcome: record.localOutcome,
+    localResult: record.localResult,
+  };
+}
+
+async function reconcileThreadDelete(
+  host: HostToolHost,
+  groupId: string,
+  shortId: string,
+  mode: "inspect" | "verify",
+  signal: AbortSignal,
+): Promise<string> {
+  const channelId = threadChannelId(groupId, shortId);
+  if (
+    threadParentGroupId(channelId) !== groupId
+    || threadShortId(channelId) !== shortId
+  ) throw new Error("thread short id 与当前群身份不匹配");
+  const records = host.store.listThreadWorkspaceCleanups(host.botUid)
+    .filter((record) =>
+      record.channelType === 5
+      && record.channelId === channelId
+      && record.botUid === host.botUid
+    );
+  if (mode === "inspect") {
+    return JSON.stringify({
+      mode,
+      group_id: groupId,
+      short_id: shortId,
+      remote: "未查询",
+      records: records.map(threadDeleteCleanupView),
+    });
+  }
+
+  let remoteGet:
+    | { state: "present"; identity: { group_id: string; short_id: string; channel_id: string } }
+    | { state: "identity_conflict"; identity: { group_id: string; short_id: string; channel_id: string } }
+    | { state: "failed"; error: string };
+  try {
+    const thread = await host.transport.getThread(groupId, shortId, signal);
+    const identity = {
+      group_id: thread.groupId,
+      short_id: thread.shortId,
+      channel_id: thread.channelId,
+    };
+    remoteGet = thread.groupId === groupId
+      && thread.shortId === shortId
+      && thread.channelId === channelId
+      ? { state: "present", identity }
+      : { state: "identity_conflict", identity };
+  } catch (error) {
+    remoteGet = { state: "failed", error: boundedManagementError(error, "远端 thread 查询失败") };
+  }
+
+  const currentThreadConflict = remoteGet.state === "present" || remoteGet.state === "identity_conflict";
+  const reconciledIds: string[] = [];
+  const confirmedRecordIds: string[] = [];
+  let reconciliationReason: string | null = null;
+  if (currentThreadConflict) {
+    reconciliationReason = "远端 GET 显示 thread 当前存在或身份不符；与删除证据冲突，保留原结果。";
+  } else if (records.length === 0) {
+    reconciliationReason = "没有本地操作记录；GET 失败或未找到不能证明删除或未执行。";
+  } else {
+    for (const record of records) {
+      if (record.remoteOutcome === "deleted") {
+        confirmedRecordIds.push(record.id);
+        continue;
+      }
+      try {
+        host.store.reconcileThreadWorkspaceCleanupDeleted(host.botUid, record.id);
+        reconciledIds.push(record.id);
+        confirmedRecordIds.push(record.id);
+        break;
+      } catch (error) {
+        reconciliationReason = `cleanup ${record.id} 的 Loop 删除证据缺失或冲突，保留原结果：${boundedManagementError(error, "证据不充分")}`;
+      }
+    }
+    if (reconciledIds.length > 0) {
+      reconciliationReason = "依据同 bot、thread channel、cleanup id 的持久 Loop confirmed DELETE 回执认回；GET 失败/未找到未作为证据。";
+    } else if (confirmedRecordIds.length > 0) {
+      reconciliationReason = "本地直接 DELETE 成功回执已确认；其余操作记录没有足够证据可认回。";
+    } else {
+      reconciliationReason ??= "没有唯一、精确匹配 cleanup id 的持久 Loop confirmed DELETE 回执；保留原结果。";
+    }
+  }
+
+  const currentRecords = records.map((record) =>
+    host.store.getThreadWorkspaceCleanup(host.botUid, record.id) ?? record
+  );
+  return JSON.stringify({
+    mode,
+    group_id: groupId,
+    short_id: shortId,
+    remote_get: remoteGet,
+    records: currentRecords.map(threadDeleteCleanupView),
+    reconciliation: {
+      applied: reconciledIds.length > 0,
+      confirmedRecordIds,
+      updatedRecordIds: reconciledIds,
+      reason: reconciliationReason,
+    },
+  });
+}
+async function runThreadDelete(
+  host: HostToolHost,
+  task: TaskRecord,
+  groupId: string,
+  shortId: string,
+  force: boolean,
+  signal: AbortSignal,
+  toolCallId?: string,
+): Promise<string> {
+  const deletedTarget: ChatTarget = {
+    channelId: threadChannelId(groupId, shortId),
+    channelType: 5,
+  };
+  const cleanupId = `thread-delete:${createHash("sha256")
+    .update(JSON.stringify([host.botUid, task.id, toolCallId ?? randomUUID()]))
+    .digest("hex")}`;
+  // Per-bot serialization makes this synchronous read-to-reserve sequence the toolCallId replay gate.
+  const existing = host.store.getThreadWorkspaceCleanup(host.botUid, cleanupId);
+  if (existing !== null) {
+    if (existing.channelType !== deletedTarget.channelType || existing.channelId !== deletedTarget.channelId) {
+      throw new Error("同一 task/toolCallId 的 thread-delete 不能更换目标；未发送 DELETE");
+    }
+    return threadDeleteReplayMessage(shortId, existing);
+  }
+
+  const sameTargetRecords = host.store.listThreadWorkspaceCleanups(host.botUid)
+    .filter((record) =>
+      record.channelType === 5
+      && record.channelId === deletedTarget.channelId
+      && record.botUid === host.botUid
+    );
+  if (sameTargetRecords.some((record) =>
+    record.remoteOutcome !== "deleted"
+    || record.localOutcome !== "settled"
+    || record.phase !== "settled"
+  )) {
+    return `线程 ${shortId} 有未结算删除记录；远端或本地结果未知，未重新发送 DELETE；请先 thread-delete-reconcile inspect/verify。`;
+  }
+
+  const reservation = host.store.reserveThreadWorkspaceCleanup({
+    id: cleanupId,
+    botUid: host.botUid,
+    target: deletedTarget,
+  });
+  if (reservation.phase !== "reserved" || reservation.remoteOutcome !== "pending") {
+    return threadDeleteReplayMessage(shortId, reservation);
+  }
+
+  try {
+    await deleteThread(host, groupId, shortId, signal);
+  } catch (error) {
+    if (error instanceof Error && error.cause instanceof OctoError
+      && error.cause.permanent && error.cause.status !== undefined) {
+      host.store.releaseThreadWorkspaceCleanup(host.botUid, cleanupId);
+    } else {
+      host.store.markThreadWorkspaceCleanupUnknown(host.botUid, cleanupId);
+    }
+    throw error;
+  }
+
+  let cleanup: ThreadWorkspaceCleanupRecord;
+  try {
+    cleanup = host.store.markThreadWorkspaceCleanupDeleted(host.botUid, cleanupId);
+  } catch (error) {
+    host.store.markThreadWorkspaceCleanupUnknown(host.botUid, cleanupId);
+    return `已删除线程 ${shortId}；远端：已确认删除；本地：清理状态持久化失败，结果未知（${boundedManagementError(error, "存储失败")}）。`;
+  }
+  try {
+    host.watches.deleteChat(deletedTarget);
+    host.deleteThreadReferences(deletedTarget);
+    await host.markThreadRoutesEnded(deletedTarget);
+  } catch (error) {
+    host.store.markThreadWorkspaceCleanupUnknown(host.botUid, cleanupId);
+    return `已删除线程 ${shortId}；远端：已确认删除；本地：清理前状态更新失败，结果未知（${boundedManagementError(error, "状态更新失败")}）。`;
+  }
+  if (cleanup.phase !== "cleaning") {
+    return threadDeleteReplayMessage(shortId, cleanup);
+  }
+
+  try {
+    const local = await cleanupThreadWorkspace(host, task, cleanup, force, signal);
+    if (local.outcome === "unknown") {
+      host.store.markThreadWorkspaceCleanupUnknown(host.botUid, cleanupId);
+      return `线程 ${shortId}；远端：已确认删除；本地：结果未知${local.result === null ? "" : `（${local.result}）`}；未重放清理。`;
+    }
+    host.store.finishThreadWorkspaceCleanup(host.botUid, cleanupId, local.result);
+    const localText = local.result === null ? "已记录（无本地资源需要清理）" : `已记录：${local.result}`;
+    return `线程 ${shortId}；远端：已确认删除；本地：${localText}`;
+  } catch (error) {
+    host.store.markThreadWorkspaceCleanupUnknown(host.botUid, cleanupId);
+    return `线程 ${shortId}；远端：已确认删除；本地：结果未知（${boundedManagementError(error, "清理失败")}）；未重放清理。`;
+  }
+}
+
+
 /**
  * Hands one task to a thread of the current group. The synthetic `dispatch:` id with the owner
  * as sender preserves dedup and the one-hop depth guard; dispatch completion policy comes from

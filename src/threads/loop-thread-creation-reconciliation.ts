@@ -428,8 +428,20 @@ async function buildAssessment(
   let remoteProof: Readonly<Record<string, unknown>> | null = null;
   let cleanupId: string | null = null;
   if (cleanupProof !== null) {
-    if (cleanupProof.phase === "unknown" || cleanupProof.phase === "reserved") {
-      return { ok: false, reason: `既有清理记录处于 ${cleanupProof.phase}，远端删除结果未知` };
+    if (cleanupProof.remoteOutcome !== "deleted") {
+      return {
+        ok: false,
+        reason: `既有清理记录 remoteOutcome=${cleanupProof.remoteOutcome}，没有同一次 DELETE 成功证据；不重放删除或本地清理。`,
+      };
+    }
+    if (cleanupProof.localOutcome === "unknown" || cleanupProof.phase === "unknown") {
+      return {
+        ok: false,
+        reason: "远端删除已确认；本地清理结果未知，保留原资源且不续跑清理。",
+      };
+    }
+    if (cleanupProof.phase === "reserved") {
+      return { ok: false, reason: "远端删除证据与 reserved 阶段冲突；不重放删除或本地清理。" };
     }
     if (cleanupProof.phase !== "cleaning" && cleanupProof.phase !== "settled") {
       return { ok: false, reason: `未知清理阶段 ${cleanupProof.phase}` };
@@ -438,7 +450,12 @@ async function buildAssessment(
       return { ok: false, reason: "已确认删除的 tombstone ownership/binding 与当前记录不一致" };
     }
     cleanupId = cleanupProof.id;
-    remoteProof = { kind: "persisted-delete-confirmation", cleanupId, phase: cleanupProof.phase };
+    remoteProof = {
+      kind: "persisted-delete-confirmation",
+      cleanupId,
+      phase: cleanupProof.phase,
+      localOutcome: cleanupProof.localOutcome,
+    };
   } else {
     const shortId = threadShortId(channelId);
     if (shortId === null) return { ok: false, reason: "thread short id 无法从持久 channel id 精确解析" };
@@ -447,7 +464,7 @@ async function buildAssessment(
     } catch (error) {
       return { ok: false, reason: `精确读取远端 thread 失败；没有删除证据：${boundedError(error)}` };
     }
-    if (thread.channelId !== channelId || thread.groupId !== key.groupId) {
+    if (thread.channelId !== channelId || thread.groupId !== key.groupId || thread.shortId !== shortId) {
       return { ok: false, reason: "远端 thread 响应身份与持久 channel id 不匹配" };
     }
     remoteProof = { kind: "exact-thread-read", channelId: thread.channelId, groupId: thread.groupId, shortId: thread.shortId };
@@ -495,7 +512,7 @@ function renderPlan(plan: ReconciliationPlan): string {
     `群：${plan.key.groupId}；thread channel：${plan.threadChannelId}；名称：${threadName}`,
     `创建 binding/route 版本：${plan.creationBindingVersion}/${plan.creationRouteVersion}；当前 binding/route 版本：${plan.bindingVersion}/${plan.routeVersion}。`,
     plan.remoteProof?.kind === "persisted-delete-confirmation"
-      ? `远端已删除证据：清理记录 ${String(plan.remoteProof.cleanupId)}，阶段 ${String(plan.remoteProof.phase)}。`
+      ? `远端已删除证据：清理记录 ${String(plan.remoteProof.cleanupId)}，阶段 ${String(plan.remoteProof.phase)}；本地结果 ${String(plan.remoteProof.localOutcome)}。`
       : "远端证据：刚刚按精确 group + short id 读取到相同 thread；将先持久化删除意图，再只调用一次 delete。",
     "本地处置：不使用 force；脏 worktree 会保留并阻止完成；不删除 Git branch（branch 保留）。已记录的共享符号链接只移除链接，不删除目标。目录只在为空时移除，非空目录原样保留。",
     "精确资源清单：",
@@ -900,7 +917,7 @@ async function executePlan(
     return JSON.stringify({ mode: "execute", plan_id: planId, state: "blocked", messages: result.messages, remote_delete: "confirmed", retry: "new preview and owner approval required; remote delete will not be replayed" });
   }
   try {
-    host.store.finishThreadWorkspaceCleanup(host.botUid, cleanupId!);
+    host.store.finishThreadWorkspaceCleanup(host.botUid, cleanupId!, result.messages.length === 0 ? null : result.messages.join("；"));
   } catch (error) {
     host.store.markThreadWorkspaceCleanupUnknown(host.botUid, cleanupId!);
     host.store.markLoopThreadReconciliationUnknown(host.botUid, planId, `local cleanup succeeded but tombstone settlement failed: ${boundedError(error)}`);

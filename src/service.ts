@@ -1324,7 +1324,11 @@ class CoreService implements ChannelService {
           channelId: cleanup.channelId,
         });
         const resources = ownership === null ? [] : threadWorkspaceCleanupPaths(ownership, false);
-        if (cleanup.binding !== null) resources.push(cleanup.binding.cwd);
+        if (
+          ownership === null
+          && cleanup.binding?.cwdPinned === true
+          && this.options.worktrees !== undefined
+        ) resources.push(cleanup.binding.cwd);
         for (const cwd of new Set(resources)) this.blockedDirectories.add(cwd);
         console.error(
           `[thread delete recovery] 清理意图 id=${cleanup.id} 的结果未知；保留所有权且不会自动重放`,

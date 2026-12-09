@@ -1022,8 +1022,9 @@ export function reserveThreadWorkspaceCleanup(
     run(
       db,
       `INSERT INTO thread_workspace_cleanups(
-         id, bot_uid, channel_type, channel_id, phase, ownership_json, binding_json, created_at, updated_at
-       ) VALUES(?, ?, 5, ?, 'reserved', ?, ?, ?, ?)`,
+         id, bot_uid, channel_type, channel_id, phase, remote_outcome, local_outcome, local_result,
+         ownership_json, binding_json, created_at, updated_at
+       ) VALUES(?, ?, 5, ?, 'reserved', 'pending', 'pending', NULL, ?, ?, ?, ?)`,
       [
         id,
         botUid,
@@ -1064,7 +1065,69 @@ export function listThreadWorkspaceCleanups(
   ).map(threadWorkspaceCleanupFromRow);
 }
 
-/** The remote delete is confirmed; mark owner state before any local resource cleanup begins. */
+/** The legacy phase mirrors remote certainty; local certainty is persisted independently. */
+function threadWorkspaceCleanupPhaseForOutcomes(
+  remoteOutcome: ThreadWorkspaceCleanupRecord["remoteOutcome"],
+  localOutcome: ThreadWorkspaceCleanupRecord["localOutcome"],
+): ThreadWorkspaceCleanupPhase {
+  if (remoteOutcome === "pending" && localOutcome === "pending") return "reserved";
+  if (remoteOutcome === "deleted" && localOutcome === "pending") return "cleaning";
+  if (remoteOutcome === "deleted" && localOutcome === "settled") return "settled";
+  return "unknown";
+}
+
+function persistThreadWorkspaceCleanupDeleted(
+  db: Database,
+  record: ThreadWorkspaceCleanupRecord,
+): ThreadWorkspaceCleanupRecord {
+  if (record.remoteOutcome === "deleted") return record;
+
+  let localOutcome = record.localOutcome;
+  let ownershipSnapshot = record.ownership;
+  if (localOutcome === "pending") {
+    const target = { channelType: 5 as const, channelId: record.channelId };
+    const ownership = getThreadWorkspace(db, record.botUid, target);
+    const binding = getBinding(db, record.botUid, target);
+    if (
+      JSON.stringify(ownership) !== JSON.stringify(record.ownership)
+      || JSON.stringify(binding) !== JSON.stringify(record.binding)
+    ) {
+      localOutcome = "unknown";
+    } else if (ownership !== null) {
+      ownershipSnapshot = {
+        ...ownership,
+        status: "failed",
+        error: "线程已删除；本地工作区清理尚未完成",
+      };
+      saveThreadWorkspace(db, ownershipSnapshot);
+    }
+  }
+
+  const phase = threadWorkspaceCleanupPhaseForOutcomes("deleted", localOutcome);
+  const updated = run(
+    db,
+    `UPDATE thread_workspace_cleanups
+     SET phase = ?, remote_outcome = 'deleted', local_outcome = ?, ownership_json = ?, updated_at = ?
+     WHERE bot_uid = ? AND id = ? AND phase = ? AND remote_outcome = ? AND local_outcome = ?`,
+    [
+      phase,
+      localOutcome,
+      ownershipSnapshot === null ? null : JSON.stringify(ownershipSnapshot),
+      Date.now(),
+      record.botUid,
+      record.id,
+      record.phase,
+      record.remoteOutcome,
+      record.localOutcome,
+    ],
+  );
+  if (updated.changes !== 1) throw new Error("thread workspace cleanup changed before recording remote deletion");
+  const result = getThreadWorkspaceCleanup(db, record.botUid, record.id);
+  if (result === null) throw new Error("thread workspace cleanup disappeared after recording remote deletion");
+  return result;
+}
+
+/** The remote delete is confirmed; persist that fact before any local resource cleanup begins. */
 export function markThreadWorkspaceCleanupDeleted(
   db: Database,
   botUid: string,
@@ -1073,45 +1136,49 @@ export function markThreadWorkspaceCleanupDeleted(
   return transaction(db, () => {
     const record = getThreadWorkspaceCleanup(db, botUid, id);
     if (record === null) throw new Error("thread workspace cleanup reservation does not exist");
-    if (record.phase === "cleaning" || record.phase === "settled") return record;
-    if (record.phase !== "reserved") throw new Error("thread workspace cleanup outcome is unknown");
+    return persistThreadWorkspaceCleanupDeleted(db, record);
+  });
+}
 
-    const target = { channelType: 5 as const, channelId: record.channelId };
-    const ownership = getThreadWorkspace(db, botUid, target);
-    const binding = getBinding(db, botUid, target);
-    if (
-      JSON.stringify(ownership) !== JSON.stringify(record.ownership)
-      || JSON.stringify(binding) !== JSON.stringify(record.binding)
-    ) {
-      const now = Date.now();
-      run(
-        db,
-        `UPDATE thread_workspace_cleanups SET phase = 'unknown', updated_at = ?
-         WHERE bot_uid = ? AND id = ? AND phase = 'reserved'`,
-        [now, botUid, id],
-      );
-      return { ...record, phase: "unknown", updatedAt: now };
-    }
+/**
+ * Recognize an exact previously persisted Loop deletion result. This does not query the remote
+ * service or manufacture Loop evidence; callers must first establish that no remote conflict exists.
+ */
+export function reconcileThreadWorkspaceCleanupDeleted(
+  db: Database,
+  botUid: string,
+  id: string,
+): ThreadWorkspaceCleanupRecord {
+  return transaction(db, () => {
+    const record = getThreadWorkspaceCleanup(db, botUid, id);
+    if (record === null) throw new Error("thread workspace cleanup reservation does not exist");
+    const groupId = threadParentGroupId(record.channelId);
+    if (groupId === null) throw new Error("thread workspace cleanup has an invalid target identity");
 
-    const nextOwnership = ownership === null ? null : {
-      ...ownership,
-      status: "failed" as const,
-      error: "线程已删除；本地工作区清理尚未完成",
-    };
-    if (nextOwnership !== null) saveThreadWorkspace(db, nextOwnership);
-    const now = Date.now();
-    run(
+    const evidence = query(
       db,
-      `UPDATE thread_workspace_cleanups SET phase = 'cleaning', ownership_json = ?, updated_at = ?
-       WHERE bot_uid = ? AND id = ? AND phase = 'reserved'`,
-      [
-        nextOwnership === null ? null : JSON.stringify(nextOwnership),
-        now,
-        botUid,
-        id,
-      ],
+      `SELECT id, group_id, thread_channel_id, remote_delete_state
+       FROM loop_thread_reconciliations
+       WHERE bot_uid = ? AND cleanup_id = ?`,
+      [botUid, id],
     );
-    return { ...record, phase: "cleaning", ownership: nextOwnership, updatedAt: now };
+    if (
+      evidence.length !== 1
+      || asString(evidence[0]?.group_id) !== groupId
+      || asString(evidence[0]?.thread_channel_id) !== record.channelId
+      || asString(evidence[0]?.remote_delete_state) !== "confirmed"
+    ) throw new Error("thread workspace cleanup has no exact confirmed Loop deletion evidence");
+
+    const conflicts = query(
+      db,
+      `SELECT 1 FROM loop_thread_reconciliations
+       WHERE bot_uid = ? AND thread_channel_id = ? AND id <> ?
+         AND remote_delete_state IN ('intent', 'confirmed', 'unknown')
+       LIMIT 1`,
+      [botUid, record.channelId, asString(evidence[0]?.id)],
+    );
+    if (conflicts.length > 0) throw new Error("thread workspace cleanup has conflicting Loop deletion evidence");
+    return persistThreadWorkspaceCleanupDeleted(db, record);
   });
 }
 
@@ -1124,34 +1191,65 @@ export function markThreadWorkspaceCleanupUnknown(db: Database, botUid: string, 
       channelType: 5,
       channelId: record.channelId,
     });
+    const remoteOutcome = record.remoteOutcome === "deleted" || record.phase === "cleaning"
+      ? "deleted"
+      : "unknown";
+    const localOutcome = record.phase === "cleaning" ? "unknown" : record.localOutcome;
     const now = Date.now();
     run(
       db,
-      `UPDATE thread_workspace_cleanups SET phase = 'unknown', ownership_json = ?, updated_at = ?
+      `UPDATE thread_workspace_cleanups
+       SET phase = 'unknown', remote_outcome = ?, local_outcome = ?, ownership_json = ?, updated_at = ?
        WHERE bot_uid = ? AND id = ? AND phase IN ('reserved', 'cleaning')`,
-      [ownership === null ? null : JSON.stringify(ownership), now, botUid, id],
+      [
+        remoteOutcome,
+        localOutcome,
+        ownership === null ? null : JSON.stringify(ownership),
+        now,
+        botUid,
+        id,
+      ],
     );
   });
 }
 
+
 /** Retain a tombstone after known cleanup, preventing a deleted thread from accepting new additions. */
-export function finishThreadWorkspaceCleanup(db: Database, botUid: string, id: string): void {
+export function finishThreadWorkspaceCleanup(
+  db: Database,
+  botUid: string,
+  id: string,
+  result?: string | null,
+): void {
   transaction(db, () => {
     const record = getThreadWorkspaceCleanup(db, botUid, id);
     if (record === null) throw new Error("thread workspace cleanup reservation does not exist");
     if (record.phase === "settled") return;
-    if (record.phase !== "cleaning") throw new Error("thread workspace cleanup is not known to be settleable");
+    if (
+      record.phase !== "cleaning"
+      || record.remoteOutcome !== "deleted"
+      || record.localOutcome !== "pending"
+    ) throw new Error("thread workspace cleanup is not known to be settleable");
     const ownership = getThreadWorkspace(db, botUid, {
       channelType: 5,
       channelId: record.channelId,
     });
-    const result = run(
+    const updated = run(
       db,
-      `UPDATE thread_workspace_cleanups SET phase = 'settled', ownership_json = ?, updated_at = ?
-       WHERE bot_uid = ? AND id = ? AND phase = 'cleaning'`,
-      [ownership === null ? null : JSON.stringify(ownership), Date.now(), botUid, id],
+      `UPDATE thread_workspace_cleanups
+       SET phase = 'settled', remote_outcome = 'deleted', local_outcome = 'settled',
+         local_result = ?, ownership_json = ?, updated_at = ?
+       WHERE bot_uid = ? AND id = ? AND phase = 'cleaning'
+         AND remote_outcome = 'deleted' AND local_outcome = 'pending'`,
+      [
+        result ?? null,
+        ownership === null ? null : JSON.stringify(ownership),
+        Date.now(),
+        botUid,
+        id,
+      ],
     );
-    if (result.changes !== 1) throw new Error("thread workspace cleanup changed before settlement");
+    if (updated.changes !== 1) throw new Error("thread workspace cleanup changed before settlement");
   });
 }
 
@@ -1176,18 +1274,34 @@ export function recoverThreadWorkspaceCleanups(
   return transaction(db, () => {
     const pending = query(
       db,
-      `SELECT id, channel_id FROM thread_workspace_cleanups
+      `SELECT id, channel_id, phase, remote_outcome, local_outcome
+       FROM thread_workspace_cleanups
        WHERE bot_uid = ? AND phase IN ('reserved', 'cleaning')`,
       [botUid],
     );
     for (const row of pending) {
+      const id = asString(row.id);
       const channelId = asString(row.channel_id);
+      const record = getThreadWorkspaceCleanup(db, botUid, id);
+      if (record === null) continue;
+      const remoteOutcome = record.remoteOutcome === "deleted" || record.phase === "cleaning"
+        ? "deleted"
+        : "unknown";
+      const localOutcome = record.phase === "cleaning" ? "unknown" : record.localOutcome;
       const ownership = getThreadWorkspace(db, botUid, { channelType: 5, channelId });
       run(
         db,
-        `UPDATE thread_workspace_cleanups SET phase = 'unknown', ownership_json = ?, updated_at = ?
+        `UPDATE thread_workspace_cleanups
+         SET phase = 'unknown', remote_outcome = ?, local_outcome = ?, ownership_json = ?, updated_at = ?
          WHERE bot_uid = ? AND id = ? AND phase IN ('reserved', 'cleaning')`,
-        [ownership === null ? null : JSON.stringify(ownership), Date.now(), botUid, asString(row.id)],
+        [
+          remoteOutcome,
+          localOutcome,
+          ownership === null ? null : JSON.stringify(ownership),
+          Date.now(),
+          botUid,
+          id,
+        ],
       );
     }
     return query(
@@ -1570,12 +1684,24 @@ function threadWorkspaceOperationFromRow(row: Record<string, unknown>): ThreadWo
 
 function threadWorkspaceCleanupFromRow(row: Record<string, unknown>): ThreadWorkspaceCleanupRecord {
   const phase = row.phase;
+  const remoteOutcome = row.remote_outcome;
+  const localOutcome = row.local_outcome;
   if (
     phase !== "reserved"
     && phase !== "cleaning"
     && phase !== "unknown"
     && phase !== "settled"
   ) throw new Error("invalid thread workspace cleanup phase in store");
+  if (
+    remoteOutcome !== "pending"
+    && remoteOutcome !== "deleted"
+    && remoteOutcome !== "unknown"
+  ) throw new Error("invalid thread workspace cleanup remote outcome in store");
+  if (
+    localOutcome !== "pending"
+    && localOutcome !== "settled"
+    && localOutcome !== "unknown"
+  ) throw new Error("invalid thread workspace cleanup local outcome in store");
 
   const botUid = asString(row.bot_uid);
   const channelId = asString(row.channel_id);
@@ -1613,6 +1739,9 @@ function threadWorkspaceCleanupFromRow(row: Record<string, unknown>): ThreadWork
     channelType: 5,
     channelId,
     phase: phase as ThreadWorkspaceCleanupPhase,
+    remoteOutcome: remoteOutcome as ThreadWorkspaceCleanupRecord["remoteOutcome"],
+    localOutcome: localOutcome as ThreadWorkspaceCleanupRecord["localOutcome"],
+    localResult: asNullableString(row.local_result),
     ownership: ownership as ThreadWorkspaceRecord | null,
     binding: binding as BindingRecord | null,
     createdAt: asNumber(row.created_at),
