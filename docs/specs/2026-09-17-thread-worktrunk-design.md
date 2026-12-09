@@ -113,10 +113,14 @@
 
 - 新建 shared 使用目标主群当前持久 session 绑定的 cwd 推导 OMP 项目作用域；从子区发起时仍以主群绑定为准，不使用调用任务的偶然 cwd。缺少可确认的主群绑定时，在远端资源分配前拒绝。
 - OMP 的项目标识按 Git 主检出根目录名（bare 仓库的 worktree 使用 bare common 目录名）、非 Git cwd 目录名的小写值计算，文件系统根目录的空名称使用 `unknown`；同名即同一业务作用域。在主群与子区的有效 Hindsight 配置一致时，`per-project` 复用 bank，`per-project-tagged` 复用 bank 和项目标签，`global` 复用全局 bank。项目级模式下不同名称的作用域不得被合并。配置由用户管理，宿主不复制、修改或校验 OMP 配置。
-- Git 作用域、项目仓库、base ref 与状态目录父路径的预检均使用传入的规范目录执行 `git -C`，并强制 Git 诊断使用 `LC_ALL=C`；不让 `GIT_DIR`、`GIT_WORK_TREE`、`GIT_COMMON_DIR`、`GIT_CEILING_DIRECTORIES`、`GIT_DISCOVERY_ACROSS_FILESYSTEM` 重定向探针。由于实际 wt/Git 创建子进程也继承服务环境，发现任一变量已设置时在资源分配前拒绝创建，不只临时清理预检环境。shared 仅在无 `.git` 标记、无 bare 仓库元数据且 stderr 完整精确匹配标准非仓库诊断时按目录名作为作用域；坏 gitfile、仓库标记后的非零退出、诊断截断、其它错误或输出超限均 fail closed。stderr 只用于分类，错误不回显 stderr、路径或敏感内容；Git 非零错误包含退出码和可行动建议。既有 Git worktree 保护不变。
+- Git 作用域、项目仓库、base ref 与状态目录父路径的预检均使用传入的规范目录执行 `git -C`，并强制 Git 诊断使用 `LC_ALL=C`；不让 `GIT_DIR`、`GIT_WORK_TREE`、`GIT_COMMON_DIR`、`GIT_CEILING_DIRECTORIES`、`GIT_DISCOVERY_ACROSS_FILESYSTEM` 重定向探针。由于实际 wt/Git 创建子进程也继承服务环境，发现任一变量已设置时在资源分配前拒绝创建，不只临时清理预检环境。shared 仅在无 `.git` 标记、无 bare 仓库元数据且 stderr 完整精确匹配标准非仓库诊断时按目录名作为作用域；标准诊断包括 Git 在文件系统边界停止向上发现仓库时的两行 C locale 输出。工作区父路径预检采用相同分类。坏 gitfile、仓库标记后的非零退出、诊断截断、其它错误或输出超限均 fail closed。stderr 只用于分类，错误不回显 stderr、路径或敏感内容；Git 非零错误包含退出码和可行动建议。既有 Git worktree 保护不变。
 - 新建入口位于 `<stateDir>/thread-workspaces/<唯一任务目录>/<主群作用域名称>`，项目 worktree 位于入口下。任务目录独占分配、持久预留；入口与任务目录均记录所有权，绑定指向入口。已有工作区、session 与记忆不迁移。
 - 创建、取消和重启恢复保留已知及未确认资源身份；清理按持久所有权先处理 worktree，再非递归删除已知入口及已知任务目录。未知文件、替换路径和未确认的创建均保留；旧记录继续按原入口清理，不推导其父目录所有权。
 - 隔离验收覆盖 Git 主检出和 linked worktree、非 Git 目录、同名和不同名作用域、来源子区、任务目录冲突、持久化与重启、旧记录及安全清理；以真实安装的 OMP 和隔离 Hindsight 夹具验证 bank 和标签，不读写真实记忆。
+- 主群绑定不可用或 Git 作用域无法确认时，在远端分配前拒绝；可先用主群 `/status` 查看绑定，再恢复原目录或在该目录执行只读 Git 检查。显式 `/new <目录>` 会创建新会话并改变绑定，可能改变项目记忆作用域；不能把损坏仓库默认为非 Git 目录。
+- 对 `git init --separate-git-dir` 创建的主检出，Git worktree 列表首项可能是独立 Git 目录；主检出的作用域使用实际检出根目录，不能把列表首项当作主检出。此类仓库的 linked worktree 按 OMP 对该绑定返回的 common-dir 作用域计算，可能不同于主检出；不得将两者猜成相同作用域。bare 和普通 linked worktree 保留各自的 OMP 作用域。
+
+
 
 
 #### 状态、归属与就绪

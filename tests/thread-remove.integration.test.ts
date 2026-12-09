@@ -729,3 +729,397 @@ test("real host remove preserves ownership and reports a Git branch checkout con
     else await rm(root, { recursive: true, force: true });
   }
 }, 20_000);
+
+interface RoundTripSharedWorkspace {
+  short_id: string;
+  channel_id: string;
+  layout: "shared";
+  ready: boolean;
+  cwd: string | null;
+  projects: Array<{
+    name: string;
+    repo: string;
+    path: string | null;
+    branch: string | null;
+    created: boolean;
+  }>;
+}
+
+async function roundTripWorktreePort(root: string) {
+  const command = join(root, "roundtrip-worktree-command");
+  if (process.env.OCTO_THREAD_REMOVE_USE_REAL_WT === "1") {
+    const wt = Bun.which("wt");
+    if (!wt) throw new Error("OCTO_THREAD_REMOVE_USE_REAL_WT=1 requires wt on PATH");
+    const isolatedHome = join(root, "wt-home");
+    await mkdir(isolatedHome, { recursive: true });
+    await writeFile(command, `#!/bin/sh
+export HOME=${shellQuote(isolatedHome)}
+export XDG_CONFIG_HOME=${shellQuote(join(isolatedHome, "config"))}
+export XDG_CACHE_HOME=${shellQuote(join(isolatedHome, "cache"))}
+export XDG_DATA_HOME=${shellQuote(join(isolatedHome, "data"))}
+export XDG_STATE_HOME=${shellQuote(join(isolatedHome, "state"))}
+export TMPDIR=${shellQuote(join(root, "tmp"))}
+export GIT_CONFIG_GLOBAL=/dev/null
+export GIT_CONFIG_NOSYSTEM=1
+exec ${shellQuote(wt)} "$@"
+`, { mode: 0o700 });
+    return createWorktreePort({
+      command: "/no/omp",
+      worktrunkCandidates: [command],
+      createTimeoutMs: 20_000,
+      removeTimeoutMs: 20_000,
+    });
+  }
+
+  await writeFile(command, `#!/bin/sh
+set -eu
+export GIT_CONFIG_GLOBAL=/dev/null
+export GIT_CONFIG_NOSYSTEM=1
+[ "$1" = "worktree" ] && [ "$2" = "add" ] || exit 64
+if [ "$4" = "-b" ] && [ "$6" = "-C" ]; then
+  exec git -C "$7" worktree add "$3" -b "$5" -q
+fi
+if [ "$5" = "-b" ] && [ "$7" = "-C" ]; then
+  exec git -C "$8" worktree add "$3" "$4" -b "$6" -q
+fi
+exit 64
+`, { mode: 0o700 });
+  return createWorktreePort({
+    command,
+    worktrunkCandidates: [join(root, "missing-wt")],
+    createTimeoutMs: 20_000,
+    removeTimeoutMs: 20_000,
+  });
+}
+
+async function assertRoundTripSharedWorkspace(
+  harness: CoreHarness,
+  store: ChannelStore,
+  result: RoundTripSharedWorkspace,
+  scopeName: string,
+  repositories: readonly [string, string],
+): Promise<void> {
+  expect(result.layout).toBe("shared");
+  expect(result.ready).toBe(true);
+  expect(result.channel_id).toBe(`${"group-allowed"}____${result.short_id}`);
+  if (!result.cwd) throw new Error("shared creation omitted its entry path");
+  expect(dirname(dirname(result.cwd))).toBe(join(harness.stateDir, "thread-workspaces"));
+  expect(basename(result.cwd)).toBe(scopeName);
+  expect(await realpath(result.cwd)).toBe(result.cwd);
+
+  let entryIsGitRepository = false;
+  try {
+    await git(result.cwd, "rev-parse", "--show-toplevel");
+    entryIsGitRepository = true;
+  } catch {
+    // The owned shared entry groups worktrees; it is intentionally not itself a repository.
+  }
+  expect(entryIsGitRepository).toBe(false);
+
+  expect(result.projects.map(({ name, repo }) => [name, repo])).toEqual([
+    ["service-a", repositories[0]],
+    ["service-b", repositories[1]],
+  ]);
+  const persisted = store.getThreadWorkspace(harness.bot.uid, {
+    channelId: result.channel_id,
+    channelType: 5,
+  });
+  expect(persisted?.layout).toBe("shared");
+  expect(persisted?.status).toBe("ready");
+  expect(persisted?.workspaceRoot).toBe(dirname(result.cwd));
+  expect(persisted?.entryPath).toBe(result.cwd);
+  expect(persisted?.projects.map(({ name, repo, path, branch, created }) =>
+    ({ name, repo, path, branch, created }))).toEqual(
+    result.projects.map(({ name, repo, path, branch, created }) =>
+      ({ name, repo, path, branch, created })),
+  );
+  expect(store.getBinding(harness.bot.uid, {
+    channelId: result.channel_id,
+    channelType: 5,
+  })?.cwd).toBe(result.cwd);
+
+  for (const project of result.projects) {
+    if (!project.path || !project.branch) {
+      throw new Error(`shared project ${project.name} omitted its real worktree or branch`);
+    }
+    expect(project.created).toBe(true);
+    expect(project.path).toBe(join(result.cwd, project.name));
+    expect(await realpath(project.path)).toBe(project.path);
+    expect(await git(project.path, "rev-parse", "--show-toplevel")).toBe(project.path);
+    expect(await git(project.path, "show", "HEAD:base.txt")).toBe("base");
+    expect(await git(project.repo, "worktree", "list", "--porcelain"))
+      .toContain(`worktree ${project.path}`);
+  }
+}
+
+test("real primary-group shared workspace can be removed and recreated from its Git scope", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "oco-remove-recreate-shared-")));
+  const groupId = "group-allowed";
+  const firstPromptText = "create the first round-trip shared workspace";
+  const secondPromptText = "recreate the round-trip shared workspace";
+  const firstPromptDone = Promise.withResolvers<void>();
+  const secondPromptDone = Promise.withResolvers<void>();
+  const created = new Map<string, RoundTripSharedWorkspace>();
+  const createErrors = new Map<string, string>();
+  const groupPromptCwds: string[] = [];
+  const transport = new RemovalTransport();
+  let harness: CoreHarness | undefined;
+  let store: ChannelStore | undefined;
+  try {
+    const primaryRepo = await repository(root, "PrimaryScope");
+    const secondRepo = await repository(root, "SecondarySource");
+    const sourceHeads = [
+      await git(primaryRepo, "rev-parse", "HEAD"),
+      await git(secondRepo, "rev-parse", "HEAD"),
+    ] as const;
+    harness = await createCoreHarness({
+      root,
+      allowedGroupIds: [groupId],
+      transport,
+      worktreePort: await roundTripWorktreePort(root),
+      prompt: async ({ cwd, promptContext, text }) => {
+        if (text !== firstPromptText && text !== secondPromptText) return;
+        groupPromptCwds.push(cwd);
+        try {
+          const management = promptContext?.tools?.find(({ name }) => name === "octo_management");
+          if (!management) throw new Error("octo_management host tool missing");
+          const result = await management.execute({
+            action: "create-thread",
+            name: "Round-trip shared workspace",
+            layout: "shared",
+            worktree_name: "roundtrip-shared",
+            projects: [
+              { name: "service-a", repo: primaryRepo },
+              { name: "service-b", repo: secondRepo },
+            ],
+          }, new AbortController().signal);
+          created.set(text, JSON.parse(result) as RoundTripSharedWorkspace);
+        } catch (error) {
+          createErrors.set(text, error instanceof Error ? error.message : String(error));
+        } finally {
+          (text === firstPromptText ? firstPromptDone : secondPromptDone).resolve();
+        }
+      },
+    });
+    store = await openChannelStore(harness.stateDir);
+    store.ensureBinding({
+      botUid: harness.bot.uid,
+      channelId: groupId,
+      channelType: 2,
+      cwd: primaryRepo,
+      sessionId: "roundtrip-primary-session",
+      sessionFile: null,
+      cwdPinned: true,
+    });
+
+    const sendPrimaryPrompt = async (messageId: string, text: string): Promise<void> => {
+      await harness!.service.submitInbound(inbound({
+        channelId: groupId,
+        channelType: 2,
+        messageId,
+        text,
+        mentionedUserIds: [harness!.bot.uid],
+      }));
+    };
+    await sendPrimaryPrompt("roundtrip-shared-create-first", firstPromptText);
+    await firstPromptDone.promise;
+    await waitForImmediateTurn();
+    expect(createErrors.get(firstPromptText)).toBeUndefined();
+    const first = created.get(firstPromptText);
+    if (!first?.cwd) throw new Error("first shared workspace was not captured");
+    const scopeName = basename(primaryRepo).toLowerCase();
+    expect(groupPromptCwds.at(-1)).toBe(primaryRepo);
+    expect(store.getBinding(harness.bot.uid, { channelId: groupId, channelType: 2 })?.cwd)
+      .toBe(primaryRepo);
+    await assertRoundTripSharedWorkspace(harness, store, first, scopeName, [primaryRepo, secondRepo]);
+
+    const removalReceiptPromise = transport.waitForRemoteText(({ target, text }) =>
+      target.channelId === first.channel_id
+      && target.channelType === 5
+      && text.startsWith("本地隔离工作区与记录分支清理完成"),
+    );
+    await harness.service.submitInbound(inbound({
+      channelId: first.channel_id,
+      channelType: 5,
+      messageId: "roundtrip-remove-first",
+      text: "/thread remove",
+      mentionedUserIds: [harness.bot.uid],
+    }));
+    const removalReceipt = await removalReceiptPromise;
+    expect(removalReceipt.text).toContain("本地隔离工作区与记录分支清理完成");
+    expect(existsSync(first.cwd)).toBe(false);
+    expect(store.getThreadWorkspace(harness.bot.uid, {
+      channelId: first.channel_id,
+      channelType: 5,
+    })?.entryPath).toBeNull();
+    for (const project of first.projects) {
+      if (!project.path || !project.branch) throw new Error("first shared worktree metadata is incomplete");
+      expect(existsSync(project.path)).toBe(false);
+      expect(await git(project.repo, "branch", "--list", project.branch)).toBe("");
+      const worktrees = await git(project.repo, "worktree", "list", "--porcelain");
+      expect(worktrees).not.toContain(`worktree ${project.path}`);
+      expect(worktrees).toContain(`worktree ${project.repo}`);
+    }
+    expect(await git(primaryRepo, "rev-parse", "HEAD")).toBe(sourceHeads[0]);
+    expect(await git(secondRepo, "rev-parse", "HEAD")).toBe(sourceHeads[1]);
+    expect(await readFile(join(primaryRepo, "base.txt"), "utf8")).toBe("base\n");
+    expect(await readFile(join(secondRepo, "base.txt"), "utf8")).toBe("base\n");
+
+    await harness.transport.waitForManagementCalls(call =>
+      call.action === "thread-archive" && call.shortId === first.short_id,
+    );
+    const firstReceiptIndex = transport.events.findIndex(event =>
+      event.kind === "send"
+      && event.channelId === first.channel_id
+      && event.text === removalReceipt.text,
+    );
+    const firstArchiveIndex = transport.events.findIndex(event =>
+      event.kind === "archive" && event.shortId === first.short_id,
+    );
+    expect(firstReceiptIndex).toBeGreaterThanOrEqual(0);
+    expect(firstArchiveIndex).toBeGreaterThan(firstReceiptIndex);
+    expect(transport.receiptDeliveredBeforeArchive).toBe(true);
+    expect((await harness.transport.listThreads(groupId))
+      .find(thread => thread.shortId === first.short_id)?.status).toBe(2);
+    expect(transport.events.filter(event =>
+      event.kind === "archive" && event.shortId === first.short_id,
+    )).toHaveLength(1);
+
+    await sendPrimaryPrompt("roundtrip-shared-create-second", secondPromptText);
+    await secondPromptDone.promise;
+    await waitForImmediateTurn();
+    expect(createErrors.get(secondPromptText)).toBeUndefined();
+    const second = created.get(secondPromptText);
+    if (!second?.cwd) throw new Error("recreated shared workspace was not captured");
+    expect(groupPromptCwds.at(-1)).toBe(primaryRepo);
+    expect(store.getBinding(harness.bot.uid, { channelId: groupId, channelType: 2 })?.cwd)
+      .toBe(primaryRepo);
+    expect(second.channel_id).not.toBe(first.channel_id);
+    await assertRoundTripSharedWorkspace(harness, store, second, scopeName, [primaryRepo, secondRepo]);
+
+    const remoteThreads = await harness.transport.listThreads(groupId);
+    expect(remoteThreads).toHaveLength(2);
+    expect(remoteThreads.find(thread => thread.shortId === first.short_id)?.status).toBe(2);
+    expect(remoteThreads.find(thread => thread.shortId === second.short_id)?.status).toBe(1);
+    expect(transport.managementCalls.filter(call => call.action === "thread-archive"))
+      .toMatchObject([{ shortId: first.short_id }]);
+    expect(harness.workers.prompts.map(prompt => prompt.text))
+      .toEqual([firstPromptText, secondPromptText]);
+    expect(store.getLatestTask(harness.bot.uid, { channelId: first.channel_id, channelType: 5 })).toBeNull();
+    expect(store.getLatestTask(harness.bot.uid, { channelId: second.channel_id, channelType: 5 })).toBeNull();
+    expect(store.listThreadMergeEvents(harness.bot.uid)).toEqual([]);
+    expect(await git(primaryRepo, "rev-parse", "HEAD")).toBe(sourceHeads[0]);
+    expect(await git(secondRepo, "rev-parse", "HEAD")).toBe(sourceHeads[1]);
+  } finally {
+    store?.close();
+    if (harness) await closeCoreHarness(harness);
+    else await rm(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("corrupt primary-group Git metadata refuses shared allocation with an actionable error", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "oco-remove-corrupt-shared-scope-")));
+  const groupId = "group-allowed";
+  const promptText = "try shared creation with corrupt primary metadata";
+  const promptDone = Promise.withResolvers<void>();
+  let creationError: string | undefined;
+  let harness: CoreHarness | undefined;
+  let store: ChannelStore | undefined;
+  try {
+    const primaryRepo = await repository(root, "CorruptPrimaryScope");
+    const sourceA = await repository(root, "SourceA");
+    const sourceB = await repository(root, "SourceB");
+    let validPrimaryGitMetadata = false;
+    let gitRejectedCorruptMetadata = false;
+
+    const transport = new RemovalTransport();
+    harness = await createCoreHarness({
+      root,
+      allowedGroupIds: [groupId],
+      transport,
+      worktreePort: createWorktreePort({
+        command: "/no/omp",
+        worktrunkCandidates: [],
+      }),
+      prompt: async ({ promptContext, text }) => {
+        if (text !== promptText) return;
+        try {
+          const management = promptContext?.tools?.find(({ name }) => name === "octo_management");
+          if (!management) throw new Error("octo_management host tool missing");
+          validPrimaryGitMetadata =
+            await git(primaryRepo, "rev-parse", "--show-toplevel") === primaryRepo;
+          if (!validPrimaryGitMetadata) {
+            throw new Error("fixture primary scope was not a valid repository before corruption");
+          }
+          await rm(join(primaryRepo, ".git"), { recursive: true, force: true });
+          await writeFile(join(primaryRepo, ".git"), `gitdir: ${join(root, "missing-primary-gitdir")}\n`);
+          try {
+            await git(primaryRepo, "worktree", "list", "--porcelain", "-z");
+          } catch {
+            gitRejectedCorruptMetadata = true;
+          }
+          await management.execute({
+            action: "create-thread",
+            name: "Must not allocate on corrupt scope",
+            layout: "shared",
+            worktree_name: "corrupt-scope",
+            projects: [
+              { name: "source-a", repo: sourceA },
+              { name: "source-b", repo: sourceB },
+            ],
+          }, new AbortController().signal);
+        } catch (error) {
+          creationError = error instanceof Error ? error.message : String(error);
+        } finally {
+          promptDone.resolve();
+        }
+      },
+    });
+    store = await openChannelStore(harness.stateDir);
+    store.ensureBinding({
+      botUid: harness.bot.uid,
+      channelId: groupId,
+      channelType: 2,
+      cwd: primaryRepo,
+      sessionId: "corrupt-primary-session",
+      sessionFile: null,
+      cwdPinned: true,
+    });
+
+    await harness.service.submitInbound(inbound({
+      channelId: groupId,
+      channelType: 2,
+      messageId: "corrupt-primary-scope-create",
+      text: promptText,
+      mentionedUserIds: [harness.bot.uid],
+    }));
+    await withTimeout(promptDone.promise, "corrupt-scope create prompt");
+    await waitForImmediateTurn();
+    expect(validPrimaryGitMetadata).toBe(true);
+    expect(gitRejectedCorruptMetadata).toBe(true);
+
+    expect(creationError).toContain("无法确认主群 Git 作用域");
+    expect(creationError).toMatch(/Git 退出码 \d+/u);
+    expect(creationError).toContain("请先用 /status 确认主群绑定");
+    expect(creationError).toContain("git rev-parse --show-toplevel");
+    expect(creationError).toContain("git worktree list --porcelain");
+    expect(creationError).toContain("不要自动修改 Git 元数据");
+    expect(creationError).not.toContain(primaryRepo);
+    expect(creationError).not.toContain("fatal:");
+    expect(await harness.transport.listThreads(groupId)).toEqual([]);
+    expect(store.listThreadWorkspaceIntents(harness.bot.uid, groupId)).toEqual([]);
+    expect(existsSync(join(harness.stateDir, "thread-workspaces"))).toBe(false);
+    for (const repo of [sourceA, sourceB]) {
+      expect((await git(repo, "worktree", "list", "--porcelain"))
+        .split("\n")
+        .filter(line => line.startsWith("worktree "))).toEqual([`worktree ${repo}`]);
+    }
+    expect(transport.events.filter(event => event.kind === "archive")).toEqual([]);
+    expect(store.getBinding(harness.bot.uid, { channelId: groupId, channelType: 2 })?.cwd)
+      .toBe(primaryRepo);
+  } finally {
+    store?.close();
+    if (harness) await closeCoreHarness(harness);
+    else await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);

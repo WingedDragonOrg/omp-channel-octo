@@ -349,14 +349,84 @@ function gitProbeLaunchFailure(operation: string): Error {
   return new Error(`无法启动 Git 来${operation}；请确认 Git 已安装且宿主服务 PATH 可用`);
 }
 
+const SHARED_BINDING_RECOVERY_HINT =
+  "请用 /status 查看主群绑定；目录缺失时恢复原目录，或用 /new <目录> 新建会话（将改变绑定，可能改变记忆作用域）后重试";
+const SHARED_SCOPE_GIT_INSPECTION_HINT =
+  "请先用 /status 确认主群绑定，再在该目录运行只读命令 `git rev-parse --show-toplevel`、`git rev-parse --is-bare-repository`、`git rev-parse --absolute-git-dir`、`git rev-parse --git-common-dir`、`git worktree list --porcelain` 并核对退出码；不要自动修改 Git 元数据";
+const GIT_PROBE_INSPECTION_HINT =
+  "请在相关目录运行只读 Git 检查并核对退出码；不要自动修改 Git 元数据";
+
 function gitProbeExitFailure(operation: string, exitCode: number): Error {
-  return new Error(`无法${operation}（Git 退出码 ${exitCode}）；请检查 Git 仓库状态后重试`);
+  const guidance = operation === "确认主群 Git 作用域"
+    ? SHARED_SCOPE_GIT_INSPECTION_HINT
+    : GIT_PROBE_INSPECTION_HINT;
+  return new Error(`无法${operation}（Git 退出码 ${exitCode}）；${guidance}`);
+}
+
+async function readSharedScopeGitLine(
+  bindingCwd: string,
+  args: readonly string[],
+  signal: AbortSignal,
+): Promise<string> {
+  const result = await runCommand(["git", "-C", bindingCwd, ...args], {
+    env: gitProbeEnvironment(),
+    timeoutMs: INPUT_CHECK_TIMEOUT_MS,
+    signal,
+    maxOutputBytes: { stdout: 4_096, stderr: 4_096 },
+  });
+  if (!result) throw gitProbeLaunchFailure("确认主群 Git 作用域");
+  if (result.timedOut) {
+    throw new Error(`主群 Git 作用域解析超时；${SHARED_SCOPE_GIT_INSPECTION_HINT}`);
+  }
+  if (result.aborted) throw new Error("主群 Git 作用域解析已取消");
+  if (result.outputExceeded) {
+    throw new Error(
+      `主群 Git 作用域信息超出安全上限（Git 退出码 ${result.exitCode}），拒绝创建共享工作区；${SHARED_SCOPE_GIT_INSPECTION_HINT}`,
+    );
+  }
+  if (result.exitCode !== 0) {
+    throw gitProbeExitFailure("确认主群 Git 作用域", result.exitCode);
+  }
+  const line = result.stdout.endsWith("\r\n")
+    ? result.stdout.slice(0, -2)
+    : result.stdout.endsWith("\n")
+      ? result.stdout.slice(0, -1)
+      : result.stdout;
+  if (line.length === 0 || /[\r\n]/u.test(line)) {
+    throw new Error(
+      `主群 Git 作用域信息格式无效（Git 退出码 0），拒绝创建共享工作区；${SHARED_SCOPE_GIT_INSPECTION_HINT}`,
+    );
+  }
+  return line;
+}
+
+async function canonicalGitMetadataDirectory(path: string, bindingCwd: string): Promise<string> {
+  const candidate = isAbsolute(path) ? path : resolve(bindingCwd, path);
+  try {
+    const canonical = await realpath(candidate);
+    if (!(await stat(canonical)).isDirectory()) throw new Error("not a directory");
+    return canonical;
+  } catch {
+    throw new Error(`主群 Git 元数据不可用，拒绝创建共享工作区；${SHARED_SCOPE_GIT_INSPECTION_HINT}`);
+  }
 }
 
 const NO_GIT_REPOSITORY_DIAGNOSTIC =
   /^fatal: not a git repository \(or any of the parent directories\): \.git$/u;
+const NO_GIT_REPOSITORY_AT_FILESYSTEM_BOUNDARY_DIAGNOSTIC =
+  /^fatal: not a git repository \(or any parent up to mount point \/[^\u0000-\u001f\u007f\r\n]*\)\r?\nStopping at filesystem boundary \(GIT_DISCOVERY_ACROSS_FILESYSTEM not set\)\.$/u;
 const BARE_REPOSITORY_WORKTREE_DIAGNOSTIC =
   /^fatal: this operation must be run in a work tree$/u;
+
+function isNoGitRepositoryDiagnostic(stderr: string): boolean {
+  const diagnostic = stderr.endsWith("\r\n")
+    ? stderr.slice(0, -2)
+    : stderr.endsWith("\n")
+      ? stderr.slice(0, -1)
+      : stderr;
+  return NO_GIT_REPOSITORY_DIAGNOSTIC.test(diagnostic)
+    || NO_GIT_REPOSITORY_AT_FILESYSTEM_BOUNDARY_DIAGNOSTIC.test(diagnostic);
+}
 
 
 async function hasGitWorktreeMarker(path: string): Promise<boolean> {
@@ -435,10 +505,10 @@ async function resolveSharedScopeName(
   rejectRedirectedGitEnvironment();
   const binding = host.store.getBinding(host.botUid, { channelId: groupId, channelType: 2 });
   if (!binding) {
-    throw new Error("主群尚无持久工作目录绑定，拒绝创建共享工作区");
+    throw new Error(`主群尚无持久工作目录绑定，拒绝创建共享工作区；${SHARED_BINDING_RECOVERY_HINT}`);
   }
   if (!isAbsolute(binding.cwd)) {
-    throw new Error("主群持久工作目录不是绝对路径，拒绝创建共享工作区");
+    throw new Error(`主群持久工作目录绑定无效，拒绝创建共享工作区；${SHARED_BINDING_RECOVERY_HINT}`);
   }
 
   let bindingCwd: string;
@@ -446,11 +516,11 @@ async function resolveSharedScopeName(
     bindingCwd = await realpath(binding.cwd);
     if (!(await stat(bindingCwd)).isDirectory()) throw new Error("not a directory");
   } catch {
-    throw new Error("主群持久工作目录不可用，拒绝创建共享工作区");
+    throw new Error(`主群持久工作目录不可用，拒绝创建共享工作区；${SHARED_BINDING_RECOVERY_HINT}`);
   }
   if (expectedScope !== undefined) {
     if (bindingCwd !== expectedScope.bindingCwd) {
-      throw new Error("主群工作目录绑定在准备期间已变化，拒绝创建共享工作区");
+      throw new Error("主群工作目录绑定在准备期间已变化，拒绝创建共享工作区；请用 /status 确认主群绑定后重试");
     }
     return expectedScope;
   }
@@ -465,11 +535,13 @@ async function resolveSharedScopeName(
     },
   );
   if (!result) throw gitProbeLaunchFailure("确认主群 Git 作用域");
-  if (result.timedOut) throw new Error("主群 Git 作用域解析超时；请检查仓库状态后重试");
+  if (result.timedOut) {
+    throw new Error(`主群 Git 作用域解析超时；${SHARED_SCOPE_GIT_INSPECTION_HINT}`);
+  }
   if (result.aborted) throw new Error("主群 Git 作用域解析已取消");
   if (result.outputExceeded) {
     throw new Error(
-      `主群 Git 作用域信息超出安全上限（Git 退出码 ${result.exitCode}），拒绝创建共享工作区；请检查工作树状态后重试`,
+      `主群 Git 作用域信息超出安全上限（Git 退出码 ${result.exitCode}），拒绝创建共享工作区；${SHARED_SCOPE_GIT_INSPECTION_HINT}`,
     );
   }
 
@@ -478,17 +550,63 @@ async function resolveSharedScopeName(
     const fields = result.stdout.split("\0");
     const firstWorktreeField = fields.findIndex((field) => field.startsWith("worktree "));
     if (firstWorktreeField < 0) {
-      throw new Error("无法确认主群 Git 主检出根目录（Git 退出码 0），拒绝创建共享工作区；请检查仓库元数据后重试");
+      throw new Error(`无法确认主群 Git 主检出根目录（Git 退出码 0），拒绝创建共享工作区；${SHARED_SCOPE_GIT_INSPECTION_HINT}`);
     }
     const primaryPath = fields[firstWorktreeField]!.slice("worktree ".length);
     if (!isAbsolute(primaryPath)) {
-      throw new Error("无法确认主群 Git 主检出根目录（Git 退出码 0），拒绝创建共享工作区；请检查仓库元数据后重试");
+      throw new Error(`无法确认主群 Git 主检出根目录（Git 退出码 0），拒绝创建共享工作区；${SHARED_SCOPE_GIT_INSPECTION_HINT}`);
     }
     try {
       scopeRoot = await realpath(primaryPath);
       if (!(await stat(scopeRoot)).isDirectory()) throw new Error("not a directory");
     } catch {
-      throw new Error("主群 Git 主检出根目录不可用（Git 退出码 0），拒绝创建共享工作区；请检查仓库元数据后重试");
+      throw new Error(`主群 Git 主检出根目录不可用（Git 退出码 0），拒绝创建共享工作区；${SHARED_SCOPE_GIT_INSPECTION_HINT}`);
+    }
+
+    const bareStatus = await readSharedScopeGitLine(
+      bindingCwd,
+      ["rev-parse", "--is-bare-repository"],
+      signal,
+    );
+    if (bareStatus === "false") {
+      const gitDir = await readSharedScopeGitLine(
+        bindingCwd,
+        ["rev-parse", "--absolute-git-dir"],
+        signal,
+      );
+      const commonDir = await readSharedScopeGitLine(
+        bindingCwd,
+        ["rev-parse", "--git-common-dir"],
+        signal,
+      );
+      const [canonicalGitDir, canonicalCommonDir] = await Promise.all([
+        canonicalGitMetadataDirectory(gitDir, bindingCwd),
+        canonicalGitMetadataDirectory(commonDir, bindingCwd),
+      ]);
+      if (canonicalGitDir === canonicalCommonDir) {
+        const checkoutRoot = await readSharedScopeGitLine(
+          bindingCwd,
+          ["rev-parse", "--show-toplevel"],
+          signal,
+        );
+        if (!isAbsolute(checkoutRoot)) {
+          throw new Error(
+            `无法确认主群 Git 主检出根目录（Git 退出码 0），拒绝创建共享工作区；${SHARED_SCOPE_GIT_INSPECTION_HINT}`,
+          );
+        }
+        try {
+          scopeRoot = await realpath(checkoutRoot);
+          if (!(await stat(scopeRoot)).isDirectory()) throw new Error("not a directory");
+        } catch {
+          throw new Error(
+            `主群 Git 主检出根目录不可用（Git 退出码 0），拒绝创建共享工作区；${SHARED_SCOPE_GIT_INSPECTION_HINT}`,
+          );
+        }
+      }
+    } else if (bareStatus !== "true") {
+      throw new Error(
+        `主群 Git 作用域信息格式无效（Git 退出码 0），拒绝创建共享工作区；${SHARED_SCOPE_GIT_INSPECTION_HINT}`,
+      );
     }
   } else {
     let repositoryMetadataFound: boolean;
@@ -498,7 +616,7 @@ async function resolveSharedScopeName(
     } catch {
       throw gitProbeExitFailure("确认主群 Git 作用域", result.exitCode);
     }
-    if (repositoryMetadataFound || !NO_GIT_REPOSITORY_DIAGNOSTIC.test(result.stderr.trim())) {
+    if (repositoryMetadataFound || !isNoGitRepositoryDiagnostic(result.stderr)) {
       throw gitProbeExitFailure("确认主群 Git 作用域", result.exitCode);
     }
   }
@@ -589,7 +707,7 @@ async function validateWorkspaceParent(
     if (BARE_REPOSITORY_WORKTREE_DIAGNOSTIC.test(result.stderr.trim())) return;
     throw gitProbeExitFailure(`确认${purpose}不在 Git worktree 内`, result.exitCode);
   }
-  if (!NO_GIT_REPOSITORY_DIAGNOSTIC.test(result.stderr.trim())) {
+  if (!isNoGitRepositoryDiagnostic(result.stderr)) {
     throw gitProbeExitFailure(`确认${purpose}不在 Git worktree 内`, result.exitCode);
   }
 }
