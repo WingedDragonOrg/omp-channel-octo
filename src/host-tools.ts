@@ -2097,6 +2097,7 @@ async function deleteThread(
     await transport.deleteThread(groupId, shortId, signal, { freshConnection: true });
   } catch (error) {
     throw new Error(boundedManagementError(error, "删除线程失败"), { cause: error });
+  }
 }
 
 /**
@@ -2321,7 +2322,7 @@ async function runThreadDelete(
     channelType: 5,
   };
   const cleanupId = `thread-delete:${createHash("sha256")
-    .update(JSON.stringify([host.botUid, task.id, toolCallId ?? randomUUID()]))
+    .update(JSON.stringify([host.botUid, task.id, toolCallId ?? randomUUID(), deletedTarget.channelId]))
     .digest("hex")}`;
   // Per-bot serialization makes this synchronous read-to-reserve sequence the toolCallId replay gate.
   const existing = host.store.getThreadWorkspaceCleanup(host.botUid, cleanupId);
@@ -2361,9 +2362,9 @@ async function runThreadDelete(
     if (error instanceof Error && error.cause instanceof OctoError
       && error.cause.permanent && error.cause.status !== undefined) {
       host.store.releaseThreadWorkspaceCleanup(host.botUid, cleanupId);
-    } else {
-      host.store.markThreadWorkspaceCleanupUnknown(host.botUid, cleanupId);
+      throw error;
     }
+    host.store.markThreadWorkspaceCleanupUnknown(host.botUid, cleanupId);
     throw error;
   }
 
@@ -2388,13 +2389,14 @@ async function runThreadDelete(
 
   try {
     const local = await cleanupThreadWorkspace(host, task, cleanup, force, signal);
-    if (local.outcome === "unknown") {
+    if (local.outcome === "unknown" || signal.aborted) {
       host.store.markThreadWorkspaceCleanupUnknown(host.botUid, cleanupId);
       return `线程 ${shortId}；远端：已确认删除；本地：结果未知${local.result === null ? "" : `（${local.result}）`}；未重放清理。`;
     }
     host.store.finishThreadWorkspaceCleanup(host.botUid, cleanupId, local.result);
-    const localText = local.result === null ? "已记录（无本地资源需要清理）" : `已记录：${local.result}`;
-    return `线程 ${shortId}；远端：已确认删除；本地：${localText}`;
+    return local.result === null
+      ? `已删除线程 ${shortId}`
+      : `已删除线程 ${shortId}；${local.result}`;
   } catch (error) {
     host.store.markThreadWorkspaceCleanupUnknown(host.botUid, cleanupId);
     return `线程 ${shortId}；远端：已确认删除；本地：结果未知（${boundedManagementError(error, "清理失败")}）；未重放清理。`;
