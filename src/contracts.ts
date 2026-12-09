@@ -458,6 +458,40 @@ export type WorktreeMergeOutcome =
 export type HostMergeOutcome =
   | WorktreeMergeOutcome
   | { kind: "not-started"; diagnostic: string };
+/** Exact plan/request identity of a host merge run, persisted before its worktrunk process starts. */
+export interface HostMergeExecutionBinding {
+  leaseId: string;
+  botUid: string;
+  target: ChatTarget;
+  sourceId: string;
+  cwd: string;
+  resourceCwds: readonly string[];
+  plan: WorktreeMergePlan;
+  request: Omit<WorktreeMergeRequest, "lifecycle">;
+  /** Private, lease-specific journal consumed only by startup recovery. */
+  journalPath: string;
+}
+
+/** Result journal written by the independent worktrunk supervisor after group exit and output drain. */
+export interface HostMergeRunEvidence {
+  version: 2;
+  binding: HostMergeExecutionBinding;
+  process: WorktreeMergeProcessIdentity;
+  result: {
+    exitCode: number;
+    stdout: string;
+    stderr: string;
+    timedOut: boolean;
+    aborted: boolean;
+    executionStarted: boolean;
+    outputExceeded: boolean;
+    processGroupExited: boolean;
+    completedAt: number;
+  };
+  outcome: WorktreeMergeOutcome | null;
+  digest: string;
+}
+
 
 /** Persisted presentation phase for one independent host-first thread merge card. */
 export type HostMergeProgressPhase =
@@ -476,10 +510,14 @@ export interface WorktreeMergeLifecycle {
   readonly existingOutcome?: HostMergeOutcome;
   /** Persistent inbound generation captured when this merge was accepted; null disables recovery archive. */
   readonly archiveGeneration?: number | null;
+  /** Bind the exact checked plan/request; pre-commit reservations attach it after commit, before wt spawn. */
+  bindExecution?(plan: WorktreeMergePlan, request: Omit<WorktreeMergeRequest, "lifecycle">): void;
+  /** Identity-safe run binding used by the independent result journal supervisor. */
+  getRunBinding?(): HostMergeExecutionBinding | null;
   /** Persist an intent before spawning the guarded wt process. */
   beforeSpawn(cwd: string): void;
   /** Persist the verified command process identity before it is allowed to run. */
-  onSpawn(identity: WorktreeMergeProcessIdentity): void;
+  onSpawn(identity: WorktreeMergeProcessIdentity): void | Promise<void>;
   /** Mark the command exited only after its whole process group and output pipes are drained. */
   onConfirmedExit(): void;
   /** Persist a known business outcome while retaining its lease for delivery/replay. */
@@ -1275,6 +1313,10 @@ export interface WorktreeMergePlan {
   target: string;
   /** Canonical source path, followed by the checked-out target path when one exists. */
   cwds: readonly string[];
+  /** Canonical Git common directory captured by the same source validation as the plan. */
+  commonDir?: string;
+  /** Source path identity captured before spawn; absence alone never proves merge success. */
+  sourceIdentity?: { path: string; device: string; inode: string };
 }
 
 /** One `wt merge` invocation; every optional field maps to a wt flag, wt's defaults apply otherwise. */

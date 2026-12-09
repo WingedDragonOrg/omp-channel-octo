@@ -21,7 +21,16 @@ import { ensureBindingIfMatches, getBinding } from "./store-chats.ts";
 import { enqueueOutbox } from "./store-outbox.ts";
 import { cancelQueued, isCommitTask, markCancelled, markTaskStopIntent } from "./store-tasks.ts";
 import { cancelQuestions, pendingQuestionIds } from "./store-questions.ts";
-import { recordWorker } from "./store-workers.ts";
+import { getWorkerLedger, recordWorker } from "./store-workers.ts";
+
+export interface UnknownSessionMoveRecoveryInput {
+  readonly jobId: number;
+  readonly expectedBinding: IngressBindingSnapshot;
+  readonly targetCwd: string;
+  readonly binding: BindingRecord;
+  readonly consumer: IngressConsumer;
+  readonly persistConsumer: () => boolean;
+}
 
 function sourceValues(key: IngressSourceKey): SqlValue[] {
   return [key.botUid, key.sourceKind, key.sourceId];
@@ -1517,6 +1526,112 @@ export function handoffIngressJob(
           id,
         ],
       ).changes === 1;
+      if (!committed) throw consumerNotPersisted;
+      return true;
+    });
+  } catch (error) {
+    if (error === consumerNotPersisted) return false;
+    throw error;
+  }
+}
+
+export function recoverUnknownSessionMove(
+  db: Database,
+  input: UnknownSessionMoveRecoveryInput,
+): boolean {
+  const { jobId, expectedBinding, targetCwd, binding, consumer, persistConsumer } = input;
+  try {
+    return transaction(db, () => {
+      const row = jobRow(db, jobId);
+      if (row === undefined) return false;
+      const job = ingressJobFromRow(row);
+      const checkpoint = job.operationCheckpoint;
+      const checkpointJson = row.operation_checkpoint_json;
+      if (
+        job.state !== "unknown"
+        || checkpoint?.kind !== "command"
+        || checkpoint.action !== "move"
+        || checkpoint.phase !== "dispatch-intent"
+        || checkpoint.recoveredByIngressJobId !== undefined
+        || checkpoint.workerLedgerId !== `move-ingress-${jobId}`
+        || checkpoint.expectedBinding === null
+        || typeof checkpointJson !== "string"
+        || consumer.kind !== "operation"
+        || consumer.id !== `session-command:${jobId}`
+      ) return false;
+
+      const target: ChatTarget = { channelType: job.channelType, channelId: job.channelId };
+      const expectedRecord: BindingRecord = {
+        botUid: job.botUid,
+        ...target,
+        sessionId: expectedBinding.sessionId,
+        cwd: expectedBinding.cwd,
+        sessionFile: expectedBinding.sessionFile,
+        cwdPinned: expectedBinding.cwdPinned === true,
+        sessionSwitchedAt: expectedBinding.sessionSwitchedAt ?? null,
+        ...(expectedBinding.sessionInitialization === undefined
+          ? {}
+          : { sessionInitialization: expectedBinding.sessionInitialization }),
+      };
+      const ledger = getWorkerLedger(db, job.botUid, `move-ingress-${jobId}`);
+      if (
+        !bindingMatchesSnapshot(expectedRecord, job.botUid, target, checkpoint.expectedBinding)
+        || !bindingMatchesSnapshot(getBinding(db, job.botUid, target), job.botUid, target, expectedBinding)
+        || ledger === null
+        || ledger.id !== checkpoint.workerLedgerId
+        || ledger.botUid !== job.botUid
+        || ledger.state !== "stopped"
+        || ledger.runtimeId !== null
+        || ledger.sessionId !== expectedBinding.sessionId
+        || expectedBinding.sessionFile === null
+        || ledger.sessionFile !== expectedBinding.sessionFile
+        || ledger.cwd !== expectedBinding.cwd
+        || ledger.moveTargetCwd !== targetCwd
+        || !Number.isSafeInteger(ledger.pid)
+        || ledger.pid <= 0
+        || !Number.isSafeInteger(ledger.pgid)
+        || ledger.pgid <= 0
+        || ledger.identity.length === 0
+        || binding.botUid !== job.botUid
+        || binding.channelType !== target.channelType
+        || binding.channelId !== target.channelId
+        || binding.sessionId !== expectedBinding.sessionId
+        || binding.cwd !== targetCwd
+        || binding.sessionFile === null
+        || binding.cwdPinned === true
+        || (binding.sessionSwitchedAt ?? null) !== (expectedBinding.sessionSwitchedAt ?? null)
+        || JSON.stringify(binding.sessionInitialization ?? null)
+          !== JSON.stringify(expectedBinding.sessionInitialization ?? null)
+      ) return false;
+
+      if (!ensureBindingIfMatches(db, binding, expectedRecord, { clearSessionInitialization: true })) return false;
+      const outcomeCheckpoint: IngressOperationCheckpoint = {
+        kind: "session-handoff-outcome",
+        action: "move",
+        binding: {
+          sessionId: binding.sessionId,
+          cwd: binding.cwd,
+          sessionFile: binding.sessionFile,
+          cwdPinned: false,
+          sessionSwitchedAt: binding.sessionSwitchedAt ?? null,
+          sessionInitialization: binding.sessionInitialization ?? null,
+        },
+      };
+      if (!persistConsumer()) throw consumerNotPersisted;
+      const committed = run(db, `
+        UPDATE ingress_jobs
+        SET state = 'handed-off', consumer_kind = ?, consumer_id = ?, ack_ready = 1,
+            payload_json = NULL, route_snapshot_json = NULL, prepared_text = NULL,
+            spool_paths_json = '[]', operation_checkpoint_json = ?, updated_at = ?
+        WHERE id = ? AND state = 'unknown' AND operation_checkpoint_json = ?
+      `, [
+        consumer.kind,
+        consumer.id,
+        serialize(outcomeCheckpoint),
+        Date.now(),
+        jobId,
+        checkpointJson,
+      ]).changes === 1;
       if (!committed) throw consumerNotPersisted;
       return true;
     });

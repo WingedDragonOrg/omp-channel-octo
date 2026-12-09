@@ -3,6 +3,7 @@
  */
 
 import type { ChatAppendMode, ChatExecutionState, ChatTarget, FileLinkResolverConfig, HostMergeOutcome, HostMergeProgressPhase, TextMention, ThreadListenLevel, ThreadSummary, ThreadWorkspace, WorkerGoal, WorkerGoalRun, WorkerProcess, WorktreeRemovalPlan, WorktreeRemovalStep } from "../contracts.ts";
+import type { HostMergeExecutionBinding, HostMergeRunEvidence } from "../contracts.ts";
 
 export interface BindingSessionInitialization {
   taskId: string;
@@ -478,6 +479,8 @@ export interface HostMergeLeaseRecord extends ChatTarget {
   pid: number | null;
   pgid: number | null;
   processIdentity: string | null;
+  executionBinding: HostMergeExecutionBinding | null;
+  runEvidence: HostMergeRunEvidence | null;
   commandText: string | null;
   operatorNote: string | null;
   senderId: string | null;
@@ -515,6 +518,7 @@ export interface HostMergeLeaseInput {
   receiptOutboxId?: string;
   archiveGeneration?: number | null;
   autoCommitTaskId?: string;
+  executionBinding?: HostMergeExecutionBinding;
 }
 
 

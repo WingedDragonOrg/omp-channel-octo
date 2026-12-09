@@ -97,11 +97,11 @@ OctoBuddy 增强器提供当前聊天会话的只读 Agent Hub，展示 agent �
 `runtime/worker-lease.ts` 管理运行期 worker 及台账收尾；业务侧只取得不含 `stop` 的 `WorkerSession`。普通任务由独立运行时持有 OMP，channel 停机时解除连接而不终止 worker；取消、问答超时与任务收尾仍作用于原 worker。临时 worker 和独立 commit 保持原有生命周期。停止或恢复未确认时按持久归属阻塞相关目录；详细设计见 `2026-11-20-agent-runtime-channel-separation-design.md`。
 服务启动在取得 Bot 独占锁后失败时，先完成启动路径清理并释放该锁，再报告失败；若停机已接管清理，则由停机路径释放。
 
-`/new`、`/move` 的候选 worker 通过 `withStoppedWorker` 运行：scope 验证会话、确认进程停止并完成台账更新后才交付结果，调用方随后持久化绑定并发送回执。停止未确认或台账更新失败不会交付成功结果；操作失败仍执行关闭，关闭中的台账错误优先返回，否则保留原操作错误。聊天/会话租约覆盖整个 scope 和绑定提交。
+`/new`、`/move` 的候选 worker 通过 `withStoppedWorker` 运行：scope 验证会话、确认进程停止并完成台账更新后才交付结果，调用方随后持久化绑定并发送回执。停止未确认或台账更新失败不会交付成功结果；操作失败仍执行关闭，关闭中的台账错误优先返回，否则保留原操作错误。聊天/会话租约覆盖整个 scope 和绑定提交。`/move` 回执缺失时先确认原 worker 已退出，再按原会话身份、迁移链和预期目标核对候选，只有原绑定条件仍成立才能提交找回的同一 session；确认未执行时保留原绑定。证据不足或身份冲突保持未知，不重放 `/move`。
 
 `commands/thread-commands.ts` 负责 `/thread` 的任务交接及 `/thread merge` 的宿主优先编排，命令去重仍在服务入口完成。命令与工具复用 `threads/thread-merge.ts` 的合并核心；只有真实 merge 执行失败生成稳定身份的修复输入。merge 由服务拥有的后台 operation 执行，不延长 receive callback 或 `ackReady`。`threads/thread-archive.ts` 独占待归档集合和停止唤醒信号；新授权入站可靠受理时持久递增线程归档代次并取消排定，重启恢复只恢复 lease 捕获代次仍有效的计划；归档等待指定成功回执 `sent`、进度卡 tail 与聊天 outbox 排空。卡片发送结果未知时禁止重发，且不把本地超时视为远端已排空。出站退避期间持续等待，不能以等待超时替代排空；保持瞬时归档失败重试与停止放弃契约。
 
-`/thread remove` 与 `thread-delete` 的持久资源清理由 `threads/thread-workspace-cleanup.ts` 独占，调用方显式选择分支策略。remove 的每个 worktree/branch 步骤复用 `workspace/worktrunk.ts` 的受管进程与 watchdog，并在 `host_merge_leases` 以 `operation_kind=thread-remove` 记录原完整资源组、步骤、进程身份及结果；旧行默认为 merge，两个结果命名空间独立。只有已知业务 outcome 可在启动时补发回执并排定归档；`exited` 但无 outcome 仍为 unknown，不重做 Git、不称成功，也不作为独立新命令的资源占用门禁。缺失目录仍保留调度资源键，只对现存 cwd 探测 Git root；持久归属和实际路径验证仍是清理前提。
+`/thread remove` 与 `thread-delete` 的持久资源清理由 `threads/thread-workspace-cleanup.ts` 独占，调用方显式选择分支策略。remove 的每个 worktree/branch 步骤复用 `workspace/worktrunk.ts` 的受管进程与 watchdog，并在 `host_merge_leases` 以 `operation_kind=thread-remove` 记录原完整资源组、步骤、进程身份及结果；旧行默认为 merge，两个结果命名空间独立。原进程确认退出而业务回执缺失时，按原操作及持久归属只读核对各项状态并补发部分回执：已持久步骤与当前观察分别报告，当前不存在不归因于本次删除。结果不足或冲突保持未知；恢复不重做 Git、不续删、不排定归档，独立新命令不受旧结果的资源门禁限制。
 
 切换过分支的子区 worktree 仅在 `/thread remove --force` 下可按确认的授权处理登记分支和实际分支；须先持久化实际身份并保留其他 checkout、主及默认分支等保护，逐项报告本地清理与远端归档状态。详细失败、恢复及验收契约见 `2026-09-17-thread-worktrunk-design.md` 的「切换分支后的强制清理 SDD」。
 
@@ -119,7 +119,10 @@ OctoBuddy 增强器提供当前聊天会话的只读 Agent Hub，展示 agent �
 
 merge 路径由 `WorktreePort.planMerge` 提供 source＋真实 target checkout；默认目标使用 wt 自身的分支解析。执行前复核计划并固定显式 target；目标没有 checkout 时只记录 source，不伪造目录。Git ref CAS 与 index 锁各自保护单次操作，并不使 staging、rebase、hook、checkout 更新及清理成为整体事务。
 
-**生命周期与恢复。** 普通会话命令持有聊天/session 至候选 worker 停止和绑定提交完成；goal 持有至 `session_settled`。未确认退出的 worker 仍不能复用其 session，但旧 worker/host-operation ledger 中的未知进程或结果不阻塞新的 `/thread remove` 或 `/thread merge`，亦不证明进程仍存活。merge/remove 为每个操作持久保留身份、步骤与结果；同一稳定操作的未知结果不得自动重放、续跑后续破坏性阶段或宣称成功，取消和停止必须记录实际操作结果；remove 任一步未知均不排定归档。独立 `/commit` 继续使用原资源租约，退出未确认仍封锁对应工作树；`thread-delete` 恢复和占用语义不变。重启按原身份交付已知结果，不重放原 prompt、不把 queued 批量失败、不改写线上任务。
+**生命周期与恢复。** 普通会话命令持有聊天/session 至候选 worker 停止和绑定提交完成；goal 持有至 `session_settled`。未确认退出的 worker 仍不能复用其 session，但旧 worker/host-operation ledger 中的未知进程或结果不阻塞新的 `/thread remove` 或 `/thread merge`，亦不证明进程仍存活。merge/remove 为每个操作持久保留身份、步骤与结果；同一稳定操作的未知结果不得自动重放、续跑后续破坏性阶段或宣称成功，取消和停止必须记录实际操作结果。remove 的原进程确认退出后可只读核对并补报当前逐项状态，但不能据此归因未知副作用或排定归档。独立 `/commit` 继续使用原资源租约，退出未确认仍封锁对应工作树；`thread-delete` 恢复和占用语义不变。重启按原身份交付已知结果，不重放原 prompt、不把 queued 批量失败、不改写线上任务。
+
+merge 的持久计划绑定原请求、资源与受管进程身份；独立运行进程在确认执行结果、进程组退出及输出排空后写入私有结果记录。重启按原身份和计划校验结果并续投同一回执；只有退出或目标分支变化不能证明成功，证据缺失或冲突保持未知。恢复结果不把事后读取的目标提交归因于本次合并。
+
 直接 host-tool `thread-merge` 的结果仅在有明确执行/重放来源且匹配同一持久终态时，才按交给 OMP 的原始 UTF-8 结果字符串 SHA-256 小写摘要写入 lease；同一 taskId+native toolCallId 的重放可能返回不同文本，因此保留所有已证明交付的摘要。只有完全相同摘要的 OMP 接受回执才能结算；取消错误、通用 preflight 异常、未知 outcome 或其他操作的回执不能释放 lease，也不重放 merge。
 
 

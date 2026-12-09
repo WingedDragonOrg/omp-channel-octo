@@ -162,6 +162,140 @@ test("source runtime identity is content-derived rather than a protocol version"
   expect(getAgentRuntimeBuildIdentity()).toBe(buildIdentity);
 });
 
+test("publishes a new runtime without dropping an in-flight old-domain session claim", async () => {
+  const tempDir = await realpath(await mkdtemp(join(tmpdir(), "agent-runtime-create-switch-test-")));
+  const storePath = join(tempDir, "fleet.sqlite");
+  const oldBuild = "source:old-create-domain";
+  const newBuild = "source:new-create-domain";
+  const oldRuntimeId = "runtime-old-create-domain";
+  const newRuntimeId = "runtime-new-create-domain";
+  const taskId = "old-create-task";
+  const runId = "old-create-run";
+  const sessionId = "old-create-session";
+  const sessionFile = join(tempDir, "old-create-session.jsonl");
+  let store = new AgentRuntimeFleetStore(storePath);
+  try {
+    for (const [buildIdentity, runtimeId] of [[oldBuild, oldRuntimeId], [newBuild, newRuntimeId]] as const) {
+      store.registerDomain({
+        buildIdentity,
+        runtimeDir: tempDir,
+        manifestPath: join(tempDir, `${buildIdentity}.json`),
+        ledgerPath: join(tempDir, `${buildIdentity}.workers.json`),
+        legacy: false,
+      });
+      store.updateDomainRuntime(buildIdentity, runtimeId, 18, 20_001, `identity-${runtimeId}`);
+    }
+    store.setDomainStatus(oldBuild, "current");
+    store.claimSession({ runtimeId: oldRuntimeId, taskId, runId, sessionId, sessionFile }, oldBuild);
+    store.beginWorkerCreate({ runtimeId: oldRuntimeId, taskId, runId, sessionId, sessionFile }, oldBuild);
+
+    const switching = store.beginVersionSwitch(newBuild);
+    expect(switching.previousCurrent).toBe(oldBuild);
+    expect(() => store.beginWorkerCreate({
+      runtimeId: oldRuntimeId,
+      taskId: "late-old-create-task",
+      runId: "late-old-create-run",
+      sessionId: "late-old-create-session",
+      sessionFile: join(tempDir, "late-old-create-session.jsonl"),
+    }, oldBuild)).toThrow("Agent runtime domain is not the current creation target");
+    store.publishVersionSwitch(newBuild);
+    expect(store.currentBuildIdentity()).toBe(newBuild);
+    expect(store.hasCreateIntents(taskId, oldBuild)).toBe(true);
+
+    store.close();
+    store = new AgentRuntimeFleetStore(storePath);
+    expect(store.currentBuildIdentity()).toBe(newBuild);
+    expect(store.hasCreateIntents(taskId, oldBuild)).toBe(true);
+    expect(() => store.claimSession({
+      runtimeId: newRuntimeId,
+      taskId: "same-session-new-domain",
+      runId: "same-session-new-run",
+      sessionId,
+      sessionFile,
+    }, newBuild)).toThrow(AgentRuntimeSessionBusyError);
+    expect(() => store.claimSession({
+      runtimeId: newRuntimeId,
+      taskId: "independent-session-new-domain",
+      runId: "independent-session-new-run",
+      sessionId: "independent-create-session",
+      sessionFile: join(tempDir, "independent-create-session.jsonl"),
+    }, newBuild)).not.toThrow();
+  } finally {
+    store.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("settles an offline create intent only when the durable terminal snapshot matches its exact session", async () => {
+  const tempDir = await realpath(await mkdtemp(join(tmpdir(), "agent-runtime-offline-create-test-")));
+  const store = new AgentRuntimeFleetStore(join(tempDir, "fleet.sqlite"));
+  const oldBuild = "source:offline-create-domain";
+  const newBuild = "source:offline-create-target";
+  const oldRuntimeId = "runtime-offline-create-domain";
+  const newRuntimeId = "runtime-offline-create-target";
+  const taskId = "offline-create-task";
+  const runId = "offline-create-run";
+  const sessionId = "offline-create-session";
+  const sessionFile = join(tempDir, "offline-create-session.jsonl");
+  try {
+    for (const [buildIdentity, runtimeId] of [[oldBuild, oldRuntimeId], [newBuild, newRuntimeId]] as const) {
+      store.registerDomain({
+        buildIdentity,
+        runtimeDir: tempDir,
+        manifestPath: join(tempDir, `${buildIdentity}.json`),
+        ledgerPath: join(tempDir, `${buildIdentity}.workers.json`),
+        legacy: false,
+      });
+      store.updateDomainRuntime(buildIdentity, runtimeId, 18, 20_002, `identity-${runtimeId}`);
+    }
+    store.setDomainStatus(oldBuild, "current");
+    store.claimSession({ runtimeId: oldRuntimeId, taskId, runId, sessionId, sessionFile }, oldBuild);
+    store.beginWorkerCreate({ runtimeId: oldRuntimeId, taskId, runId, sessionId, sessionFile }, oldBuild);
+    store.beginVersionSwitch(newBuild);
+    store.publishVersionSwitch(newBuild);
+
+    const terminal = {
+      botUid,
+      taskId,
+      runId,
+      runtimeId: oldRuntimeId,
+      sessionId,
+      sessionFile,
+      process: null,
+      stage: "not-spawned" as const,
+      activeDispatchId: null,
+      dispatches: [],
+      startupCwd: tempDir,
+    };
+    expect(store.reconcileOfflineCreateIntent(oldBuild, {
+      ...terminal,
+      sessionFile: join(tempDir, "different-session.jsonl"),
+    })).toBe(false);
+    expect(store.hasCreateIntents(taskId, oldBuild)).toBe(true);
+    expect(() => store.claimSession({
+      runtimeId: newRuntimeId,
+      taskId: "mismatch-must-stay-busy",
+      runId: "mismatch-must-stay-busy",
+      sessionId,
+      sessionFile,
+    }, newBuild)).toThrow(AgentRuntimeSessionBusyError);
+
+    expect(store.reconcileOfflineCreateIntent(oldBuild, terminal)).toBe(true);
+    expect(store.hasCreateIntents(taskId, oldBuild)).toBe(false);
+    expect(store.unsettledRunsForTask(taskId)).toHaveLength(0);
+    expect(() => store.claimSession({
+      runtimeId: newRuntimeId,
+      taskId: "after-confirmed-not-spawned",
+      runId: "after-confirmed-not-spawned",
+      sessionId,
+      sessionFile,
+    }, newBuild)).not.toThrow();
+  } finally {
+    store.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
 test("extends a settled receipt when later terminal runtime history is discovered", async () => {
   const tempDir = await realpath(await mkdtemp(join(tmpdir(), "agent-runtime-receipt-expansion-test-")));
   const buildIdentity = "source:receipt-expansion-test";

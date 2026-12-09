@@ -4,9 +4,11 @@
  */
 
 import { Database } from "bun:sqlite";
+import { readdirSync, rmSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
-import { dirname } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { ChatAppendMode, ChatTarget, HostMergeOutcome, HostMergeProgressPhase, ThreadListenLevel, ThreadSummary, WorkerGoal, WorkerProcess, WorktreeMergeOutcome } from "../contracts.ts";
+import type { HostMergeExecutionBinding, HostMergeRunEvidence, WorktreeMergeProcessIdentity } from "../contracts.ts";
 import type { BindingRecord, GoalSessionRecord, GoalStopIntent, GoalTaskRecord, GoalTaskRequest, InboundClaim, TaskRecord, TaskRestartRecovery, TaskStopIntent, ProgressCardRecord, OutboxRecord, OutboxInsert, TextStreamOutboxCommit, QuestionCloseReason, QuestionInsert, QuestionRecord, WorkerLedgerInput, WorkerLedgerRecord, ContextLedgerRecord, HistoryLedgerRecord, AllowedChatRecord, ChatGrantOperationInput, ChatGrantOperationRecord, CommandClaimState, ThreadWorkspaceRecord, ThreadWorkspaceCleanupInput, ThreadWorkspaceCleanupRecord, ThreadWorkspaceIntentRecord, ThreadWorkspaceIntentInput, ThreadWorkspaceOperationInput, ThreadWorkspaceOperationRecord, ThreadForkInput, ThreadForkRecord, ThreadListenRecord, ThreadMergeEventRecord, ThreadTaskEventRecord, HostMergeLeaseRecord, HostMergeLeaseInput, HostMergeProgressCardInput, HostMergeProgressCardRecord, HostRemovalLeaseInput, HostRemovalLeaseRecord, HostThreadRemovalOutcome, ReviewJobRecord } from "./store-records.ts";
 import type { TaskFileLinkContext } from "./store-records.ts";
 import type { LoopBinding, LoopInput, LoopTask, LoopTaskKey, LoopTaskRoute, LoopTaskRouteEnding, LoopTaskRouteEndingReason, LoopTaskRouteEndingState, LoopThreadCreation, LoopThreadCreationAttempt, LoopWorkspace } from "../loop/types.ts";
@@ -65,6 +67,8 @@ import { bindGoalTaskSession, clearGoalSession, finishGoalTaskProgress, getGoalS
 import { clearProgressCard, listProgressCards, recordProgressCardAttempt, saveProgressCard } from "./store-cards.ts";
 import { getWorkerLedger, getWorkerLedgerForTask, hasUnstoppedWorkerForTask, listWorkerLedger, markWorkerStopped, recordWorker } from "./store-workers.ts";
 import { beginHostMergeAutoCommitMerge, beginHostRemovalStep, bindHostMergeProgressCardMessage, clearHostMergeProgressCard, completeHostMergeLease, getHostMergeLeaseBySourceId, getHostMergeProgressCard, getHostRemovalLeaseBySourceId, listHostMergeLeases, listHostMergeProgressCards, listHostRemovalLeases, markHostMergeAutoCommitDispatched, markHostMergeAutoCommitMergeReady, markHostMergeLeaseUnknown, markHostMergeProcessExited, markHostMergeProgressCardAttempted, markHostMergeProgressCardUnavailable, markHostMergeProgressCardUnknown, markHostRemovalLeaseUnknown, markHostRemovalProcessExited, persistHostMergeOutcome, persistHostMergeResultHash as storeHostMergeResultHash, persistHostRemovalOutcome, recordHostMergeAutoCommitResult, recordHostMergeProcess, recordHostMergeProgressCardAttempt, recordHostRemovalProcess, releaseHostRemovalLease, requestHostMergeStop, reserveHostMergeLease, reserveHostMergeProgressCard, reserveHostRemovalLease, settleHostMergeLease, settleHostRemovalLease, updateHostMergeProgressCard, type HostMergeLeaseCompletion } from "./store-host-merges.ts";
+import { confirmHostRemovalProcessExited, persistHostMergeRunEvidence as storePersistHostMergeRunEvidence } from "./store-host-merges.ts";
+import { bindHostMergeLeaseExecution as bindHostMergeExecution } from "./store-host-merges.ts";
 import { advanceHistoryLedger, clearContextLedger, commitContextInjection, commitHistoryInjection, getContextLedger, getHistoryLedger, prepareContextInjection, prepareHistoryInjection, pruneHistoryLedger } from "./store-ledgers.ts";
 import { acknowledgeTextOutbox, beginTextCreate, bindTextOutbox, commitTextStream, countPendingOutbox, countUnknownOutbox, enqueueOutbox, failTextOutbox, getBotEventCursor, getLatestFinalAssistantText, getOutbox, listPendingOutbox, listPendingOutboxTargets, listTextStream, markOutboxDead, markOutboxFailure, markOutboxSent, setBotEventCursor, updateTextOutbox } from "./store-outbox.ts";
 import { answerClosedQuestion, answerQuestion, answerQuestions, cancelQuestion, cancelQuestions, cancelTaskQuestions, createQuestion, getQuestion, listPendingQuestions, listQuestionsByCard, listTaskQuestions, markQuestionsSettled, pendingQuestionIds, reserveQuestionCardSeq, setQuestionCard, setQuestionsCard, updateQuestionPayloads } from "./store-questions.ts";
@@ -131,6 +135,8 @@ import {
   handoffSessionIngressJob,
   prepareIngressSessionRecovery,
   cancelIngressJobAfterSessionRecovery,
+  recoverUnknownSessionMove,
+  type UnknownSessionMoveRecoveryInput,
 } from "./store-ingress.ts";
 
 export class ChannelStore {
@@ -831,6 +837,10 @@ export class ChannelStore {
     return handoffSessionIngressJob(this.db, id, consumer, persistConsumer, handoff);
   }
 
+  recoverUnknownSessionMove(input: UnknownSessionMoveRecoveryInput): boolean {
+    return recoverUnknownSessionMove(this.db, input);
+  }
+
   handoffIngressJob(
     id: number,
     consumer: IngressConsumer,
@@ -1247,7 +1257,18 @@ export class ChannelStore {
     return hasUnstoppedWorkerForTask(this.db, id);
   }
   reserveHostMergeLease(input: HostMergeLeaseInput): void {
+    if (
+      input.executionBinding !== undefined
+      && input.executionBinding !== null
+      && input.executionBinding.journalPath !== this.getHostMergeRunEvidencePath(input.id)
+    ) throw new Error("Host merge execution journal path is not bound to its lease.");
     reserveHostMergeLease(this.db, input);
+  }
+  bindHostMergeLeaseExecution(id: string, binding: HostMergeExecutionBinding): void {
+    if (binding.journalPath !== this.getHostMergeRunEvidencePath(id)) {
+      throw new Error("Host merge execution journal path is not bound to its lease.");
+    }
+    bindHostMergeExecution(this.db, id, binding);
   }
 
   recordHostMergeAutoCommitResult(
@@ -1285,6 +1306,21 @@ export class ChannelStore {
     markHostMergeLeaseUnknown(this.db, id);
   }
 
+  getHostMergeRunEvidencePath(id: string): string {
+    return resolve(dirname(this.path), "host-merge-results", `${encodeURIComponent(id)}.json`);
+  }
+
+  persistHostMergeRunEvidence(id: string, evidence: HostMergeRunEvidence): boolean {
+    if (evidence.binding.leaseId !== id || evidence.binding.journalPath !== this.getHostMergeRunEvidencePath(id)) {
+      return false;
+    }
+    return storePersistHostMergeRunEvidence(this.db, id, evidence);
+  }
+
+  confirmHostRemovalProcessExited(id: string, expectedIdentity: WorktreeMergeProcessIdentity): boolean {
+    return confirmHostRemovalProcessExited(this.db, id, expectedIdentity);
+  }
+
   completeHostMergeLease(id: string, completion: HostMergeLeaseCompletion): void {
     completeHostMergeLease(this.db, id, completion);
   }
@@ -1299,6 +1335,18 @@ export class ChannelStore {
 
   settleHostMergeLease(id: string, acceptedResultHash?: string): void {
     settleHostMergeLease(this.db, id, acceptedResultHash);
+    const evidencePath = this.getHostMergeRunEvidencePath(id);
+    try {
+      rmSync(evidencePath, { force: true });
+      const prefix = `${basename(evidencePath)}.`;
+      for (const entry of readdirSync(dirname(evidencePath))) {
+        if (entry.startsWith(prefix) && entry.endsWith(".tmp")) {
+          rmSync(join(dirname(evidencePath), entry), { force: true });
+        }
+      }
+    } catch {
+      // The durable outcome is already settled; leftover private journals have no matching lease.
+    }
   }
 
   getHostMergeLeaseBySourceId(botUid: string, target: ChatTarget, sourceId: string): HostMergeLeaseRecord | null {

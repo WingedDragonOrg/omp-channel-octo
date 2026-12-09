@@ -420,24 +420,41 @@ class AgentRuntimeFleetController implements AgentRuntimeFleet {
   }
 }
 
-async function waitForVersionSwitchCreateIntents(
+async function reconcileOfflineCreateIntents(
   store: AgentRuntimeFleetStore,
   targetBuildIdentity: string,
-  connections: Map<string, EnsureAgentRuntimeResult>,
+  botUid: string,
 ): Promise<void> {
-  const deadline = Date.now() + CREATE_INTENT_WAIT_MS;
-  while (true) {
-    const pending = store.createIntentDomains().filter(identity => identity !== targetBuildIdentity);
-    if (pending.length === 0) return;
-    for (const identity of pending) {
-      const result = connections.get(identity);
-      if (!result?.client.connected) {
-        throw new Error(`Agent runtime create intent in ${identity} cannot be observed; version switch was not published`);
-      }
-      await result.client.listWorkers();
+  for (const buildIdentity of store.createIntentDomains().filter(identity => identity !== targetBuildIdentity)) {
+    const domain = store.getDomain(buildIdentity);
+    if (domain === undefined) continue;
+    let snapshots: readonly AgentRuntimeWorkerSnapshot[];
+    try {
+      snapshots = await readAgentRuntimeWorkerSnapshots(domain.ledgerPath, botUid);
+    } catch {
+      continue;
     }
-    if (Date.now() >= deadline) throw new Error("Agent runtime worker creation did not settle; version switch was not published");
-    await Bun.sleep(25);
+    const intents = store.createIntents(buildIdentity);
+    for (const intent of intents) {
+      const matches = snapshots.filter(snapshot =>
+        snapshot.taskId === intent.taskId && snapshot.runId === intent.runId);
+      if (matches.length !== 1) continue;
+      const observed = matches[0]!;
+      if (observed.botUid !== botUid
+        || observed.activeDispatchId !== null
+        || observed.dispatches.length !== 0) continue;
+      let terminal = observed;
+      if (observed.stage === "not-spawned") {
+        if (observed.process !== null) continue;
+      } else {
+        if (observed.process === null) continue;
+        if (observed.stage !== "exited-confirmed") {
+          terminal = { ...observed, stage: "exited-confirmed" };
+        }
+        if (!await confirmsWorkerExit(terminal)) continue;
+      }
+      store.reconcileOfflineCreateIntent(buildIdentity, terminal);
+    }
   }
 }
 function receiptCoversDispatchHistory(
@@ -618,7 +635,7 @@ export async function ensureAgentRuntimeFleet(options: AgentRuntimeFleetOptions)
           await syncDomain(store, LEGACY_BUILD_IDENTITY, options.cliEnv, legacy);
           connections.set(LEGACY_BUILD_IDENTITY, legacy);
         } catch {
-          // Keep imported ownership and the durable domain record; routing remains fail-closed until reconnect succeeds.
+          // Preserve imported exact-session claims; an unreachable legacy runtime does not block publishing the new domain.
         }
       }
     }
@@ -636,7 +653,7 @@ export async function ensureAgentRuntimeFleet(options: AgentRuntimeFleetOptions)
         await syncDomain(store, domain.buildIdentity, options.cliEnv, connected);
         connections.set(domain.buildIdentity, connected);
       } catch {
-        // Persisted but unreachable domains remain unavailable; pending creates still prevent publishing a new current domain.
+        // Unreachable domains keep their durable session claims; only exact terminal ledger evidence settles creates.
       }
     }
     const previousCurrent = store.currentBuildIdentity();
@@ -650,7 +667,7 @@ export async function ensureAgentRuntimeFleet(options: AgentRuntimeFleetOptions)
       });
       await syncDomain(store, buildIdentity, options.cliEnv, current);
       if (switching) {
-        await waitForVersionSwitchCreateIntents(store, buildIdentity, connections);
+        await reconcileOfflineCreateIntents(store, buildIdentity, options.botUid);
         store.publishVersionSwitch(buildIdentity);
       }
       connections.set(buildIdentity, current);

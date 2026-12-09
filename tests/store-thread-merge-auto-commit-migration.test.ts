@@ -134,7 +134,7 @@ test("thread auto-commit migration preserves legacy leases and supports new disp
         "bot-new",
         target,
         "new-auto-commit-command",
-      )).toMatchObject({ autoCommitState: "committing", autoCommitDispatched: false });
+      )).toMatchObject({ autoCommitState: "committing", autoCommitDispatched: false, executionBinding: null });
 
       expect(secondOpen.markHostMergeAutoCommitDispatched("new-auto-commit-lease")).toBe(true);
       secondOpen.recordHostMergeAutoCommitResult("new-auto-commit-lease", {
@@ -157,6 +157,28 @@ test("thread auto-commit migration preserves legacy leases and supports new disp
       });
 
       expect(secondOpen.markHostMergeAutoCommitMergeReady("new-auto-commit-lease")).toBe(true);
+      const executionBinding = {
+        leaseId: "new-auto-commit-lease",
+        botUid: "bot-new",
+        target,
+        sourceId: "new-auto-commit-command",
+        cwd: "/work/new-thread",
+        resourceCwds: ["/work/new-thread"],
+        plan: {
+          target: "main",
+          cwds: ["/work/new-thread"],
+          commonDir: "/work/new-repo/.git",
+          sourceIdentity: { path: "/work/new-thread", device: "1", inode: "2" },
+        },
+        request: { cwd: "/work/new-thread", target: "main" },
+        journalPath: secondOpen.getHostMergeRunEvidencePath("new-auto-commit-lease"),
+      };
+      secondOpen.bindHostMergeLeaseExecution("new-auto-commit-lease", executionBinding);
+      expect(secondOpen.getHostMergeLeaseBySourceId(
+        "bot-new",
+        target,
+        "new-auto-commit-command",
+      )).toMatchObject({ executionBinding });
       expect(secondOpen.beginHostMergeAutoCommitMerge("new-auto-commit-lease")).toBe(true);
       expect(secondOpen.getHostMergeLeaseBySourceId(
         "bot-new",

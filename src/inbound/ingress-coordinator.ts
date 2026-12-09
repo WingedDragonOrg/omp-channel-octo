@@ -298,7 +298,10 @@ export class IngressCoordinator {
       ...unknownJobs.filter(job => job.state === "unknown"),
     ].sort((left, right) => left.id - right.id);
     for (const job of jobs) {
-      if (job.state === "unknown") this.restoreUnknownBarrier(job);
+      const moveDispatchIntent = job.operationCheckpoint?.kind === "command"
+        && job.operationCheckpoint.action === "move"
+        && job.operationCheckpoint.phase === "dispatch-intent";
+      if (job.state === "unknown" || moveDispatchIntent) this.restoreUnknownBarrier(job);
       else this.resumePersisted(job);
     }
   }

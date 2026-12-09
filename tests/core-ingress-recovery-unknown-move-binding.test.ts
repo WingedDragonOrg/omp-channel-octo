@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir, rename, rm } from "node:fs/promises";
+import { copyFile, mkdir, rename, rm } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { InboundMessage } from "../src/contracts.ts";
 import { recvIngressSourceId, type IngressJobRecord } from "../src/inbound/ingress-types.ts";
@@ -139,6 +139,27 @@ function failNextRefreshState(workers: FakeWorkerFactory): void {
     });
   };
 }
+
+/** Fail before the fixture worker performs the native command, so recovery has no moved target to adopt. */
+function failNextMovePrompt(workers: FakeWorkerFactory): void {
+  const createWorker = workers.create.bind(workers);
+  let intercepted = false;
+  workers.create = async options => {
+    const worker = await createWorker(options);
+    if (intercepted) return worker;
+    intercepted = true;
+    return new Proxy(worker, {
+      get(target, property) {
+        if (property === "prompt") {
+          return async () => {
+            throw new Error("fixture native /move prompt failed before execution");
+          };
+        }
+        return Reflect.get(target, property, target);
+      },
+    });
+  };
+}
 async function createUnknownMoveWithNativeMigration(
   harness: CoreHarness,
   store: ChannelStore,
@@ -204,7 +225,7 @@ async function createUnknownMoveWithNativeMigration(
   return { message, job, ledgerId, migrationFile };
 }
 
-test("ordinary preparation and /status preserve an unknown /move binding until explicit /new after restart", async () => {
+test("a lost /move receipt is recovered from the same exact session after restart", async () => {
   const workers = new FakeWorkerFactory();
   const first = await createCoreHarness({ workers });
   const target: Target = { channelType: 1, channelId: "dm-unknown-move-native-binding" };
@@ -221,7 +242,6 @@ test("ordinary preparation and /status preserve an unknown /move binding until e
     if (store === undefined) throw new Error("initial store is unavailable");
     const original = await bindInitialSession(first, store, target, sourceCwd);
     const creationsBeforeMove = workers.creations.length;
-
     const {
       message: moveMessage,
       job: unknownMove,
@@ -248,116 +268,272 @@ test("ordinary preparation and /status preserve an unknown /move binding until e
     restartedStore = await openChannelStore(restarted.stateDir);
     const recoveredStore = restartedStore;
     if (recoveredStore === undefined) throw new Error("restarted store is unavailable");
-    expect(ingressJob(recoveredStore, restarted, moveMessage)).toMatchObject({ state: "unknown" });
-    expect(recoveredStore.getWorkerLedger(restarted.bot.uid, moveLedgerId)).toMatchObject({ state: "stopped" });
-    expect(recoveredStore.getBinding(restarted.bot.uid, target)).toMatchObject(original);
-
-    const ordinaryMessage = inbound({
-      ...target,
-      messageId: "unknown-move-binding-ordinary-before-new",
-      text: "ordinary input remains blocked until explicit session recovery",
-    });
-    await awaitBounded(restarted.service.receive(ordinaryMessage).ackReady, "pre-recovery ordinary admission");
-    await waitUntil(() => {
-      const job = ingressJob(recoveredStore, restarted!, ordinaryMessage);
-      return job !== null && job.ackReady && job.preparedText?.includes(ordinaryMessage.text) === true;
-    }, "pre-recovery ordinary input preparation");
-    const preparedOrdinary = ingressJob(recoveredStore, restarted, ordinaryMessage);
-    if (preparedOrdinary === null) throw new Error("prepared ordinary ingress was not persisted");
-    expect(preparedOrdinary).toMatchObject({ state: "accepted", ackReady: true });
-    expect(preparedOrdinary.routeSnapshot?.barrierJobId).toBe(unknownMove.id);
-    expect(workers.prompts.some(prompt => prompt.text.includes(ordinaryMessage.text))).toBe(false);
-    expect(recoveredStore.getBinding(restarted.bot.uid, target)).toMatchObject(original);
-
-    const statusMessage = inbound({
-      ...target,
-      messageId: "unknown-move-binding-status-before-new",
-      text: "/status",
-    });
-    const statusOutputStart = transport.sent.length;
-    await awaitBounded(restarted.service.receive(statusMessage).ackReady, "post-restart /status admission");
-    const oldStatus = await waitForSentText(
-      restarted,
-      target,
-      statusOutputStart,
-      text => text.includes("session=") && text.includes("cwd="),
-      "post-restart /status response",
-    );
-    expect(oldStatus).toContain(`session=${original.sessionId}`);
-    expect(oldStatus).toContain(`cwd=${sourceCwd}`);
-    expect(oldStatus).not.toContain(`cwd=${moveCwd}`);
-    expect(recoveredStore.getBinding(restarted.bot.uid, target)).toMatchObject(original);
-    expect(workers.creations).toHaveLength(creationsBeforeMove + 1);
-
-    const recoveryMessage = inbound({
-      ...target,
-      messageId: "unknown-move-binding-explicit-new",
-      text: `/new ${moveCwd}`,
-    });
-    const recoveryOutputStart = transport.sent.length;
-    await awaitBounded(restarted.service.receive(recoveryMessage).ackReady, "explicit recovery /new admission");
-    const recoveryReceipt = await waitForSentText(
-      restarted,
-      target,
-      recoveryOutputStart,
-      text => text.includes("已创建会话"),
-      "explicit recovery /new receipt",
-    );
     await waitUntil(() => {
       const binding = recoveredStore.getBinding(restarted!.bot.uid, target);
-      return binding !== null
-        && binding.sessionId !== original.sessionId
-        && binding.sessionFile !== original.sessionFile
-        && binding.cwd === moveCwd;
-    }, "independent recovery /new binding");
+      const job = ingressJob(recoveredStore, restarted!, moveMessage);
+      return binding?.sessionId === original.sessionId
+        && binding.cwd === moveCwd
+        && binding.sessionFile === migrationFile
+        && job?.state === "handed-off";
+    }, "same-session /move recovery after restart");
+    expect(recoveredStore.getWorkerLedger(restarted.bot.uid, moveLedgerId)).toMatchObject({ state: "stopped" });
+    expect(ingressJob(recoveredStore, restarted, moveMessage)).toMatchObject({
+      state: "handed-off",
+      consumerKind: "operation",
+      consumerId: `session-command:${unknownMove.id}`,
+      operationCheckpoint: {
+        kind: "session-handoff-outcome",
+        action: "move",
+        binding: {
+          sessionId: original.sessionId,
+          cwd: moveCwd,
+          sessionFile: migrationFile,
+        },
+      },
+    });
     const recoveredBinding = recoveredStore.getBinding(restarted.bot.uid, target);
-    if (recoveredBinding === null || recoveredBinding.sessionId === null || recoveredBinding.sessionFile === null) {
-      throw new Error("explicit recovery /new did not publish a complete binding");
-    }
-    expect(recoveryReceipt).toContain(recoveredBinding.sessionId);
-    expect(recoveryReceipt).toContain(`cwd=${moveCwd}`);
-    expect(recoveryReceipt).not.toContain("当前会话绑定已变化");
-    const notExecuted = await waitForSentText(
+    if (recoveredBinding === null) throw new Error("recovered /move binding is unavailable");
+    expect(recoveredBinding).toMatchObject({
+      sessionId: original.sessionId,
+      cwd: moveCwd,
+      sessionFile: migrationFile,
+    });
+    const recoveryOutput = await waitForSentText(
       restarted,
       target,
-      recoveryOutputStart,
-      text => text.includes(ordinaryMessage.messageId) && /未执行|未派发/u.test(text),
-      "not-executed notice for the pre-recovery ordinary input",
+      0,
+      text => text.includes("已迁移会话") && text.includes(original.sessionId),
+      "recovered /move receipt",
     );
-    expect(notExecuted).toContain("忽略");
-    expect(notExecuted).toMatch(/重新发送|重发/u);
-    expect(workers.prompts.some(prompt => prompt.text.includes(ordinaryMessage.text))).toBe(false);
-    expect(ingressJob(recoveredStore, restarted, recoveryMessage)).toMatchObject({ state: "handed-off" });
-    expect(ingressJob(recoveredStore, restarted, moveMessage)).toMatchObject({ state: "unknown" });
-    expect(workers.creations).toHaveLength(creationsBeforeMove + 2);
+    expect(recoveryOutput).toContain(`cwd=${moveCwd}`);
+    expect(workers.creations).toHaveLength(creationsBeforeMove + 1);
     expect(workers.prompts.filter(prompt => prompt.text === `/move ${moveCwd}`)).toHaveLength(1);
-
-    const recoveredWorker = workers.workers.at(-1);
-    expect(recoveredWorker).toMatchObject({
-      sessionId: recoveredBinding.sessionId,
-      sessionFile: recoveredBinding.sessionFile,
-    });
-    expect(recoveredWorker?.sessionFile).not.toBe(migrationFile);
     expect(await loadValidatedSessionState(migrationFile, original.sessionId)).toMatchObject({
       state: { sessionId: original.sessionId, cwd: moveCwd },
     });
 
-    const finalStatusMessage = inbound({
+    const statusMessage = inbound({
       ...target,
-      messageId: "unknown-move-binding-status-after-new",
+      messageId: "unknown-move-binding-status-after-recovery",
       text: "/status",
     });
-    const finalStatusStart = transport.sent.length;
-    await awaitBounded(restarted.service.receive(finalStatusMessage).ackReady, "recovered /status admission");
-    const newStatus = await waitForSentText(
+    const statusOutputStart = transport.sent.length;
+    await awaitBounded(restarted.service.receive(statusMessage).ackReady, "recovered /status admission");
+    const status = await waitForSentText(
       restarted,
       target,
-      finalStatusStart,
-      text => text.includes(`session=${recoveredBinding.sessionId}`),
+      statusOutputStart,
+      text => text.includes(`session=${original.sessionId}`),
       "recovered /status response",
     );
-    expect(newStatus).toContain(`cwd=${moveCwd}`);
+    expect(status).toContain(`cwd=${moveCwd}`);
     expect(recoveredStore.getBinding(restarted.bot.uid, target)).toMatchObject(recoveredBinding);
+  } finally {
+    firstStore?.close();
+    restartedStore?.close();
+    if (!firstStopped) await closeCoreHarness(first).catch(() => {});
+    if (restarted !== undefined) {
+      await closeCoreHarness(restarted);
+    } else if (firstStopped) {
+      await rm(first.root, { recursive: true, force: true });
+    }
+  }
+}, 20_000);
+
+test("an unconfirmed /move keeps its old binding and does not block an unrelated chat after restart", async () => {
+  const workers = new FakeWorkerFactory();
+  const first = await createCoreHarness({ workers });
+  const target: Target = { channelType: 1, channelId: "dm-unconfirmed-move" };
+  const unrelated: Target = { channelType: 1, channelId: "dm-independent-after-move" };
+  const sourceCwd = join(first.root, "unconfirmed-move-source");
+  const moveCwd = join(first.root, "unconfirmed-move-target");
+  const unrelatedCwd = join(first.root, "independent-after-move");
+  await Promise.all([sourceCwd, moveCwd, unrelatedCwd].map(path => mkdir(path, { recursive: true })));
+
+  let firstStore: ChannelStore | undefined = await openChannelStore(first.stateDir);
+  let firstStopped = false;
+  let restarted: CoreHarness | undefined;
+  let restartedStore: ChannelStore | undefined;
+  try {
+    const store = firstStore;
+    if (store === undefined) throw new Error("initial store is unavailable");
+    const original = await bindInitialSession(first, store, target, sourceCwd);
+    const creationsBeforeMove = workers.creations.length;
+    failNextMovePrompt(workers);
+    const moveMessage = inbound({
+      ...target,
+      messageId: "unconfirmed-move-before-execution",
+      text: `/move ${moveCwd}`,
+    });
+    await awaitBounded(first.service.receive(moveMessage).ackReady, "unconfirmed /move admission");
+    await waitUntil(() => ingressJob(store, first, moveMessage)?.state === "unknown", "unconfirmed /move state");
+    expect(store.getBinding(first.bot.uid, target)).toMatchObject(original);
+    expect(workers.creations).toHaveLength(creationsBeforeMove + 1);
+
+    firstStore.close();
+    firstStore = undefined;
+    await closeCoreHarness(first, { remove: false });
+    firstStopped = true;
+
+    const transport = new FakeTransport({ bot: first.bot });
+    restarted = await createCoreHarness({ root: first.root, bot: first.bot, transport, workers });
+    restartedStore = await openChannelStore(restarted.stateDir);
+    const recoveredStore = restartedStore;
+    if (recoveredStore === undefined) throw new Error("restarted store is unavailable");
+    expect(ingressJob(recoveredStore, restarted, moveMessage)).toMatchObject({ state: "unknown" });
+    expect(recoveredStore.getBinding(restarted.bot.uid, target)).toMatchObject(original);
+    expect(workers.creations).toHaveLength(creationsBeforeMove + 1);
+
+    const independentMessage = inbound({
+      ...unrelated,
+      messageId: "unrelated-chat-after-unknown-move",
+      text: `/new ${unrelatedCwd}`,
+    });
+    const outputStart = transport.sent.length;
+    await awaitBounded(restarted.service.receive(independentMessage).ackReady, "unrelated chat admission");
+    const receipt = await waitForSentText(
+      restarted,
+      unrelated,
+      outputStart,
+      text => text.includes("已创建会话"),
+      "unrelated chat /new receipt",
+    );
+    const independentBinding = recoveredStore.getBinding(restarted.bot.uid, unrelated);
+    if (independentBinding === null || independentBinding.sessionFile === null) {
+      throw new Error("unrelated chat did not create its own session");
+    }
+    expect(receipt).toContain(independentBinding.sessionId);
+    expect(independentBinding).toMatchObject({ cwd: unrelatedCwd });
+    expect(workers.creations).toHaveLength(creationsBeforeMove + 2);
+  } finally {
+    firstStore?.close();
+    restartedStore?.close();
+    if (!firstStopped) await closeCoreHarness(first).catch(() => {});
+    if (restarted !== undefined) {
+      await closeCoreHarness(restarted);
+    } else if (firstStopped) {
+      await rm(first.root, { recursive: true, force: true });
+    }
+  }
+}, 20_000);
+
+test("a pre-dispatch /move rejection keeps the original session available to the next message", async () => {
+  const workers = new FakeWorkerFactory();
+  const harness = await createCoreHarness({ workers });
+  const target: Target = { channelType: 1, channelId: "dm-pre-dispatch-move" };
+  const sourceCwd = join(harness.root, "pre-dispatch-move-source");
+  const missingCwd = join(harness.root, "pre-dispatch-move-missing-target");
+  await mkdir(sourceCwd, { recursive: true });
+  let store: ChannelStore | undefined = await openChannelStore(harness.stateDir);
+  try {
+    const original = await bindInitialSession(harness, store, target, sourceCwd);
+    const creationsBeforeMove = workers.creations.length;
+    const moveMessage = inbound({
+      ...target,
+      messageId: "pre-dispatch-move-invalid-target",
+      text: `/move ${missingCwd}`,
+    });
+    const moveOutputStart = harness.transport.sent.length;
+    await awaitBounded(harness.service.receive(moveMessage).ackReady, "pre-dispatch /move admission");
+    const moveReceipt = await waitForSentText(
+      harness,
+      target,
+      moveOutputStart,
+      text => text.includes("目录无效"),
+      "pre-dispatch /move rejection",
+    );
+    expect(moveReceipt).toContain("目录无效");
+    expect(store.getBinding(harness.bot.uid, target)).toMatchObject(original);
+    expect(workers.creations).toHaveLength(creationsBeforeMove);
+
+    const nextMessage = inbound({
+      ...target,
+      messageId: "pre-dispatch-move-next-message",
+      text: "继续",
+    });
+    await awaitBounded(harness.service.receive(nextMessage).ackReady, "message after pre-dispatch /move rejection");
+    await waitUntil(
+      () => workers.prompts.some(prompt => prompt.text === "继续"),
+      "next message on the preserved session",
+    );
+    const resumedPrompt = workers.prompts.filter(prompt => prompt.text === "继续").at(-1);
+    expect(resumedPrompt).toMatchObject({
+      text: "继续",
+      sessionId: original.sessionId,
+      cwd: sourceCwd,
+    });
+    expect(workers.creations.at(-1)).toMatchObject({
+      cwd: sourceCwd,
+      sessionFile: original.sessionFile,
+    });
+  } finally {
+    store?.close();
+    await closeCoreHarness(harness);
+  }
+}, 20_000);
+
+test("ambiguous copies of a moved session never recover an unknown /move binding", async () => {
+  const workers = new FakeWorkerFactory();
+  const first = await createCoreHarness({ workers });
+  const target: Target = { channelType: 1, channelId: "dm-ambiguous-move" };
+  const sourceCwd = join(first.root, "ambiguous-move-source");
+  const moveCwd = join(first.root, "ambiguous-move-target");
+  await Promise.all([sourceCwd, moveCwd].map(path => mkdir(path, { recursive: true })));
+
+  let firstStore: ChannelStore | undefined = await openChannelStore(first.stateDir);
+  let firstStopped = false;
+  let restarted: CoreHarness | undefined;
+  let restartedStore: ChannelStore | undefined;
+  try {
+    const store = firstStore;
+    if (store === undefined) throw new Error("initial store is unavailable");
+    const original = await bindInitialSession(first, store, target, sourceCwd);
+    const creationsBeforeMove = workers.creations.length;
+    const { message, migrationFile } = await createUnknownMoveWithNativeMigration(
+      first,
+      store,
+      target,
+      original,
+      moveCwd,
+      "ambiguous-move-copies",
+    );
+    const flatSessionRoot = join(first.stateDir, "sessions");
+    await mkdir(flatSessionRoot, { recursive: true });
+    await copyFile(migrationFile, join(flatSessionRoot, basename(original.sessionFile)));
+
+    firstStore.close();
+    firstStore = undefined;
+    await closeCoreHarness(first, { remove: false });
+    firstStopped = true;
+
+    const transport = new FakeTransport({ bot: first.bot });
+    restarted = await createCoreHarness({ root: first.root, bot: first.bot, transport, workers });
+    restartedStore = await openChannelStore(restarted.stateDir);
+    const recoveredStore = restartedStore;
+    if (recoveredStore === undefined) throw new Error("restarted store is unavailable");
+    expect(ingressJob(recoveredStore, restarted, message)).toMatchObject({ state: "unknown" });
+    expect(recoveredStore.getBinding(restarted.bot.uid, target)).toMatchObject(original);
+    expect(workers.creations).toHaveLength(creationsBeforeMove + 1);
+    expect(workers.prompts.filter(prompt => prompt.text === `/move ${moveCwd}`)).toHaveLength(1);
+
+    const status = inbound({
+      ...target,
+      messageId: "ambiguous-move-status",
+      text: "/status",
+    });
+    const outputStart = transport.sent.length;
+    await awaitBounded(restarted.service.receive(status).ackReady, "ambiguous /status admission");
+    const statusText = await waitForSentText(
+      restarted,
+      target,
+      outputStart,
+      text => text.includes("session=") && text.includes("cwd="),
+      "ambiguous /status receipt",
+    );
+    expect(statusText).toContain(`session=${original.sessionId}`);
+    expect(statusText).toContain(`cwd=${sourceCwd}`);
+    expect(statusText).not.toContain(`cwd=${moveCwd}`);
+    expect(recoveredStore.getBinding(restarted.bot.uid, target)).toMatchObject(original);
   } finally {
     firstStore?.close();
     restartedStore?.close();

@@ -639,6 +639,20 @@ export class SessionLifecycle {
     }
   }
 
+  /** Find the exact moved session without replaying `/move`; ambiguous or non-target matches stay unknown. */
+  async findConfirmedMovedSession(
+    previous: BindingRecord,
+    targetCwd: string,
+  ): Promise<ProjectSessionBinding | undefined> {
+    const roots = [
+      ...await this.sessionRootsFor(previous.cwd),
+      ...await this.sessionRootsFor(targetCwd),
+    ];
+    const moved = await findMovedSession(previous, { roots });
+    if (moved === undefined || moved.sessionId !== previous.sessionId || moved.cwd !== targetCwd) return undefined;
+    return moved;
+  }
+
   /**
    * Move an existing thread binding into a newly created shared entry without publishing it. The
    * caller owns the durable workspace operation and session lease; this method only returns after

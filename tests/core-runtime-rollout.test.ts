@@ -17,7 +17,7 @@ import {
     type EnsureAgentRuntimeResult,
 } from "../src/runtime/agent-runtime.ts";
 import type { AgentRuntimeWorkerSnapshot } from "../src/runtime/agent-runtime-protocol.ts";
-import { queryProcess, queryProcessGroup } from "../src/omp/process.ts";
+import { queryProcess, queryProcessGroup, queryProcessState } from "../src/omp/process.ts";
 import { openChannelStore, type ChannelStore } from "../src/store/index.ts";
 import type { TaskRecord } from "../src/store/store-records.ts";
 import {
@@ -79,6 +79,27 @@ async function assertProcessIdentityGone(target: ProcessCleanupTarget): Promise<
         || (members !== undefined && !members.some(member => member.identity === target.identity)));
   }, `${target.label} process identity to exit`);
 }
+
+test("process state distinguishes a real exited child from a failed ps query", async () => {
+  const child = Bun.spawn(["/bin/sleep", "30"], {
+    stdin: "ignore",
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  const pid = child.pid;
+  try {
+    expect((await queryProcessState(pid)).kind).toBe("present");
+    child.kill("SIGTERM");
+    await child.exited;
+    expect(await queryProcessState(pid)).toEqual({ kind: "absent" });
+    if (process.platform === "darwin") {
+      expect(await queryProcessState(99_999_999)).toEqual({ kind: "unknown" });
+    }
+  } finally {
+    if (child.exitCode === null) child.kill("SIGKILL");
+    await child.exited;
+  }
+});
 
 test("runtime rollout keeps old runs attached, serializes sessions, drains retired domains, and survives restart", async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "oco-runtime-rollout-")));

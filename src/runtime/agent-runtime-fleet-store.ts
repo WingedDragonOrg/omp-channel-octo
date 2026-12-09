@@ -127,6 +127,11 @@ export interface AgentRuntimeDomainRegistration {
   readonly legacy: boolean;
 }
 
+export interface AgentRuntimeCreateIntentRecord {
+  readonly buildIdentity: string;
+  readonly taskId: string;
+  readonly runId: string;
+}
 export interface AgentRuntimeDomainSwitch {
   readonly previousCurrent: string | undefined;
   readonly draining: readonly string[];
@@ -584,9 +589,14 @@ export class AgentRuntimeFleetStore {
       ).get(buildIdentity);
       if (!target || target.status === "released") throw new Error("Agent runtime target domain cannot become current");
       if (this.hasCreateIntents(undefined, buildIdentity)) throw new Error("Agent runtime target domain has an unsettled create request");
-      if (this.#db.query("SELECT 1 FROM fleet_create_intents WHERE build_identity <> ? LIMIT 1").get(buildIdentity)) {
-        throw new Error("Agent runtime version switch has an unsettled create request");
-      }
+      const orphanedCreate = this.#db.query(`
+        SELECT 1 FROM fleet_create_intents i
+        LEFT JOIN fleet_runs r
+          ON r.build_identity = i.build_identity AND r.task_id = i.task_id AND r.run_id = i.run_id
+        WHERE i.build_identity <> ? AND (r.run_id IS NULL OR r.settled = 1)
+        LIMIT 1
+      `).get(buildIdentity);
+      if (orphanedCreate) throw new Error("Agent runtime version switch has an unowned create request");
       this.#db.query(`
         UPDATE fleet_domains SET status = 'retired'
         WHERE build_identity <> ? AND status IN ('current', 'draining')
@@ -872,6 +882,98 @@ export class AgentRuntimeFleetStore {
     this.#db.query(`
       DELETE FROM fleet_create_intents WHERE build_identity = ? AND task_id = ? AND run_id = ?
     `).run(buildIdentity, taskId, runId);
+  }
+
+  createIntents(buildIdentity?: string): readonly AgentRuntimeCreateIntentRecord[] {
+    this.#assertOpen();
+    const rows = buildIdentity === undefined
+      ? this.#db.query<AgentRuntimeCreateIntentRecord, SQLQueryBindings[]>(`
+          SELECT build_identity AS buildIdentity, task_id AS taskId, run_id AS runId
+          FROM fleet_create_intents ORDER BY build_identity, task_id, run_id
+        `).all()
+      : this.#db.query<AgentRuntimeCreateIntentRecord, SQLQueryBindings[]>(`
+          SELECT build_identity AS buildIdentity, task_id AS taskId, run_id AS runId
+          FROM fleet_create_intents WHERE build_identity = ? ORDER BY task_id, run_id
+        `).all(buildIdentity);
+    return rows;
+  }
+
+  /** Finish an offline create only after its exact no-dispatch worker identity is terminal. */
+  reconcileOfflineCreateIntent(
+    buildIdentity: string,
+    snapshot: AgentRuntimeWorkerSnapshot,
+  ): boolean {
+    this.#assertOpen();
+    if (
+      !buildIdentity
+      || !snapshot
+      || snapshot.taskId.length === 0
+      || snapshot.runId.length === 0
+      || !snapshot.runtimeId
+      || snapshot.activeDispatchId !== null
+      || snapshot.dispatches.length !== 0
+      || (snapshot.stage === "not-spawned" && snapshot.process !== null)
+      || (snapshot.stage === "exited-confirmed" && snapshot.process === null)
+      || (snapshot.stage !== "not-spawned" && snapshot.stage !== "exited-confirmed")
+    ) return false;
+    return transaction(this.#db, () => {
+      const intent = this.#db.query("SELECT 1 FROM fleet_create_intents WHERE build_identity = ? AND task_id = ? AND run_id = ?")
+        .get(buildIdentity, snapshot.taskId, snapshot.runId);
+      const run = this.#db.query<{ runtime_id: string; settled: number }, SQLQueryBindings[]>(`
+        SELECT runtime_id, settled FROM fleet_runs
+        WHERE build_identity = ? AND task_id = ? AND run_id = ?
+      `).get(buildIdentity, snapshot.taskId, snapshot.runId);
+      const existingAlias = this.#db.query<{ build_identity: string }, SQLQueryBindings[]>(
+        "SELECT build_identity FROM fleet_runtime_aliases WHERE runtime_id = ?",
+      ).get(snapshot.runtimeId);
+      if (
+        !intent
+        || !run
+        || run.settled !== 0
+        || run.runtime_id !== snapshot.runtimeId
+        || (existingAlias != null && existingAlias.build_identity !== buildIdentity)
+      ) return false;
+      const observedKeys = new Set(snapshot.sessionId || snapshot.sessionFile
+        ? runtimeSessionKeys({
+            ...(snapshot.sessionId ? { sessionId: snapshot.sessionId } : {}),
+            ...(snapshot.sessionFile ? { sessionFile: snapshot.sessionFile } : {}),
+          })
+        : []);
+      const expectedKeys = this.#db.query<{ session_key: string }, SQLQueryBindings[]>(`
+        SELECT session_key FROM fleet_run_sessions
+        WHERE build_identity = ? AND task_id = ? AND run_id = ?
+      `).all(buildIdentity, snapshot.taskId, snapshot.runId);
+      if (expectedKeys.some(({ session_key }) => !observedKeys.has(session_key))) return false;
+      this.#cleanupSettledClaims([...observedKeys]);
+      for (const key of observedKeys) {
+        const owner = this.#db.query<{ build_identity: string; task_id: string; run_id: string }, SQLQueryBindings[]>(`
+          SELECT build_identity, task_id, run_id FROM fleet_session_claims WHERE session_key = ?
+        `).get(key);
+        if (owner && (
+          owner.build_identity !== buildIdentity
+          || owner.task_id !== snapshot.taskId
+          || owner.run_id !== snapshot.runId
+        )) return false;
+      }
+      this.#recordRuntimeAlias(snapshot.runtimeId, buildIdentity);
+      for (const key of observedKeys) {
+        this.#db.query(`
+          INSERT INTO fleet_session_claims(session_key, build_identity, task_id, run_id)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(session_key) DO NOTHING
+        `).run(key, buildIdentity, snapshot.taskId, snapshot.runId);
+        this.#addRunSession(buildIdentity, snapshot.taskId, snapshot.runId, key);
+      }
+      this.#db.query(`
+        UPDATE fleet_runs SET stage = ?, settled = 1, updated_at = ?
+        WHERE build_identity = ? AND task_id = ? AND run_id = ? AND settled = 0
+      `).run(snapshot.stage, Date.now(), buildIdentity, snapshot.taskId, snapshot.runId);
+      this.#db.query(`
+        DELETE FROM fleet_create_intents WHERE build_identity = ? AND task_id = ? AND run_id = ?
+      `).run(buildIdentity, snapshot.taskId, snapshot.runId);
+      this.#releaseRunClaims(buildIdentity, snapshot.taskId, snapshot.runId);
+      return true;
+    });
   }
 
   addWorkerSessionKeys(input: AgentRuntimeSessionClaimInput, buildIdentity: string): void {

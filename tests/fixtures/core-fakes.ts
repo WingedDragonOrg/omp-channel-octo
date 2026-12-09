@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { appendFile, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import type { AgentRuntimeFleet } from "../../src/runtime/agent-runtime-fleet.ts";
@@ -1803,12 +1803,22 @@ export class FakeWorktrees implements WorktreePort {
   async planMerge(request: WorktreeMergeRequest): Promise<WorktreeMergePlan> {
     if (this.mergePlanFailure) throw this.mergePlanFailure;
     const sourcePath = await realpath(request.cwd);
+    const sourceStat = await lstat(sourcePath);
     const cwds = [sourcePath];
     if (this.mergeTargetPath !== undefined) {
       const targetPath = await realpath(this.mergeTargetPath);
       if (!cwds.includes(targetPath)) cwds.push(targetPath);
     }
-    return { target: request.target ?? this.mergeDefaultTarget, cwds };
+    return {
+      target: request.target ?? this.mergeDefaultTarget,
+      cwds,
+      commonDir: request.repo ?? sourcePath,
+      sourceIdentity: {
+        path: sourcePath,
+        device: String(sourceStat.dev),
+        inode: String(sourceStat.ino),
+      },
+    };
   }
 
   async merge(request: WorktreeMergeRequest): Promise<WorktreeMergeSummary> {

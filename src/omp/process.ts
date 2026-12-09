@@ -26,6 +26,11 @@ export type ProcessSnapshot = {
 	pgid: number;
 };
 
+export type ProcessQueryResult =
+	| { readonly kind: "present"; readonly snapshot: ProcessSnapshot }
+	| { readonly kind: "absent" }
+	| { readonly kind: "unknown" };
+
 export type ProcessGroupMember = {
 	pid: number;
 	identity: string;
@@ -40,22 +45,23 @@ export function isSafeGroupId(pgid: number): boolean {
 	return Number.isSafeInteger(pgid) && pgid >= SAFE_MIN_PID && pgid !== process.pid;
 }
 
-async function queryPs(args: string[]): Promise<{ output: string; exitCode: number } | undefined> {
+async function queryPs(args: string[]): Promise<{ output: string; stderr: string; exitCode: number } | undefined> {
 	if (process.platform === "win32") return undefined;
 	let child: RpcChild;
 	try {
 		child = Bun.spawn(["/bin/ps", ...args], {
 			stdin: "ignore",
 			stdout: "pipe",
-			stderr: "ignore",
+			stderr: "pipe",
 		}) as unknown as RpcChild;
 	} catch {
 		return undefined;
 	}
 	const query = Promise.all([
 		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
 		child.exited.catch(() => -1),
-	]).then(([output, exitCode]) => ({ output, exitCode }), () => undefined);
+	]).then(([output, stderr, exitCode]) => ({ output, stderr, exitCode }), () => undefined);
 	const { promise: timedOut, resolve: resolveTimedOut } = Promise.withResolvers<undefined>();
 	const timer = setTimeout(() => resolveTimedOut(undefined), PROCESS_QUERY_TIMEOUT_MS);
 	const result = await Promise.race([query, timedOut]);
@@ -69,27 +75,39 @@ async function queryPs(args: string[]): Promise<{ output: string; exitCode: numb
 		await waitForExit(child, 100);
 		return undefined;
 	}
-	return result.exitCode === 0 ? result : undefined;
+	return result;
+}
+
+export async function queryProcessState(pid: number): Promise<ProcessQueryResult> {
+	if (!Number.isSafeInteger(pid) || pid < SAFE_MIN_PID) return { kind: "unknown" };
+	const result = await queryPs(["-p", String(pid), "-o", "lstart=", "-o", "pgid="]);
+	if (!result || result.stderr.trim().length > 0) return { kind: "unknown" };
+	const output = result.output.trim();
+	if (output.length === 0) {
+		return result.exitCode === 0 || result.exitCode === 1
+			? { kind: "absent" }
+			: { kind: "unknown" };
+	}
+	if (result.exitCode !== 0) return { kind: "unknown" };
+	const match = output.match(/^(.*?)\s+(\d+)$/s);
+	if (!match) return { kind: "unknown" };
+	const startTime = match[1];
+	const pgidText = match[2];
+	if (startTime === undefined || pgidText === undefined) return { kind: "unknown" };
+	const pgid = Number(pgidText);
+	if (!Number.isSafeInteger(pgid) || pgid < SAFE_MIN_PID) return { kind: "unknown" };
+	return { kind: "present", snapshot: { identity: `pid=${pid};start=${startTime.trim()}`, pgid } };
 }
 
 export async function queryProcess(pid: number): Promise<ProcessSnapshot | undefined> {
-	if (!Number.isSafeInteger(pid) || pid < SAFE_MIN_PID) return undefined;
-	const result = await queryPs(["-p", String(pid), "-o", "lstart=", "-o", "pgid="]);
-	if (!result) return undefined;
-	const match = result.output.trim().match(/^(.*?)\s+(\d+)$/s);
-	if (!match) return undefined;
-	const startTime = match[1];
-	const pgidText = match[2];
-	if (startTime === undefined || pgidText === undefined) return undefined;
-	const pgid = Number(pgidText);
-	if (!Number.isSafeInteger(pgid) || pgid < SAFE_MIN_PID) return undefined;
-	return { identity: `pid=${pid};start=${startTime.trim()}`, pgid };
+	const result = await queryProcessState(pid);
+	return result.kind === "present" ? result.snapshot : undefined;
 }
 
 export async function queryProcessGroup(pgid: number): Promise<readonly ProcessGroupMember[] | undefined> {
 	if (!isSafeGroupId(pgid)) return undefined;
 	const result = await queryPs(["-Ax", "-o", "pid=", "-o", "lstart=", "-o", "pgid="]);
-	if (!result) return undefined;
+	if (!result || result.exitCode !== 0 || result.stderr.trim().length > 0) return undefined;
 	const members: ProcessGroupMember[] = [];
 	for (const line of result.output.split(/\r?\n/)) {
 		const match = line.trim().match(/^(\d+)\s+(.+?)\s+(\d+)$/);
