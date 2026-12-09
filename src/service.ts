@@ -54,6 +54,9 @@ import { realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { queryProcessGroup, queryProcessState } from "./omp/process.ts";
+import { recoverExitedThreadRemoval } from "./threads/thread-removal-recovery.ts";
+import { readHostMergeRunEvidence, verifiedHostMergeRunOutcome } from "./workspace/worktrunk-merge-evidence.ts";
 import {
   ATTACHMENT_MAX_AGE_MS,
   sweepAttachments,
@@ -97,6 +100,7 @@ import type {
   WorkerGoal,
   WorkerGoalResult,
   WorkerGoalRun,
+  HostMergeExecutionBinding,
   WorktreeMergeLifecycle,
   WorktreeMergeOutcome,
   WorktreeMergePlan,
@@ -122,7 +126,6 @@ import type {
   TaskRecord,
   TaskSettlementReceiptRecord,
   HotTaskRecovery,
-  WorkerLedgerRecord,
   TaskStopIntent,
   ThreadListenRecord,
   ThreadMergeEventRecord,
@@ -1339,7 +1342,46 @@ class CoreService implements ChannelService {
       const successfulHostMergeRecoveries: HostMergeLeaseRecord[] = [];
       const failedHostMergeRecoveries: HostMergeLeaseRecord[] = [];
       const recoveredAutoCommitWorkerIds = new Set<string>();
-      for (const lease of this.store.listHostMergeLeases(identity.uid)) {
+      for (const initialLease of this.store.listHostMergeLeases(identity.uid)) {
+        let lease = initialLease;
+        if (lease.outcome === null && lease.executionBinding !== null) {
+          try {
+            const evidencePath = this.store.getHostMergeRunEvidencePath(lease.id);
+            const evidence = await readHostMergeRunEvidence(evidencePath);
+            const processIdentity = this.hostMergeProcessIdentity(lease);
+            if (
+              evidence !== null
+              && processIdentity !== undefined
+              && lease.phase !== "starting"
+              && JSON.stringify(evidence.binding) === JSON.stringify(lease.executionBinding)
+              && evidence.binding.leaseId === lease.id
+              && evidence.binding.botUid === identity.uid
+              && evidence.binding.journalPath === evidencePath
+              && evidence.process.pid === processIdentity.pid
+              && evidence.process.pgid === processIdentity.pgid
+              && evidence.process.identity === processIdentity.identity
+              && evidence.process.cwd === processIdentity.cwd
+              && evidence.result.processGroupExited
+              && evidence.result.executionStarted
+            ) {
+              const verifiedOutcome = verifiedHostMergeRunOutcome(
+                evidence,
+                lease.executionBinding,
+                processIdentity,
+              );
+              if (evidence.outcome === null || verifiedOutcome !== null) {
+                this.store.persistHostMergeRunEvidence(lease.id, evidence);
+                lease = this.store.getHostMergeLeaseBySourceId(
+                  identity.uid,
+                  { channelType: lease.channelType, channelId: lease.channelId },
+                  lease.sourceId,
+                ) ?? lease;
+              }
+            }
+          } catch (error) {
+            console.error(`[thread merge recovery] 无法读取或持久化运行证据 id=${lease.id}: ${safeErrorMessage(error, "run evidence recovery failed")}`);
+          }
+        }
         if (lease.outcome !== null) {
           if (lease.outcome.kind === "succeeded") successfulHostMergeRecoveries.push(lease);
           else if (lease.commandText !== null) failedHostMergeRecoveries.push(lease);
@@ -1439,7 +1481,8 @@ class CoreService implements ChannelService {
       for (const lease of failedHostMergeRecoveries) {
         await this.threadCommands.recoverHostMergeOutcome(lease);
       }
-      for (const lease of this.store.listHostRemovalLeases(identity.uid)) {
+      for (const initialLease of this.store.listHostRemovalLeases(identity.uid)) {
+        let lease = initialLease;
         if (lease.outcome !== null) {
           try {
             await this.threadCommands.recoverHostRemovalOutcome(lease);
@@ -1449,26 +1492,72 @@ class CoreService implements ChannelService {
           continue;
         }
         const processIdentity = this.hostRemovalProcessIdentity(lease);
-        let stopped = false;
-        if (processIdentity && this.options.worktrees?.recoverMergeProcess) {
+        let processExited = lease.phase === "exited";
+        if (!processExited && processIdentity !== undefined
+          && (lease.phase === "running" || lease.phase === "unknown")) {
           try {
-            stopped = await this.options.worktrees.recoverMergeProcess(processIdentity);
+            processExited = await this.confirmsExactProcessGroupExited(processIdentity);
+            if (!processExited && this.options.worktrees?.recoverMergeProcess) {
+              await this.options.worktrees.recoverMergeProcess(processIdentity);
+              processExited = await this.confirmsExactProcessGroupExited(processIdentity);
+            }
           } catch (error) {
-            console.error(`[thread remove recovery] 无法确认旧清理进程组已停止 cwd=${lease.cwd}: ${safeErrorMessage(error, "process recovery failed")}`);
+            console.error(`[thread remove recovery] 无法确认旧清理进程身份 id=${lease.id}: ${safeErrorMessage(error, "process recovery failed")}`);
+            processExited = false;
           }
-          if (!stopped) {
-            console.error(`[thread remove recovery] 旧 Worktrunk 进程组仍未确认停止，结果保持未知且不会自动重放 cwd=${lease.cwd}`);
+          if (processExited) {
+            try {
+              this.store.confirmHostRemovalProcessExited(lease.id, processIdentity);
+            } catch (error) {
+              console.error(`[thread remove recovery] 无法保存旧清理进程退出证明 id=${lease.id}: ${safeErrorMessage(error, "exit proof persistence failed")}`);
+            }
+            lease = this.store.listHostRemovalLeases(identity.uid).find(candidate =>
+              candidate.id === lease.id && candidate.sourceId === lease.sourceId) ?? lease;
+            if (lease.outcome !== null) {
+              try {
+                await this.threadCommands.recoverHostRemovalOutcome(lease);
+              } catch (error) {
+                console.error(`[thread remove recovery] 无法恢复清理回执 id=${lease.id}: ${safeErrorMessage(error, "receipt recovery failed")}`);
+              }
+              continue;
+            }
           }
         }
+        if (processExited && lease.phase === "exited" && lease.outcome === null) {
+          const current = this.store.listHostRemovalLeases(identity.uid).find(candidate =>
+            candidate.id === lease.id && candidate.sourceId === lease.sourceId);
+          if (current?.phase === "exited" && current.outcome === null) {
+            try {
+              const ownership = this.store.getThreadWorkspace(current.botUid, current);
+              const outcome = await recoverExitedThreadRemoval(current, ownership);
+              if (outcome !== null) {
+                this.store.persistHostRemovalOutcome(current.id, outcome);
+                const saved = this.store.listHostRemovalLeases(identity.uid).find(candidate =>
+                  candidate.id === current.id && candidate.sourceId === current.sourceId);
+                if (saved?.outcome !== null && saved?.outcome !== undefined) {
+                  await this.threadCommands.recoverHostRemovalOutcome(saved);
+                  continue;
+                }
+              }
+            } catch (error) {
+              console.error(`[thread remove recovery] 无法恢复已退出的清理结果 id=${current.id}: ${safeErrorMessage(error, "outcome recovery failed")}`);
+            }
+          }
+        }
+        // Recovery may have persisted a terminal outcome before receipt recovery failed; never mark it unknown.
+        const current = this.store.listHostRemovalLeases(identity.uid).find(candidate =>
+          candidate.id === lease.id && candidate.sourceId === lease.sourceId);
+        if (!current || current.outcome !== null) continue;
+        lease = current;
         if (lease.phase !== "unknown") this.store.markHostRemovalLeaseUnknown(lease.id);
-        if (!stopped) {
+        if (!processExited) {
           this.blockedDirectories.add(lease.cwd);
           for (const path of lease.resourcePaths) this.blockedDirectories.add(path);
         }
       }
       // Runtime-owned rows are never handed to the channel worker factory: an absent snapshot is
-      // not proof that a detached process exited. Only an exact, live runtime identity is hot and
-      // attachable; every other runtime-owned row remains started and blocks its resources.
+      // not proof that a detached process exited. Only an exact, live runtime identity is attachable;
+      // unresolved exact-session claims stay fenced by Fleet without blocking unrelated cwd work.
       const hotTaskIds = new Set<string>();
       const confirmedResumableHistories = new Set<string>();
       const confirmedStartupFailures: { taskId: string; cwd: string; row: string; notice: string }[] = [];
@@ -1929,8 +2018,12 @@ class CoreService implements ChannelService {
         if (snapshots.length > 1
           && !confirmedTerminalHistories.has(ledger.id)
           && !confirmedResumableHistories.has(ledger.id)) {
-          this.blockedDirectories.add(ledger.cwd);
-          if (ledger.moveTargetCwd !== null) this.blockedDirectories.add(ledger.moveTargetCwd);
+          if (ledger.runtimeId !== null) {
+            if (this.store.getTask(ledger.id)?.state === "running") hotTaskIds.add(ledger.id);
+          } else {
+            this.blockedDirectories.add(ledger.cwd);
+            if (ledger.moveTargetCwd !== null) this.blockedDirectories.add(ledger.moveTargetCwd);
+          }
           continue;
         }
         const exactSnapshots = snapshots.filter(snapshot =>
@@ -2015,8 +2108,8 @@ class CoreService implements ChannelService {
               { recursive: true, force: true },
             ).catch(() => {});
           }
-        } else if (runtimeOwned && attachable !== undefined && this.store.getTask(ledger.id)?.state === "running") {
-          // This task's scheduler lease will be rebuilt from its original persisted schedule order.
+        } else if (runtimeOwned) {
+          // Fleet's durable exact-session claim isolates this worker without fencing the entire cwd.
         } else {
           const sessionJob = [
             ...this.store.listUnknownIngressJobs(identity.uid),
@@ -2093,6 +2186,7 @@ class CoreService implements ChannelService {
         }
       }
       await this.loopController?.recover();
+      await this.recoverUnknownSessionMoves(identity.uid);
       // Rebuild every waiting session/resource barrier before recovered tasks enter scheduler tails.
       this.restoreIngressThreadReservations(identity.uid);
       this.ingress.restore(identity.uid, this.store.listUnknownIngressJobs(identity.uid));
@@ -3922,9 +4016,10 @@ class CoreService implements ChannelService {
     job: Pick<IngressJobRecord, "id" | "botUid">,
     target: ChatTarget,
     text: string,
+    receiptKind = "receipt",
   ): void {
     for (const [index, chunk] of splitUtf8(text).entries()) {
-      const id = `ingress:${job.id}:receipt:${index}`;
+      const id = `ingress:${job.id}:${receiptKind}:${index}`;
       const existing = this.store.getOutbox(id);
       if (existing !== null) {
         if (
@@ -3950,7 +4045,7 @@ class CoreService implements ChannelService {
     }
   }
 
-  private markIngressUnknown(job: IngressJobRecord): boolean {
+  private markIngressUnknown(job: IngressJobRecord, flush = true, persistReceipt = true): boolean {
     const text = "操作结果无法确认，系统不会自动重试；请先核对当前状态，再决定是否重试。";
     const target: ChatTarget = { channelType: job.channelType, channelId: job.channelId };
     const payload = job.payload;
@@ -3962,11 +4057,126 @@ class CoreService implements ChannelService {
         const command = parseCommand(message.text.trim());
         if (command !== null) this.store.completeCommand(this.commandClaim(message, command.name));
       }
-      this.persistIngressReceipt(job, target, text);
+      if (persistReceipt) this.persistIngressReceipt(job, target, text);
       return true;
     });
-    if (marked) void this.outbox.flush(message ?? target).catch(() => {});
+    if (marked && flush) void this.outbox.flush(message ?? target).catch(() => {});
     return marked;
+  }
+
+  private async recoverUnknownSessionMoves(botUid: string): Promise<void> {
+    const candidates = [
+      ...this.store.listRecoverableIngressJobs(botUid),
+      ...this.store.listUnknownIngressJobs(botUid),
+    ].sort((left, right) => left.id - right.id);
+    const visited = new Set<number>();
+    const unresolvedMoves = new Map<number, IngressJobRecord>();
+    for (const candidate of candidates) {
+      if (visited.has(candidate.id)) continue;
+      visited.add(candidate.id);
+      let job = this.store.getIngressJob(candidate.id);
+      if (job === null) continue;
+      let checkpoint = job.operationCheckpoint;
+      if (checkpoint?.kind !== "command" || checkpoint.action !== "move"
+        || checkpoint.phase !== "dispatch-intent" || checkpoint.expectedBinding === null
+        || checkpoint.workerLedgerId !== `move-ingress-${job.id}`) continue;
+      if (job.state === "dispatch-intent") {
+        let marked = false;
+        try {
+          marked = this.markIngressUnknown(job, false, false);
+        } catch (error) {
+          console.error(`[session recovery] 无法将 /move job=${job.id} 标记为未知: ${safeErrorMessage(error, "move state transition failed")}`);
+        }
+        const latest = this.store.getIngressJob(job.id);
+        if (!marked && latest?.state !== "unknown") continue;
+        if (latest === null) continue;
+        job = latest;
+        checkpoint = job.operationCheckpoint;
+      }
+      if (
+        job.state !== "unknown"
+        || checkpoint?.kind !== "command"
+        || checkpoint.action !== "move"
+        || checkpoint.phase !== "dispatch-intent"
+        || checkpoint.expectedBinding === null
+        || checkpoint.workerLedgerId !== `move-ingress-${job.id}`
+      ) continue;
+      unresolvedMoves.set(job.id, job);
+      const expectedBinding = checkpoint.expectedBinding;
+      const target: ChatTarget = { channelType: job.channelType, channelId: job.channelId };
+      const message = job.payload?.kind === "recv" || job.payload?.kind === "synthetic"
+        ? job.payload.message
+        : null;
+      const command = message === null ? null : parseCommand(message.text.trim());
+      if (message === null || command?.name !== "move") continue;
+      const ledger = this.store.getWorkerLedger(botUid, checkpoint.workerLedgerId);
+      if (
+        ledger === null
+        || ledger.state !== "stopped"
+        || ledger.runtimeId !== null
+        || ledger.botUid !== botUid
+        || ledger.sessionId !== expectedBinding.sessionId
+        || ledger.sessionFile !== expectedBinding.sessionFile
+        || ledger.cwd !== expectedBinding.cwd
+        || ledger.moveTargetCwd === null
+      ) continue;
+      const current = this.store.getBinding(botUid, target);
+      if (!this.sameIngressBindingSnapshot(
+        expectedBinding,
+        current === null ? null : this.ingressBindingSnapshot(target),
+      )) continue;
+      try {
+        const previous: BindingRecord = {
+          botUid,
+          ...target,
+          sessionId: expectedBinding.sessionId,
+          cwd: expectedBinding.cwd,
+          sessionFile: expectedBinding.sessionFile,
+          cwdPinned: expectedBinding.cwdPinned === true,
+          sessionSwitchedAt: expectedBinding.sessionSwitchedAt ?? null,
+          ...(expectedBinding.sessionInitialization === undefined
+            ? {}
+            : { sessionInitialization: expectedBinding.sessionInitialization }),
+        };
+        const moved = await this.sessions.findConfirmedMovedSession(previous, ledger.moveTargetCwd);
+        if (moved === undefined) continue;
+        const binding: BindingRecord = {
+          ...previous,
+          sessionId: moved.sessionId,
+          cwd: moved.cwd,
+          sessionFile: moved.sessionFile,
+          cwdPinned: false,
+        };
+        const receipt = `已迁移会话 ${binding.sessionId}，cwd=${binding.cwd}`;
+        const recovered = this.store.recoverUnknownSessionMove({
+          jobId: job.id,
+          expectedBinding,
+          targetCwd: ledger.moveTargetCwd,
+          binding,
+          consumer: { kind: "operation", id: `session-command:${job.id}` },
+          persistConsumer: () => {
+            this.store.completeCommand(this.commandClaim(message, command.name));
+            this.persistIngressReceipt(job, target, receipt, "move-recovery-receipt");
+            return true;
+          },
+        });
+        if (recovered) unresolvedMoves.delete(job.id);
+      } catch (error) {
+        console.error(`[session recovery] 无法确认并回收 /move job=${job.id}: ${safeErrorMessage(error, "move recovery failed")}`);
+      }
+    }
+    for (const job of unresolvedMoves.values()) {
+      if (this.store.getIngressJob(job.id)?.state !== "unknown") continue;
+      try {
+        this.persistIngressReceipt(
+          job,
+          { channelType: job.channelType, channelId: job.channelId },
+          "操作结果无法确认，系统不会自动重试；请先核对当前状态，再决定是否重试。",
+        );
+      } catch (error) {
+        console.error(`[session recovery] 无法持久化 /move 未知回执 job=${job.id}: ${safeErrorMessage(error, "move receipt persistence failed")}`);
+      }
+    }
   }
 
   private dispatchIngressCommand(
@@ -5523,6 +5733,19 @@ class CoreService implements ChannelService {
       && (this.store.isTaskResuming(taskId) || this.store.getGoalTask(taskId) !== null)
     ) return binding;
     return this.sessions.reconcileExternalBinding(target, binding);
+  }
+
+  private async confirmsExactProcessGroupExited(identity: WorktreeMergeProcessIdentity): Promise<boolean> {
+    try {
+      const [processState, members] = await Promise.all([
+        queryProcessState(identity.pid),
+        queryProcessGroup(identity.pgid),
+      ]);
+      if (members === undefined || members.length !== 0 || processState.kind === "unknown") return false;
+      return processState.kind === "absent" || processState.snapshot.identity !== identity.identity;
+    } catch {
+      return false;
+    }
   }
 
   private hostMergeProcessIdentity(
@@ -10614,6 +10837,7 @@ class CoreService implements ChannelService {
     }
     const id = randomUUID();
     const plannedResources = [...resourceCwds];
+    let executionBinding: HostMergeExecutionBinding | null = null;
     let reserved = false;
     let confirmedExit = false;
     let outcomePersisted = false;
@@ -10634,6 +10858,31 @@ class CoreService implements ChannelService {
     };
     return {
       archiveGeneration: capturedArchiveGeneration,
+      bindExecution: (plan, request) => {
+        if (processStarted) throw new Error("host merge execution binding arrived after Worktrunk spawn");
+        if (sourceId === undefined || sourceId.length === 0 || request.cwd !== cwd || !plan.cwds.includes(cwd)) {
+          throw new Error("host merge execution binding does not match its reserved source");
+        }
+        const nextBinding: HostMergeExecutionBinding = {
+          leaseId: id,
+          botUid,
+          target,
+          sourceId,
+          cwd,
+          resourceCwds: plannedResources,
+          plan,
+          request,
+          journalPath: this.store.getHostMergeRunEvidencePath(id),
+        };
+        if (executionBinding !== null && JSON.stringify(executionBinding) !== JSON.stringify(nextBinding)) {
+          throw new Error("host merge execution binding changed before spawn");
+        }
+        if (reserved && executionBinding === null) {
+          this.store.bindHostMergeLeaseExecution(id, nextBinding);
+        }
+        executionBinding = nextBinding;
+      },
+      getRunBinding: () => executionBinding,
       beforeSpawn: (spawnCwd) => {
         if (this.stopping) throw new Error("channel 正在停止");
         if (signal?.aborted) throw threadMergeAbortError(signal);
@@ -10643,10 +10892,19 @@ class CoreService implements ChannelService {
         if (sourceId === undefined || sourceId.length === 0) {
           throw new Error("host merge requires a stable source id");
         }
-        // WorktreePort reaches this boundary after ownership/path validation and same-session FIFO
-        // wait; persist the host lease and ingress handoff before spawning the merge process.
+        // A native pre-commit holds the lease before a Worktrunk binding exists. The checked
+        // binding is attached after commit and before this callback reaches the actual wt spawn.
         const persistHostLease = (): boolean => {
-          if (reserved) return true;
+          if (reserved) {
+            if (executionBinding === null) {
+              throw new Error("host merge execution binding was not persisted before Worktrunk spawn");
+            }
+            return true;
+          }
+          const preCommitReservation = commandContext?.autoCommitTaskId !== undefined;
+          if (executionBinding === null && !preCommitReservation) {
+            throw new Error("host merge execution binding was not persisted before Worktrunk spawn");
+          }
           this.store.reserveHostMergeLease({
             id,
             botUid,
@@ -10656,6 +10914,7 @@ class CoreService implements ChannelService {
             resourceCwds: plannedResources,
             ...commandContext,
             archiveGeneration: capturedArchiveGeneration,
+            ...(executionBinding === null ? {} : { executionBinding }),
           });
           this.store.beginThreadMerge(botUid, target);
           reserved = true;
@@ -10685,8 +10944,8 @@ class CoreService implements ChannelService {
       },
       onSpawn: (identity) => {
         processStarted = true;
-        if (!reserved || identity.cwd !== cwd) {
-          throw new Error("host merge process spawned without its durable reservation");
+        if (!reserved || executionBinding === null || identity.cwd !== cwd) {
+          throw new Error("host merge process spawned without its durable execution binding");
         }
         this.store.recordHostMergeProcess(id, identity);
         progress?.processStarted();
@@ -10746,6 +11005,10 @@ class CoreService implements ChannelService {
 
   private sameThreadMergePlan(left: WorktreeMergePlan, right: WorktreeMergePlan): boolean {
     return left.target === right.target
+      && left.commonDir === right.commonDir
+      && left.sourceIdentity?.path === right.sourceIdentity?.path
+      && left.sourceIdentity?.device === right.sourceIdentity?.device
+      && left.sourceIdentity?.inode === right.sourceIdentity?.inode
       && left.cwds.length === right.cwds.length
       && left.cwds.every((cwd, index) => cwd === right.cwds[index]);
   }

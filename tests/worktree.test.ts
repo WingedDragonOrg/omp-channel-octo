@@ -543,7 +543,7 @@ test("merge planning resolves wt's default branch to its actual checked-out work
 
     const plan = await port.planMerge({ cwd: source, repo, branch: "source-branch" });
 
-    expect(plan).toEqual({ target: "main", cwds: [await realpath(source), await realpath(repo)] });
+    expect(plan).toMatchObject({ target: "main", cwds: [await realpath(source), await realpath(repo)] });
     expect((await readFile(`${wt}.default-argv`, "utf8")).trim().split("\n")).toEqual([
       "config",
       "state",
@@ -572,7 +572,7 @@ test("merge planning maps an explicit refs/heads target to its distinct linked c
       target: "refs/heads/release-target",
     });
 
-    expect(plan).toEqual({
+    expect(plan).toMatchObject({
       target: "refs/heads/release-target",
       cwds: [await realpath(source), await realpath(targetCheckout)],
     });
@@ -599,7 +599,7 @@ test("merge planning includes no fabricated checkout for an unchecked-out target
       target: "unlinked-target",
     });
 
-    expect(plan).toEqual({ target: "unlinked-target", cwds: [await realpath(source)] });
+    expect(plan).toMatchObject({ target: "unlinked-target", cwds: [await realpath(source)] });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1217,7 +1217,7 @@ exit 17`,
     const lifecycleEvents: string[] = [];
     const lifecycle: WorktreeMergeLifecycle = {
       beforeSpawn: (cwd) => lifecycleEvents.push(`reserve:${cwd}`),
-      onSpawn: (identity) => lifecycleEvents.push(`spawn:${identity.pid}:${identity.pgid}`),
+      onSpawn: (identity) => { lifecycleEvents.push(`spawn:${identity.pid}:${identity.pgid}`); },
       onConfirmedExit: () => lifecycleEvents.push("exit"),
       complete: (outcome) => {
         lifecycleEvents.push(`outcome:${outcome.kind}`);
@@ -1283,7 +1283,7 @@ exit 18`,
     const lifecycleEvents: string[] = [];
     const lifecycle: WorktreeMergeLifecycle = {
       beforeSpawn: () => lifecycleEvents.push("reserved"),
-      onSpawn: () => lifecycleEvents.push("spawned"),
+      onSpawn: () => { lifecycleEvents.push("spawned"); },
       onConfirmedExit: () => lifecycleEvents.push("exited"),
       complete: () => {},
       settle: () => {},

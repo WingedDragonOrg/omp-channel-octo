@@ -1597,7 +1597,16 @@ export function createWorktreePort(options: WorktreePortOptions): WorktreePort {
         if (targetPath !== null && !cwds.includes(targetPath)) cwds.push(targetPath);
       }
       if (isAborted(signal)) throw new Error(`规划合并隔离工作区已取消：${request.cwd}`);
-      return { target, cwds };
+      return {
+        target,
+        cwds,
+        commonDir: identity.commonDir,
+        sourceIdentity: {
+          path: identity.path,
+          device: String(identity.device),
+          inode: String(identity.inode),
+        },
+      };
     },
     worktrunk(signal) {
       return probe(signal);
@@ -1822,6 +1831,7 @@ export function createWorktreePort(options: WorktreePortOptions): WorktreePort {
         waitForRemovedWorktree: (context) => waitForWorktreeRemoval(identity, context),
         ...(signal === undefined ? {} : { signal }),
       });
+      if (summary.commit !== undefined) return summary;
       const targetRef = summary.target.startsWith("refs/heads/")
         ? summary.target
         : `refs/heads/${summary.target}`;

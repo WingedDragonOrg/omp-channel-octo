@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type {
   WorktreeCreateLifecycle,
   WorktreeMergeProcessIdentity,
@@ -10,6 +12,10 @@ import type {
   WorktreeRemovalOutcome,
   WorktrunkProbe,
 } from "../contracts.ts";
+import type { HostMergeExecutionBinding, HostMergeRunEvidence, WorktreeMergeLifecycle } from "../contracts.ts";
+import { IS_AOT_BINARY } from "../runtime/aot-runtime.ts";
+import { workerEnv } from "../omp/profile.ts";
+import { readHostMergeRunEvidence, verifiedHostMergeRunOutcome } from "./worktrunk-merge-evidence.ts";
 import { safeDisplayText } from "../cards/execution-text.ts";
 import type { RpcChild } from "../omp/process.ts";
 import {
@@ -98,7 +104,7 @@ export interface RunCommandOptions {
   onOutputExceeded?: () => void;
   /** Capture at most this many raw bytes per stream while still draining it to EOF. */
   maxOutputBytes?: { stdout: number; stderr: number };
-  lifecycle?: WorktreeCreateLifecycle | WorktreeRemovalLifecycle;
+  lifecycle?: WorktreeCreateLifecycle | WorktreeMergeLifecycle | WorktreeRemovalLifecycle;
   /** A successful wt cleanup must finish its real filesystem work before the process group settles. */
   waitForBackgroundCleanup?: {
     shouldWait(result: CommandResult): boolean;
@@ -339,7 +345,7 @@ export async function runCommand(
       throw new Error(`${operation} 进程身份无法确认`);
     }
     try {
-      options.lifecycle?.onSpawn(processIdentity(child.pid, snapshot.pgid, snapshot.identity, options.cwd ?? ""));
+      await options.lifecycle?.onSpawn(processIdentity(child.pid, snapshot.pgid, snapshot.identity, options.cwd ?? ""));
     } catch (error) {
       await stopBeforeStart(true);
       throw error;
@@ -708,29 +714,254 @@ function mergeArgv(request: WorktreeMergeRequest): string[] {
   return args;
 }
 
-/** Runs the `wt merge` pipeline in the worktree and returns the wt result object. */
-export async function worktrunkMerge(options: WorktrunkMergeOptions): Promise<WorktreeMergeSummary> {
-  const result = await runCommand([options.command, ...mergeArgv(options.request)], {
-    cwd: options.cwd,
-    timeoutMs: options.timeoutMs,
-    parentDeathWatchdog: true,
-    maxOutputChars: MAX_MERGE_OUTPUT_CHARS,
-    ...(options.request.lifecycle === undefined ? {} : { lifecycle: options.request.lifecycle }),
-    ...(options.signal === undefined ? {} : { signal: options.signal }),
-    waitForBackgroundCleanup: {
-      shouldWait: (commandResult) => {
-        const parsed = safeParse(commandResult.stdout);
-        return (
-          commandResult.exitCode === 0 &&
-          typeof parsed === "object" &&
-          parsed !== null &&
-          "removed" in parsed &&
-          parsed.removed === true
-        );
-      },
-      waitForResources: options.waitForRemovedWorktree,
+type MergeSupervisorMessage =
+  | { type: "spawn"; identity: WorktreeMergeProcessIdentity }
+  | { type: "not-started" }
+  | { type: "unknown" };
+
+function parseMergeSupervisorMessage(line: string): MergeSupervisorMessage | null {
+  try {
+    const value: unknown = JSON.parse(line);
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+    const message = value as { type?: unknown; identity?: unknown };
+    if (message.type === "not-started" || message.type === "unknown") return { type: message.type };
+    if (message.type === "spawn" && typeof message.identity === "object" && message.identity !== null) {
+      const identity = message.identity as Partial<WorktreeMergeProcessIdentity>;
+      if (
+        typeof identity.pid === "number" && Number.isSafeInteger(identity.pid)
+        && typeof identity.pgid === "number" && Number.isSafeInteger(identity.pgid)
+        && typeof identity.identity === "string" && identity.identity.length > 0
+        && typeof identity.cwd === "string" && identity.cwd.length > 0
+      ) return { type: "spawn", identity: identity as WorktreeMergeProcessIdentity };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function createLineReader(reader: ReadableStreamDefaultReader<Uint8Array>): {
+  readLine(): Promise<string | null>;
+  readRemaining(maxChars: number): Promise<string>;
+} {
+  const decoder = new TextDecoder();
+  let buffered = "";
+  let ended = false;
+  const fill = async (): Promise<void> => {
+    if (ended) return;
+    const { done, value } = await reader.read();
+    if (done) {
+      buffered += decoder.decode();
+      ended = true;
+    } else if (value) {
+      buffered += decoder.decode(value, { stream: true });
+    }
+  };
+  return {
+    async readLine() {
+      for (;;) {
+        const newline = buffered.indexOf("\n");
+        if (newline >= 0) {
+          const line = buffered.slice(0, newline);
+          buffered = buffered.slice(newline + 1);
+          return line;
+        }
+        if (ended) {
+          if (buffered.length === 0) return null;
+          const line = buffered;
+          buffered = "";
+          return line;
+        }
+        await fill();
+      }
     },
+    async readRemaining(maxChars) {
+      let text = buffered.slice(0, maxChars);
+      buffered = "";
+      while (!ended) {
+        await fill();
+        if (text.length < maxChars && buffered.length > 0) {
+          text += buffered.slice(0, maxChars - text.length);
+        }
+        buffered = "";
+      }
+      return text;
+    },
+  };
+}
+
+async function runBoundMerge(
+  binding: HostMergeExecutionBinding,
+  argv: string[],
+  timeoutMs: number,
+  lifecycle: WorktreeMergeLifecycle | undefined,
+  signal: AbortSignal | undefined,
+): Promise<HostMergeRunEvidence> {
+  if (signal?.aborted) {
+    lifecycle?.onNotSpawned();
+    throw new Error(`合并已取消：${binding.cwd}`);
+  }
+  lifecycle?.beforeSpawn(binding.cwd);
+  const parent = await queryProcess(process.pid);
+  if (!parent) {
+    lifecycle?.onNotSpawned();
+    throw new Error("无法确认合并调用进程身份，未启动 Worktrunk。");
+  }
+  const config = JSON.stringify({
+    binding,
+    argv,
+    timeoutMs,
+    parentPid: process.pid,
+    parentIdentity: parent.identity,
   });
+  const env = workerEnv();
+  delete env.BUN_FEATURE_FLAG_NO_ORPHANS;
+  const helper = IS_AOT_BINARY
+    ? [resolve(dirname(realpathSync(process.execPath)), "oco-watchdog"), "--host-merge-runner", config]
+    : [
+        process.execPath,
+        resolve(import.meta.dir, "../omp/watchdog-entry.ts"),
+        "--host-merge-runner",
+        config,
+      ];
+  let child: Bun.Subprocess<"pipe", "pipe", "pipe">;
+  try {
+    child = Bun.spawn(helper, {
+      cwd: binding.cwd,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      detached: true,
+      env,
+    });
+  } catch (error) {
+    lifecycle?.onNotSpawned();
+    throw error;
+  }
+
+  const lines = createLineReader(child.stdout.getReader());
+  const stderr = readToEnd(child.stderr.getReader(), MAX_COMMAND_ERROR_CHARS);
+  const abort = () => {
+    try { child.stdin.write("abort\n"); } catch { /* The independent runner may have exited. */ }
+  };
+  signal?.addEventListener("abort", abort, { once: true });
+  let spawnedIdentity: WorktreeMergeProcessIdentity | null = null;
+  try {
+    const first = await lines.readLine();
+    const message = first === null ? null : parseMergeSupervisorMessage(first);
+    if (message?.type === "spawn") {
+      spawnedIdentity = message.identity;
+      await lifecycle?.onSpawn(message.identity);
+      child.stdin.write(`run:${binding.leaseId}\n`);
+    } else if (message?.type === "not-started") {
+      lifecycle?.onNotSpawned();
+    } else {
+      throw new Error("合并监护进程未返回可验证的 Worktrunk 进程身份。");
+    }
+    const remaining = await lines.readRemaining(2_000);
+    const exitCode = await child.exited;
+    const stderrText = await stderr;
+    let finalMessage: MergeSupervisorMessage | null = null;
+    for (const line of remaining.split(/\r?\n/u)) {
+      const parsedMessage = parseMergeSupervisorMessage(line);
+      if (parsedMessage !== null) finalMessage = parsedMessage;
+    }
+    if (message?.type === "not-started" || finalMessage?.type === "not-started") {
+      lifecycle?.onNotSpawned();
+      throw new Error(`Worktrunk merge 未能启动${stderrText.length === 0 ? "" : `：${stderrText}`}`);
+    }
+    if (exitCode !== 0 && finalMessage?.type === "unknown") {
+      throw new Error(`Worktrunk 合并监护进程无法确认结果${stderrText.length === 0 ? "" : `：${stderrText}`}`);
+    }
+    const evidence = await readHostMergeRunEvidence(binding.journalPath);
+    if (
+      !evidence
+      || !isDeepStrictEqual(evidence.binding, binding)
+      || spawnedIdentity === null
+      || !isDeepStrictEqual(evidence.process, spawnedIdentity)
+      || !evidence.result.processGroupExited
+      || !evidence.result.executionStarted
+    ) {
+      throw new Error(`Worktrunk merge 未持久化可归因的进程结果${stderrText.length === 0 ? "" : `：${stderrText}`}`);
+    }
+    if (evidence.outcome !== null && verifiedHostMergeRunOutcome(evidence, binding, spawnedIdentity) === null) {
+      throw new Error("Worktrunk merge outcome conflicts with its bound plan or process result.");
+    }
+    lifecycle?.onConfirmedExit();
+    return evidence;
+  } catch (error) {
+    if (child.exitCode === null) {
+      try { child.kill("SIGTERM"); } catch { /* The helper may have exited concurrently. */ }
+      await waitForExit(child as unknown as RpcChild, COMMAND_GROUP_STOP_MS);
+    }
+    throw error;
+  } finally {
+    signal?.removeEventListener("abort", abort);
+    try { child.stdin.end(); } catch { /* The helper may have already closed stdin. */ }
+  }
+}
+
+
+/** Runs the `wt merge` pipeline and returns only its exact, checked result. */
+export async function worktrunkMerge(options: WorktrunkMergeOptions): Promise<WorktreeMergeSummary> {
+  const lifecycle = options.request.lifecycle;
+  const binding = lifecycle?.getRunBinding?.() ?? null;
+  if (lifecycle?.bindExecution !== undefined && binding === null) {
+    throw new Error("合并生命周期未绑定可恢复的执行凭据，未启动 Worktrunk。");
+  }
+  let evidence: HostMergeRunEvidence | null = null;
+  let result: CommandResult | null;
+  if (binding !== null) {
+    const boundRequest = { ...options.request };
+    delete boundRequest.lifecycle;
+    if (
+      binding.cwd !== options.cwd
+      || !isDeepStrictEqual(binding.request, boundRequest)
+      || binding.plan.commonDir === undefined
+      || binding.plan.sourceIdentity?.path !== binding.cwd
+    ) {
+      lifecycle?.onNotSpawned();
+      throw new Error("持久合并绑定与本次已校验请求不一致，未执行 Worktrunk。");
+    }
+    evidence = await runBoundMerge(
+      binding,
+      [options.command, ...mergeArgv(options.request)],
+      options.timeoutMs,
+      lifecycle,
+      options.signal,
+    );
+    result = {
+      exitCode: evidence.result.exitCode,
+      stdout: evidence.result.stdout,
+      stderr: evidence.result.stderr,
+      timedOut: evidence.result.timedOut,
+      aborted: evidence.result.aborted,
+      executionStarted: evidence.result.executionStarted,
+      ...(evidence.result.outputExceeded ? { outputExceeded: true } : {}),
+    };
+  } else {
+    result = await runCommand([options.command, ...mergeArgv(options.request)], {
+      cwd: options.cwd,
+      timeoutMs: options.timeoutMs,
+      parentDeathWatchdog: true,
+      maxOutputChars: MAX_MERGE_OUTPUT_CHARS,
+      ...(lifecycle === undefined ? {} : { lifecycle }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      waitForBackgroundCleanup: {
+        shouldWait: (commandResult) => {
+          const parsed = safeParse(commandResult.stdout);
+          return (
+            commandResult.exitCode === 0 &&
+            typeof parsed === "object" &&
+            parsed !== null &&
+            "removed" in parsed &&
+            parsed.removed === true
+          );
+        },
+        waitForResources: options.waitForRemovedWorktree,
+      },
+    });
+  }
   if (!result) throw new Error(`无法执行 Worktrunk（${options.command}）：${options.cwd}`);
   if (result.timedOut) throw new Error(`合并超时（${options.timeoutMs} ms）：${options.cwd}`);
   if (result.aborted) throw new Error(`合并已取消：${options.cwd}`);
@@ -748,6 +979,12 @@ export async function worktrunkMerge(options: WorktrunkMergeOptions): Promise<Wo
     typeof parsed.target !== "string"
   ) {
     throw new Error(`Worktrunk 未返回可解析的合并结果：${options.cwd}`);
+  }
+  if (evidence !== null) {
+    if (evidence.outcome?.kind !== "succeeded") {
+      throw new Error("Worktrunk merge 已退出，但独立执行凭据不足以确认业务结果。");
+    }
+    return evidence.outcome.summary;
   }
   return {
     branch: parsed.branch,

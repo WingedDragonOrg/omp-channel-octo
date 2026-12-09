@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type {
@@ -38,13 +38,24 @@ class PlannedFakeWorktrees extends FakeWorktrees {
   mergeCalls = 0;
   mergeGate: (() => Promise<void>) | undefined;
 
-  constructor(root: string, private readonly planFor: MergePlanFactory) {
-    super(root);
+  constructor(private readonly planRoot: string, private readonly planFor: MergePlanFactory) {
+    super(planRoot);
   }
 
   async planMerge(request: WorktreeMergeRequest): Promise<WorktreeMergePlan> {
     this.planRequests.push(request);
-    return this.planFor(request, this.planRequests.length);
+    const plan = await this.planFor(request, this.planRequests.length);
+    const sourcePath = await realpath(request.cwd);
+    const sourceStat = await lstat(sourcePath);
+    return {
+      ...plan,
+      commonDir: plan.commonDir ?? request.repo ?? sourcePath,
+      sourceIdentity: plan.sourceIdentity ?? {
+        path: sourcePath,
+        device: String(sourceStat.dev),
+        inode: String(sourceStat.ino),
+      },
+    };
   }
 
   override async merge(request: WorktreeMergeRequest): Promise<WorktreeMergeSummary> {

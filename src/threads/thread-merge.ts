@@ -191,6 +191,10 @@ export async function mergeThreadWorkspace(
     currentPlan.target !== plan.target
     || currentPlan.cwds.length !== plan.cwds.length
     || currentPlan.cwds.some((cwd, index) => cwd !== plan.cwds[index])
+    || currentPlan.commonDir !== plan.commonDir
+    || currentPlan.sourceIdentity?.path !== plan.sourceIdentity?.path
+    || currentPlan.sourceIdentity?.device !== plan.sourceIdentity?.device
+    || currentPlan.sourceIdentity?.inode !== plan.sourceIdentity?.inode
   ) {
     throw new Error("执行合并前工作区目标已变化，未执行合并。");
   }
@@ -200,6 +204,8 @@ export async function mergeThreadWorkspace(
     ? host.worktreeMergeLifecycle?.(target, binding.cwd, host.sourceId, plan.cwds, archiveGeneration)
     : undefined;
   if (lifecycle?.existingOutcome !== undefined) return replayOutcome(lifecycle.existingOutcome);
+  // Keep the persisted execution request separate from the one that receives lifecycle callbacks.
+  lifecycle?.bindExecution?.(plan, { ...request });
   let confirmedExit = false;
   let outcomePersisted = false;
   if (lifecycle) {

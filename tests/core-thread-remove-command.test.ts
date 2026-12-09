@@ -1091,46 +1091,87 @@ test("a verified parked process stopped before execution does not block the next
   }
 });
 
-test("restart preserves an exited removal's unknown result without blocking a new command", async () => {
+test("restart delivers an exited removal's partial result without blocking a new command", async () => {
   const target: ThreadTarget = { channelType: 5, channelId: `${REMOVE_GROUP}____remove-exited-unknown` };
   const worktrees = new RecordingWorktrees();
   const original = await createCoreHarness({ worktreePort: worktrees });
   const workspace = await seedOwnedWorkspace(original, target);
   await closeCoreHarness(original, { remove: false });
+  let firstRestart: CoreHarness | undefined;
   let restarted: CoreHarness | undefined;
   try {
+    const interruptedCommand = removalCommand(original, target, "interrupted-remove", "--force");
+    // The interrupted command may lack its completion claim even after its result is durable.
     await withStore(original, store => {
       const path = workspace.record.projects[0]!.path!;
       store.reserveHostRemovalLease({
-        id: "exited-removal", botUid: original.bot.uid, target, sourceId: "interrupted-remove",
+        id: "exited-removal", botUid: original.bot.uid, target, sourceId: interruptedCommand.messageId,
         cwd: path, resourcePaths: [path, workspace.record.projects[0]!.repo],
-        commandText: "/thread remove --force", senderId: "owner-1", messageSeq: 0, receiptOutboxId: "exited-receipt",
+        commandText: interruptedCommand.text, senderId: interruptedCommand.senderId, messageSeq: 0,
+        receiptOutboxId: "exited-receipt",
       });
       store.beginHostRemovalStep("exited-removal", "worktree", path);
       store.recordHostRemovalProcess("exited-removal", { pid: 48001, pgid: 48001, identity: "fixture", cwd: path });
       store.markHostRemovalProcessExited("exited-removal");
     });
-    restarted = await createCoreHarness({ root: original.root, bot: original.bot, worktreePort: worktrees });
-    await withStore(restarted, store => expect(store.listHostRemovalLeases(original.bot.uid)).toMatchObject([{
-      id: "exited-removal", phase: "unknown", outcome: null,
+    const failedTransport = new FakeTransport({ bot: original.bot, online: false, startOnline: false });
+    firstRestart = await createCoreHarness({
+      root: original.root,
+      bot: original.bot,
+      transport: failedTransport,
+      worktreePort: worktrees,
+    });
+    const failedReceipt = await failedTransport.waitForAttempt(attempt =>
+      attempt.clientMsgNo === "exited-receipt" && Boolean(attempt.error));
+    expect(failedReceipt.text).toContain("不归档");
+    await withStore(firstRestart, store => expect(store.listHostRemovalLeases(original.bot.uid)).toMatchObject([{
+      id: "exited-removal", phase: "exited", outcome: { kind: "partial" },
     }]));
-    const newCommand = removalCommand(restarted, target, "new-remove-after-exit", "--force");
-    await restarted.service.submitInbound(newCommand);
+    expect(worktrees.requests).toEqual([]);
+    expect(await pathExists(workspace.record.projects[0]!.path!)).toBe(true);
+    expect(firstRestart.transport.managementCalls.filter(({ action }) => action === "thread-archive")).toEqual([]);
+    await closeCoreHarness(firstRestart, { remove: false });
+    firstRestart = undefined;
+
+    await withStore(original, store => {
+      expect(store.claimCommand({
+        botUid: original.bot.uid,
+        target: interruptedCommand,
+        messageId: interruptedCommand.messageId,
+        senderId: interruptedCommand.senderId,
+        text: interruptedCommand.text,
+        supported: interruptedCommand.supported,
+        kind: "command",
+      })).toBe(true);
+    });
+    const recoveredTransport = new FakeTransport({ bot: original.bot });
+    restarted = await createCoreHarness({
+      root: original.root,
+      bot: original.bot,
+      transport: recoveredTransport,
+      worktreePort: worktrees,
+    });
+    const recoveredReceipt = await recoveredTransport.waitForAttempt(attempt =>
+      attempt.clientMsgNo === "exited-receipt" && !attempt.error);
+    expect(recoveredReceipt.text).toContain("不归档");
+    expect(worktrees.requests).toEqual([]);
+    expect(await pathExists(workspace.record.projects[0]!.path!)).toBe(true);
+    expect(recoveredTransport.managementCalls.filter(({ action }) => action === "thread-archive")).toEqual([]);
+    await withStore(restarted, store => {
+      expect(store.listHostRemovalLeases(original.bot.uid)).toEqual([]);
+      expect(store.getCommandClaimState(original.bot.uid, target, interruptedCommand.messageId)).toBe("completed");
+    });
+
+    await restarted.service.submitInbound(removalCommand(restarted, target, "new-remove-after-exit", "--force"));
     expect(await waitForAction(restarted, "thread-archive")).toBe(true);
     expect(worktrees.requests).toHaveLength(1);
     expect(worktrees.requests[0]?.path).toBe(workspace.record.projects[0]!.path!);
     expect(await pathExists(workspace.record.projects[0]!.path!)).toBe(false);
     expect(restarted.transport.managementCalls.filter(call => call.action === "thread-archive")).toHaveLength(1);
-    await withStore(restarted, store => {
-      expect(store.listHostRemovalLeases(original.bot.uid)).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ id: "exited-removal", phase: "unknown", outcome: null }),
-        ]),
-      );
-    });
   } finally {
-    if (restarted) await closeCoreHarness(restarted);
-    else await rm(original.root, { recursive: true, force: true });
+    if (restarted) await closeCoreHarness(restarted, { remove: false });
+    else if (firstRestart) await closeCoreHarness(firstRestart, { remove: false });
+    await rm(original.root, { recursive: true, force: true });
   }
 });
 

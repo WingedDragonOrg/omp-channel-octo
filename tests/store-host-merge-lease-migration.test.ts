@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openChannelStore } from "../src/store/index.ts";
 
+import type { HostMergeExecutionBinding, HostMergeRunEvidence } from "../src/contracts.ts";
+import { sealHostMergeRunEvidence } from "../src/workspace/worktrunk-merge-evidence.ts";
 test("legacy channel databases create durable host merge lease storage", async () => {
   const root = await mkdtemp(join(tmpdir(), "omp-channel-octo-host-merge-migration-"));
   try {
@@ -243,6 +245,231 @@ test("a confirmed pre-execution process exit persists its result, but unknown ca
         diagnostic: "confirmed not started",
       })).toThrow();
       expect(store.listHostMergeLeases("bot-parked")).toMatchObject([{ phase: "unknown" }]);
+    } finally {
+      store.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a matching independent run journal recovers one merge outcome across restart without replay", async () => {
+  const root = await mkdtemp(join(tmpdir(), "omp-channel-octo-host-merge-evidence-"));
+  const id = "recoverable-host-merge";
+  const botUid = "bot-evidence";
+  const target = { channelType: 5 as const, channelId: "group-evidence____thread" };
+  const sourceId = "merge-evidence-command";
+  const cwd = "/work/evidence-thread";
+  const processIdentity = {
+    pid: 43011,
+    pgid: 43011,
+    identity: "pid=43011;start=Wed Jun 10 12:10:00 2026",
+    cwd,
+  };
+  try {
+    const store = await openChannelStore(root);
+    const binding: HostMergeExecutionBinding = {
+      leaseId: id,
+      botUid,
+      target,
+      sourceId,
+      cwd,
+      resourceCwds: [cwd, "/work/evidence-target"],
+      plan: {
+        target: "main",
+        cwds: [cwd, "/work/evidence-target"],
+        commonDir: "/work/evidence-repo/.git",
+        sourceIdentity: { path: cwd, device: "1", inode: "2" },
+      },
+      request: { cwd, target: "main", squash: true, rebase: true, commit: true, remove: true },
+      journalPath: store.getHostMergeRunEvidencePath(id),
+    };
+    const summary = {
+      branch: "thread-branch",
+      target: "main",
+      squashed: true,
+      rebased: true,
+      committed: true,
+      removed: true,
+    };
+    const evidencePayload: Omit<HostMergeRunEvidence, "digest"> = {
+      version: 2,
+      binding,
+      process: processIdentity,
+      result: {
+        exitCode: 0,
+        stdout: JSON.stringify(summary),
+        stderr: "",
+        timedOut: false,
+        aborted: false,
+        executionStarted: true,
+        outputExceeded: false,
+        processGroupExited: true,
+        completedAt: Date.now(),
+      },
+      outcome: { kind: "succeeded", summary },
+    };
+    const evidence = sealHostMergeRunEvidence(evidencePayload);
+    try {
+      store.reserveHostMergeLease({
+        id,
+        botUid,
+        target,
+        sourceId,
+        cwd,
+        resourceCwds: binding.resourceCwds,
+        receiptOutboxId: "stable-evidence-receipt",
+        executionBinding: binding,
+      });
+      store.recordHostMergeProcess(id, {
+        pid: processIdentity.pid,
+        pgid: processIdentity.pgid,
+        identity: processIdentity.identity,
+      });
+      store.markHostMergeLeaseUnknown(id);
+
+      expect(store.persistHostMergeRunEvidence(id, evidence)).toBe(true);
+      expect(store.persistHostMergeRunEvidence(id, evidence)).toBe(true);
+      const conflictingSummary = { ...summary, squashed: false };
+      const conflictingEvidence = sealHostMergeRunEvidence({
+        ...evidencePayload,
+        result: { ...evidencePayload.result, stdout: JSON.stringify(conflictingSummary) },
+        outcome: {
+          kind: "succeeded",
+          summary: conflictingSummary,
+        },
+      });
+      expect(store.persistHostMergeRunEvidence(id, conflictingEvidence)).toBe(false);
+      const offPlanSummary = { ...summary, target: "other-target" };
+      const offPlanEvidence = sealHostMergeRunEvidence({
+        ...evidencePayload,
+        result: { ...evidencePayload.result, stdout: JSON.stringify(offPlanSummary) },
+        outcome: {
+          kind: "succeeded",
+          summary: offPlanSummary,
+        },
+      });
+      expect(store.persistHostMergeRunEvidence(id, offPlanEvidence)).toBe(false);
+      const mismatchedProcess = sealHostMergeRunEvidence({
+        ...evidencePayload,
+        process: { ...processIdentity, pid: processIdentity.pid + 1, pgid: processIdentity.pgid + 1 },
+      });
+      expect(store.persistHostMergeRunEvidence(id, mismatchedProcess)).toBe(false);
+      const persisted = store.getHostMergeLeaseBySourceId(botUid, target, sourceId);
+      expect(persisted).toMatchObject({
+        phase: "exited",
+        outcome: { kind: "succeeded", summary },
+        runEvidence: { digest: evidence.digest },
+      });
+      expect(persisted?.outcome).toEqual({ kind: "succeeded", summary });
+    } finally {
+      store.close();
+    }
+
+    const restarted = await openChannelStore(root);
+    try {
+      const lease = restarted.getHostMergeLeaseBySourceId(botUid, target, sourceId);
+      expect(lease).toMatchObject({
+        phase: "exited",
+        outcome: { kind: "succeeded", summary },
+        receiptOutboxId: "stable-evidence-receipt",
+        executionBinding: { leaseId: id, sourceId },
+        runEvidence: { digest: evidence.digest, process: processIdentity },
+      });
+      expect(lease?.outcome).toEqual({ kind: "succeeded", summary });
+      expect(restarted.persistHostMergeRunEvidence(id, evidence)).toBe(true);
+      expect(() => restarted.reserveHostMergeLease({
+        id: "replayed-host-merge",
+        botUid,
+        target,
+        sourceId,
+        cwd,
+        resourceCwds: binding.resourceCwds,
+        executionBinding: binding,
+      })).toThrow();
+      restarted.settleHostMergeLease(id);
+      expect(restarted.listHostMergeLeases(botUid)).toEqual([]);
+    } finally {
+      restarted.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a confirmed process exit with insufficient wt evidence stays unknown", async () => {
+  const root = await mkdtemp(join(tmpdir(), "omp-channel-octo-host-merge-unknown-evidence-"));
+  const id = "unknown-host-merge-evidence";
+  const botUid = "bot-unknown-evidence";
+  const target = { channelType: 5 as const, channelId: "group-unknown-evidence____thread" };
+  const sourceId = "unknown-evidence-command";
+  const cwd = "/work/unknown-evidence-thread";
+  const processIdentity = {
+    pid: 43012,
+    pgid: 43012,
+    identity: "pid=43012;start=Wed Jun 10 12:11:00 2026",
+    cwd,
+  };
+  try {
+    const store = await openChannelStore(root);
+    const binding: HostMergeExecutionBinding = {
+      leaseId: id,
+      botUid,
+      target,
+      sourceId,
+      cwd,
+      resourceCwds: [cwd],
+      plan: {
+        target: "main",
+        cwds: [cwd],
+        commonDir: "/work/unknown-evidence-repo/.git",
+        sourceIdentity: { path: cwd, device: "1", inode: "3" },
+      },
+      request: { cwd, target: "main", remove: true },
+      journalPath: store.getHostMergeRunEvidencePath(id),
+    };
+    const evidence = sealHostMergeRunEvidence({
+      version: 2,
+      binding,
+      process: processIdentity,
+      result: {
+        exitCode: 0,
+        stdout: "not-json",
+        stderr: "",
+        timedOut: false,
+        aborted: false,
+        executionStarted: true,
+        outputExceeded: false,
+        processGroupExited: true,
+        completedAt: Date.now(),
+      },
+      outcome: null,
+    });
+    try {
+      store.reserveHostMergeLease({
+        id,
+        botUid,
+        target,
+        sourceId,
+        cwd,
+        resourceCwds: binding.resourceCwds,
+        executionBinding: binding,
+      });
+      store.recordHostMergeProcess(id, {
+        pid: processIdentity.pid,
+        pgid: processIdentity.pgid,
+        identity: processIdentity.identity,
+      });
+      store.markHostMergeLeaseUnknown(id);
+
+      expect(store.persistHostMergeRunEvidence(id, evidence)).toBe(true);
+      const lease = store.getHostMergeLeaseBySourceId(botUid, target, sourceId);
+      expect(lease).toMatchObject({
+        phase: "exited",
+        outcome: null,
+        runEvidence: { result: { processGroupExited: true, exitCode: 0 }, outcome: null },
+      });
+      expect(() => store.settleHostMergeLease(id)).toThrow();
     } finally {
       store.close();
     }

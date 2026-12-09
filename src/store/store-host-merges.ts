@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { Database } from "bun:sqlite";
 import { isAbsolute } from "node:path";
@@ -12,6 +13,7 @@ import type {
   HostThreadRemovalOutcome,
 } from "./store-records.ts";
 import { asNullableString, asString, query, run, transaction } from "./store-schema.ts";
+import type { HostMergeExecutionBinding, HostMergeRunEvidence, WorktreeMergeProcessIdentity } from "../contracts.ts";
 
 export type HostMergeLeaseCompletion = { kind: "not-spawned"; diagnostic: string };
 
@@ -145,6 +147,145 @@ function resultHashes(row: Record<string, unknown>): string[] {
   }
   return [...new Set(parsed as string[])];
 }
+
+function normalizedMergeTarget(value: string): string {
+  return value.startsWith("refs/heads/") ? value.slice("refs/heads/".length) : value;
+}
+function validExecutionBinding(value: unknown): value is HostMergeExecutionBinding {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const binding = value as Record<string, unknown>;
+  const target = binding.target;
+  const plan = binding.plan;
+  const request = binding.request;
+  const planned = typeof plan === "object" && plan !== null && !Array.isArray(plan)
+    ? plan as Record<string, unknown>
+    : null;
+  const sourceIdentity = planned?.sourceIdentity;
+  const plannedCwds = planned?.cwds;
+  const requestTarget = typeof request === "object" && request !== null && !Array.isArray(request)
+    ? (request as Record<string, unknown>).target
+    : undefined;
+  return typeof binding.leaseId === "string" && binding.leaseId.length > 0
+    && typeof binding.botUid === "string" && binding.botUid.length > 0
+    && typeof target === "object" && target !== null && !Array.isArray(target)
+    && (target as Record<string, unknown>).channelType === 5
+    && typeof (target as Record<string, unknown>).channelId === "string"
+    && typeof binding.sourceId === "string" && binding.sourceId.length > 0
+    && typeof binding.cwd === "string" && isAbsolute(binding.cwd)
+    && Array.isArray(binding.resourceCwds)
+    && binding.resourceCwds.length > 0
+    && binding.resourceCwds.every(path => typeof path === "string" && isAbsolute(path))
+    && binding.resourceCwds.includes(binding.cwd)
+    && typeof plan === "object" && plan !== null && !Array.isArray(plan)
+    && typeof (plan as Record<string, unknown>).target === "string"
+    && Array.isArray((plan as Record<string, unknown>).cwds)
+    && typeof planned?.commonDir === "string" && isAbsolute(planned.commonDir)
+    && Array.isArray(plannedCwds)
+    && plannedCwds.every(path => typeof path === "string" && isAbsolute(path))
+    && plannedCwds.includes(binding.cwd)
+    && typeof sourceIdentity === "object" && sourceIdentity !== null && !Array.isArray(sourceIdentity)
+    && (sourceIdentity as Record<string, unknown>).path === binding.cwd
+    && typeof (sourceIdentity as Record<string, unknown>).device === "string"
+    && typeof (sourceIdentity as Record<string, unknown>).inode === "string"
+    && (requestTarget === undefined
+      || (typeof requestTarget === "string" && normalizedMergeTarget(requestTarget) === normalizedMergeTarget(planned.target as string)))
+    && typeof request === "object" && request !== null && !Array.isArray(request)
+    && (request as Record<string, unknown>).cwd === binding.cwd
+    && typeof binding.journalPath === "string" && isAbsolute(binding.journalPath);
+}
+
+function executionBinding(row: Record<string, unknown>): HostMergeExecutionBinding | null {
+  const encoded = asNullableString(row.execution_binding_json);
+  if (encoded === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(encoded);
+    return validExecutionBinding(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function runEvidence(row: Record<string, unknown>): HostMergeRunEvidence | null {
+  const encoded = asNullableString(row.run_evidence_json);
+  if (encoded === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(encoded);
+    if (
+      typeof parsed !== "object" || parsed === null || Array.isArray(parsed)
+      || (parsed as Record<string, unknown>).version !== 2
+      || typeof (parsed as Record<string, unknown>).digest !== "string"
+      || !validExecutionBinding((parsed as Record<string, unknown>).binding)
+      || !verifiedRunEvidence(parsed as HostMergeRunEvidence)
+    ) return null;
+    return parsed as HostMergeRunEvidence;
+  } catch {
+    return null;
+  }
+}
+
+function verifiedRunEvidence(evidence: HostMergeRunEvidence): boolean {
+  if (
+    evidence.version !== 2
+    || !/^[0-9a-f]{64}$/u.test(evidence.digest)
+    || !validExecutionBinding(evidence.binding)
+    || typeof evidence.result !== "object" || evidence.result === null
+    || Array.isArray(evidence.result)
+    || "targetCommit" in evidence.result
+  ) return false;
+  const { digest, ...payload } = evidence;
+  return createHash("sha256").update(JSON.stringify(payload)).digest("hex") === digest;
+}
+
+function evidenceOutcomeMatches(evidence: HostMergeRunEvidence): boolean {
+  const { result, outcome: value } = evidence;
+  if (
+    !result.processGroupExited || !result.executionStarted || result.timedOut || result.aborted
+    || !Number.isSafeInteger(result.completedAt) || result.completedAt <= 0
+    || !Number.isSafeInteger(result.exitCode)
+  ) return false;
+  if (result.exitCode !== 0) {
+    return value?.kind === "execution-failed"
+      && Number.isSafeInteger(value.exitCode)
+      && value.exitCode === result.exitCode
+      && typeof value.diagnostic === "string"
+      && value.diagnostic.trim().length > 0;
+  }
+  if (value?.kind !== "succeeded" || result.outputExceeded) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(result.stdout.trim());
+  } catch {
+    return false;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return false;
+  const run = parsed as Record<string, unknown>;
+  if (typeof value.summary !== "object" || value.summary === null || Array.isArray(value.summary)) return false;
+  const summary = value.summary;
+  const plannedTarget = evidence.binding.plan.target.startsWith("refs/heads/")
+    ? evidence.binding.plan.target.slice("refs/heads/".length)
+    : evidence.binding.plan.target;
+  const resultTarget = typeof run.target === "string" && run.target.startsWith("refs/heads/")
+    ? run.target.slice("refs/heads/".length)
+    : run.target;
+  return typeof run.branch === "string"
+    && typeof run.target === "string"
+    && plannedTarget === resultTarget
+    && (evidence.binding.request.target === undefined
+      || normalizedMergeTarget(evidence.binding.request.target) === plannedTarget)
+    && (evidence.binding.request.branch === undefined || run.branch === evidence.binding.request.branch)
+    && summary.branch === run.branch
+    && summary.target === run.target
+    && summary.squashed === ("squashed" in run && run.squashed === true)
+    && summary.rebased === ("rebased" in run && run.rebased === true)
+    && summary.committed === ("committed" in run && run.committed === true)
+    && summary.removed === ("removed" in run && run.removed === true)
+    && (evidence.binding.request.squash !== false || !summary.squashed)
+    && (evidence.binding.request.rebase !== false || !summary.rebased)
+    && (evidence.binding.request.commit !== false || !summary.committed)
+    && (evidence.binding.request.remove !== false || !summary.removed)
+    && summary.commit === undefined;
+}
+
 function decodeHostMergeLease(row: Record<string, unknown>): HostMergeLeaseRecord {
   return {
     id: asString(row.id),
@@ -158,6 +299,8 @@ function decodeHostMergeLease(row: Record<string, unknown>): HostMergeLeaseRecor
     pid: nullablePositiveInteger(row.pid),
     pgid: nullablePositiveInteger(row.pgid),
     processIdentity: asNullableString(row.process_identity),
+    executionBinding: executionBinding(row),
+    runEvidence: runEvidence(row),
     commandText: asNullableString(row.source_text),
     operatorNote: asNullableString(row.operator_note),
     senderId: asNullableString(row.sender_id),
@@ -315,6 +458,19 @@ export function reserveHostMergeLease(db: Database, input: HostMergeLeaseInput):
   ) {
     throw new Error("invalid host merge lease identity or resource paths");
   }
+  if (
+    input.executionBinding !== undefined
+    && (
+      !validExecutionBinding(input.executionBinding)
+      || input.executionBinding.leaseId !== input.id
+      || input.executionBinding.botUid !== input.botUid
+      || input.executionBinding.target.channelId !== input.target.channelId
+      || input.executionBinding.sourceId !== input.sourceId
+      || input.executionBinding.cwd !== input.cwd
+      || !isDeepStrictEqual(input.executionBinding.resourceCwds, input.resourceCwds)
+    )
+  ) throw new Error("host merge execution binding does not match lease identity");
+
   const existing = query(db,
     `SELECT id FROM host_merge_leases
      WHERE operation_kind = 'merge' AND bot_uid = ? AND channel_type = 5 AND channel_id = ? AND source_id = ?
@@ -326,10 +482,11 @@ export function reserveHostMergeLease(db: Database, input: HostMergeLeaseInput):
   run(db,
     `INSERT INTO host_merge_leases(
        id, bot_uid, channel_type, channel_id, source_id, cwd, resource_cwds, phase, pid, pgid, process_identity,
-       source_text, operator_note, sender_id, message_seq, receipt_outbox_id, archive_generation,
-       not_started_text, outcome_kind, outcome_json, auto_commit_task_id, auto_commit_state, auto_commit_dispatched,
+       execution_binding_json, run_evidence_json, source_text, operator_note, sender_id, message_seq,
+       receipt_outbox_id, archive_generation, not_started_text, outcome_kind, outcome_json,
+       auto_commit_task_id, auto_commit_state, auto_commit_dispatched,
        auto_commit_result_json, stop_requested, created_at, updated_at
-     ) VALUES(?, ?, 5, ?, ?, ?, ?, 'starting', NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, 0, NULL, 0, ?, ?)`,
+     ) VALUES(?, ?, 5, ?, ?, ?, ?, 'starting', NULL, NULL, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, 0, NULL, 0, ?, ?)`,
     [
       input.id,
       input.botUid,
@@ -337,6 +494,7 @@ export function reserveHostMergeLease(db: Database, input: HostMergeLeaseInput):
       input.sourceId,
       input.cwd,
       JSON.stringify(input.resourceCwds),
+      input.executionBinding === undefined ? null : JSON.stringify(input.executionBinding),
       input.commandText ?? null,
       input.operatorNote ?? null,
       input.senderId ?? null,
@@ -349,6 +507,67 @@ export function reserveHostMergeLease(db: Database, input: HostMergeLeaseInput):
       now,
     ],
   );
+}
+/** Attach the exact Worktrunk plan/request after native auto-commit, before wt can start. */
+export function bindHostMergeLeaseExecution(
+  db: Database,
+  id: string,
+  binding: HostMergeExecutionBinding,
+): void {
+  const row = query(db,
+    "SELECT * FROM host_merge_leases WHERE id = ? AND operation_kind = 'merge'",
+    [id],
+  )[0];
+  const resourcesJson = row === undefined ? null : asNullableString(row.resource_cwds);
+  if (
+    !validExecutionBinding(binding)
+    || binding.leaseId !== id
+    || row === undefined
+    || asString(row.bot_uid) !== binding.botUid
+    || Number(row.channel_type) !== 5
+    || asString(row.channel_id) !== binding.target.channelId
+    || asString(row.source_id) !== binding.sourceId
+    || asString(row.cwd) !== binding.cwd
+    || resourcesJson === null
+    || !isDeepStrictEqual(resourceCwds(row, binding.cwd), binding.resourceCwds)
+    || row.phase !== "starting"
+    || row.pid !== null
+    || row.pgid !== null
+    || asNullableString(row.process_identity) !== null
+    || asNullableString(row.execution_binding_json) !== null
+    || asNullableString(row.run_evidence_json) !== null
+    || asNullableString(row.auto_commit_task_id) === null
+    || row.auto_commit_state !== "merge-ready"
+    || Number(row.auto_commit_dispatched) !== 1
+    || Number(row.stop_requested) !== 0
+    || asNullableString(row.outcome_json) !== null
+    || asNullableString(row.not_started_text) !== null
+  ) {
+    throw new Error("host merge execution binding does not match its pending auto-commit lease");
+  }
+  const updated = run(db,
+    `UPDATE host_merge_leases SET execution_binding_json = ?, updated_at = ?
+     WHERE id = ? AND operation_kind = 'merge' AND bot_uid = ? AND channel_type = 5
+       AND channel_id = ? AND source_id = ? AND cwd = ? AND resource_cwds = ?
+       AND phase = 'starting' AND pid IS NULL AND pgid IS NULL AND process_identity IS NULL
+       AND execution_binding_json IS NULL AND run_evidence_json IS NULL
+       AND auto_commit_task_id IS NOT NULL AND auto_commit_state = 'merge-ready'
+       AND auto_commit_dispatched = 1 AND stop_requested = 0
+       AND outcome_json IS NULL AND not_started_text IS NULL`,
+    [
+      JSON.stringify(binding),
+      Date.now(),
+      id,
+      binding.botUid,
+      binding.target.channelId,
+      binding.sourceId,
+      binding.cwd,
+      resourcesJson,
+    ],
+  );
+  if (updated.changes !== 1) {
+    throw new Error("host merge execution binding could not be attached to its pending auto-commit lease");
+  }
 }
 
 export function recordHostMergeAutoCommitResult(
@@ -457,6 +676,118 @@ export function markHostMergeLeaseUnknown(db: Database, id: string): void {
     [Date.now(), id],
   );
   if (result.changes !== 1) throw new Error("host merge lease disappeared or already has a known outcome");
+}
+
+/** Persist a verified independent run journal for the exact lease/process, even when its result stays unknown. */
+export function persistHostMergeRunEvidence(
+  db: Database,
+  id: string,
+  evidence: HostMergeRunEvidence,
+): boolean {
+  const resultEvidence = evidence.result;
+  if (
+    !verifiedRunEvidence(evidence)
+    || evidence.binding.leaseId !== id
+    || evidence.binding.plan.commonDir === undefined
+    || evidence.binding.plan.sourceIdentity === undefined
+    || evidence.binding.plan.sourceIdentity.path !== evidence.binding.cwd
+    || evidence.binding.plan.sourceIdentity.device.length === 0
+    || evidence.binding.plan.sourceIdentity.inode.length === 0
+    || evidence.process.cwd !== evidence.binding.cwd
+    || typeof resultEvidence.stdout !== "string"
+    || typeof resultEvidence.stderr !== "string"
+    || typeof resultEvidence.timedOut !== "boolean"
+    || typeof resultEvidence.aborted !== "boolean"
+    || typeof resultEvidence.outputExceeded !== "boolean"
+    || !resultEvidence.processGroupExited
+    || !resultEvidence.executionStarted
+    || !Number.isSafeInteger(resultEvidence.exitCode)
+    || !Number.isSafeInteger(resultEvidence.completedAt)
+    || resultEvidence.completedAt <= 0
+    || (evidence.outcome !== null && !evidenceOutcomeMatches(evidence))
+  ) return false;
+
+  let persisted = false;
+  transaction(db, () => {
+    const row = query(db, "SELECT * FROM host_merge_leases WHERE id = ? AND operation_kind = 'merge'", [id])[0];
+    if (
+      !row
+      || !["running", "unknown", "exited"].includes(phase(row.phase))
+      || asNullableString(row.not_started_text) !== null
+      || !isDeepStrictEqual(executionBinding(row), evidence.binding)
+      || nullablePositiveInteger(row.pid) !== evidence.process.pid
+      || nullablePositiveInteger(row.pgid) !== evidence.process.pgid
+      || asNullableString(row.process_identity) !== evidence.process.identity
+      || asString(row.cwd) !== evidence.process.cwd
+      || !["merging", null].includes(autoCommitState(row.auto_commit_state))
+    ) return;
+
+    const rawBinding = asNullableString(row.execution_binding_json);
+    if (rawBinding === null) return;
+    const storedEvidence = runEvidence(row);
+    const rawEvidence = asNullableString(row.run_evidence_json);
+    if (rawEvidence !== null) {
+      persisted = storedEvidence !== null && isDeepStrictEqual(storedEvidence, evidence);
+      return;
+    }
+
+    const rawOutcome = asNullableString(row.outcome_json);
+    if (rawOutcome !== null) {
+      const storedOutcome = outcome(row);
+      if (storedOutcome === null || !isDeepStrictEqual(storedOutcome, evidence.outcome)) return;
+      persisted = run(db,
+        `UPDATE host_merge_leases SET run_evidence_json = ?, updated_at = ?
+         WHERE id = ? AND operation_kind = 'merge' AND phase IN ('running', 'unknown', 'exited')
+           AND pid = ? AND pgid = ? AND process_identity = ? AND cwd = ?
+           AND execution_binding_json = ? AND run_evidence_json IS NULL
+           AND outcome_json = ? AND not_started_text IS NULL
+           AND (auto_commit_state IS NULL OR auto_commit_state = 'merging')`,
+        [
+          JSON.stringify(evidence),
+          Date.now(),
+          id,
+          evidence.process.pid,
+          evidence.process.pgid,
+          evidence.process.identity,
+          evidence.process.cwd,
+          rawBinding,
+          rawOutcome,
+        ],
+      ).changes === 1;
+      return;
+    }
+
+    const result = run(db,
+      `UPDATE host_merge_leases
+       SET phase = 'exited', outcome_kind = ?, outcome_json = ?, run_evidence_json = ?,
+           auto_commit_state = CASE
+             WHEN ? = 0 THEN auto_commit_state
+             WHEN auto_commit_task_id IS NULL THEN NULL
+             ELSE 'complete'
+           END,
+           updated_at = ?
+       WHERE id = ? AND operation_kind = 'merge' AND phase IN ('running', 'unknown', 'exited')
+         AND pid = ? AND pgid = ? AND process_identity = ? AND cwd = ?
+         AND execution_binding_json = ? AND run_evidence_json IS NULL
+         AND outcome_json IS NULL AND not_started_text IS NULL
+         AND (auto_commit_state IS NULL OR auto_commit_state = 'merging')`,
+      [
+        evidence.outcome?.kind ?? null,
+        evidence.outcome === null ? null : JSON.stringify(evidence.outcome),
+        JSON.stringify(evidence),
+        evidence.outcome === null ? 0 : 1,
+        Date.now(),
+        id,
+        evidence.process.pid,
+        evidence.process.pgid,
+        evidence.process.identity,
+        evidence.process.cwd,
+        rawBinding,
+      ],
+    );
+    persisted = result.changes === 1;
+  });
+  return persisted;
 }
 
 /** Record the known business result without releasing ownership before delivery is accepted. */
@@ -911,6 +1242,33 @@ export function markHostRemovalProcessExited(db: Database, id: string): void {
     [Date.now(), id],
   );
   if (result.changes !== 1) throw new Error("host removal process exit did not match a running lease");
+}
+
+/** Confirm a recovered removal process exit only against its persisted process-group identity. */
+export function confirmHostRemovalProcessExited(
+  db: Database,
+  id: string,
+  expectedIdentity: WorktreeMergeProcessIdentity,
+): boolean {
+  if (
+    !Number.isSafeInteger(expectedIdentity.pid) || expectedIdentity.pid <= 0
+    || !Number.isSafeInteger(expectedIdentity.pgid) || expectedIdentity.pgid <= 0
+    || expectedIdentity.identity.length === 0 || expectedIdentity.cwd.length === 0
+  ) return false;
+  return run(db,
+    `UPDATE host_merge_leases SET phase = 'exited', updated_at = ?
+     WHERE id = ? AND operation_kind = 'thread-remove' AND phase IN ('running', 'unknown')
+       AND pid = ? AND pgid = ? AND process_identity = ? AND cwd = ?
+       AND removal_outcome_json IS NULL`,
+    [
+      Date.now(),
+      id,
+      expectedIdentity.pid,
+      expectedIdentity.pgid,
+      expectedIdentity.identity,
+      expectedIdentity.cwd,
+    ],
+  ).changes === 1;
 }
 
 /** Ambiguous removal processes keep their exact resources blocked until explicit operator action. */
