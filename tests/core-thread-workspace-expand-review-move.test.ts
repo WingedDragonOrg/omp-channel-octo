@@ -381,6 +381,7 @@ type FixtureOptions = {
   moveFault?: MoveFault;
   worktrees?: (root: string) => FakeWorktrees;
   workerFactory?: (prompt: FakePrompt) => FakeWorkerFactory;
+  primeSession?: boolean;
 };
 
 type ReviewFixture = {
@@ -496,16 +497,18 @@ async function createReviewFixture(options: FixtureOptions = {}): Promise<Review
       store.close();
     }
 
-    const primingTaskId = await submitTaskAndWaitForHandoff(harness, inbound({
-      ...target,
-      messageId: "prime-review-thread-session",
-      senderId: "owner-1",
-      text: PRIME_TEXT,
-      mentionedUserIds: [bot.uid],
-    }));
-    const primed = await waitForTaskCompletion(harness, primingTaskId);
-    if (primed.sessionId === null) {
-      throw new Error("fixture failed to create the original thread session");
+    if (options.primeSession !== false) {
+      const primingTaskId = await submitTaskAndWaitForHandoff(harness, inbound({
+        ...target,
+        messageId: "prime-review-thread-session",
+        senderId: "owner-1",
+        text: PRIME_TEXT,
+        mentionedUserIds: [bot.uid],
+      }));
+      const primed = await waitForTaskCompletion(harness, primingTaskId);
+      if (primed.sessionId === null) {
+        throw new Error("fixture failed to create the original thread session");
+      }
     }
 
     const snapshotStore = await ChannelStore.open(join(harness.stateDir, "channel.sqlite"));
@@ -515,8 +518,11 @@ async function createReviewFixture(options: FixtureOptions = {}): Promise<Review
     } finally {
       snapshotStore.close();
     }
-    if (originalBinding === null || originalBinding.sessionFile === null) {
-      throw new Error("fixture did not persist the original session file");
+    if (
+      originalBinding === null
+      || (options.primeSession !== false && originalBinding.sessionFile === null)
+    ) {
+      throw new Error("fixture did not persist the original binding/session file");
     }
     return {
       root,
@@ -600,6 +606,35 @@ async function waitForTerminalOperation(
     await turn.promise;
   }
   throw new Error(`thread workspace operation did not settle: ${JSON.stringify(await readSnapshot(root, botUid, target))}`);
+}
+async function stageMoveConfirmedOperation(
+  fixture: ReviewFixture,
+  status: "running" | "unknown",
+): Promise<ThreadWorkspaceOperationRecord> {
+  const before = await waitForTerminalOperation(fixture.root, fixture.bot.uid, fixture.target);
+  const operation = before.operation;
+  const entryPath = operation?.candidateWorkspace.entryPath;
+  if (operation === null || entryPath === null || entryPath === undefined) {
+    throw new Error("workspace operation lacks its candidate entry");
+  }
+  const store = await ChannelStore.open(join(fixture.root, "state", "channel.sqlite"));
+  try {
+    const confirmed = store.updateThreadWorkspaceOperation({
+      ...operation,
+      status,
+      phase: "move-confirmed",
+      workerLedgerId: null,
+      candidateBinding: {
+        ...operation.expectedBinding,
+        cwd: entryPath,
+        cwdPinned: true,
+      },
+    });
+    if (confirmed === null) throw new Error("could not stage move-confirmed recovery");
+    return confirmed;
+  } finally {
+    store.close();
+  }
 }
 
 async function pathExists(path: string): Promise<boolean> {
@@ -849,30 +884,16 @@ test("restart automatically requeues a persisted move-confirmed workspace operat
   let fixtureClosed = false;
   try {
     await submitExpansion(fixture);
-    const before = await waitForTerminalOperation(fixture.root, fixture.bot.uid, fixture.target);
-    const operation = before.operation;
-    if (operation === null) throw new Error("workspace operation disappeared before restart");
+    const operation = await stageMoveConfirmedOperation(fixture, "running");
     const entryPath = operation.candidateWorkspace.entryPath;
     if (entryPath === null) throw new Error("workspace operation lacks its candidate entry");
     const project = operation.candidateWorkspace.projects.find(({ name }) => name === "added-project");
-    if (project?.path === null || project === undefined) throw new Error("workspace operation lacks its created project");
-    const staged = await ChannelStore.open(join(fixture.root, "state", "channel.sqlite"));
-    try {
-      const confirmed = staged.updateThreadWorkspaceOperation({
-        ...operation,
-        status: "running",
-        phase: "move-confirmed",
-        workerLedgerId: null,
-        candidateBinding: {
-          ...operation.expectedBinding,
-          cwd: entryPath,
-          cwdPinned: true,
-        },
-      });
-      if (confirmed === null) throw new Error("could not stage the confirmed move for service startup recovery");
-    } finally {
-      staged.close();
+    const originalProject = operation.candidateWorkspace.projects.find(({ name }) => name === "legacy-project");
+    if (project?.path === null || project === undefined || originalProject?.accessPath === undefined) {
+      throw new Error("move operation lacks its created project or original alias");
     }
+    const aliasPath = originalProject.accessPath;
+    const sessionHeader = await readSessionHeader(fixture.originalBinding.sessionFile!);
 
     await closeCoreHarness(fixture.harness, { remove: false });
     fixtureClosed = true;
@@ -914,13 +935,237 @@ test("restart automatically requeues a persisted move-confirmed workspace operat
       sessionFile: fixture.originalBinding.sessionFile,
       cwdPinned: true,
     });
-    expect(after.operationBlocked).toBe(false);
+    expect(await realpath(aliasPath)).toBe(fixture.legacyPath);
+    expect(await readSessionHeader(fixture.originalBinding.sessionFile!)).toEqual(sessionHeader);
     expect(fixture.worktrees.requests).toHaveLength(1);
     expect(workers.prompts.filter(({ text }) => text.startsWith("/move "))).toEqual([]);
     expect((fixture.harness.workers as MoveFaultWorkerFactory).moveDispatches).toHaveLength(1);
   } finally {
     if (restarted) await closeCoreHarness(restarted, { remove: false });
     if (!fixtureClosed) await closeCoreHarness(fixture.harness, { remove: false });
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+}, { timeout: 45_000 });
+
+test("normal native /move publishes from live verification without scanning recovery session roots", async () => {
+  const fixture = await createReviewFixture();
+  const serviceInternals = fixture.harness.service as unknown as {
+    sessions: {
+      findConfirmedMovedSession: (
+        previous: BindingRecord,
+        targetCwd: string,
+      ) => Promise<{ sessionId: string; cwd: string; sessionFile: string | null } | undefined>;
+    };
+  };
+  const sessions = serviceInternals.sessions;
+  const originalFindMovedSession = sessions.findConfirmedMovedSession;
+  try {
+    sessions.findConfirmedMovedSession = async () => {
+      throw new Error("live native /move must not invoke the recovery session-root search");
+    };
+    await submitExpansion(fixture);
+    const after = await waitForTerminalOperation(fixture.root, fixture.bot.uid, fixture.target);
+
+    expect(after.operation).toMatchObject({ status: "complete", phase: "committed" });
+    expect(after.binding).toMatchObject({
+      sessionId: fixture.originalBinding.sessionId,
+      cwd: after.operation?.candidateWorkspace.entryPath,
+      sessionFile: fixture.originalBinding.sessionFile,
+      cwdPinned: true,
+    });
+    expect(fixture.worktrees.requests).toHaveLength(1);
+    expect(fixture.harness.workers.prompts.filter(({ text }) => text.startsWith("/move "))).toHaveLength(1);
+  } finally {
+    sessions.findConfirmedMovedSession = originalFindMovedSession;
+    await closeCoreHarness(fixture.harness, { remove: false });
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+}, { timeout: 45_000 });
+
+for (const missing of ["migrated session", "original project alias"] as const) {
+  test(`restart does not republish move-confirmed workspace when its ${missing} is missing`, async () => {
+    const fixture = await createReviewFixture({ moveFault: "refreshState" });
+    let restarted: CoreHarness | undefined;
+    let fixtureClosed = false;
+    try {
+      await submitExpansion(fixture);
+      const operation = await stageMoveConfirmedOperation(fixture, "running");
+      const originalProject = operation.candidateWorkspace.projects.find(({ name }) => name === "legacy-project");
+      if (originalProject?.accessPath === undefined) throw new Error("move operation lacks its original project alias");
+      const missingPath = missing === "migrated session"
+        ? fixture.originalBinding.sessionFile
+        : originalProject.accessPath;
+      if (missingPath === null) throw new Error("fixture lacks the migrated session file");
+      await rm(missingPath, { force: true });
+
+      await closeCoreHarness(fixture.harness, { remove: false });
+      fixtureClosed = true;
+      const transport = new FakeTransport({ bot: fixture.bot });
+      transport.setThreads(GROUP_ID, [fixture.thread]);
+      const workers = new FakeWorkerFactory();
+      restarted = await createCoreHarness({
+        root: fixture.root,
+        bot: fixture.bot,
+        transport,
+        workers,
+        worktreePort: fixture.worktrees,
+        allowedGroupIds: [GROUP_ID],
+      });
+      const after = await waitForTerminalOperation(fixture.root, fixture.bot.uid, fixture.target);
+
+      expect(after.operation).toMatchObject({ id: operation.id, status: "unknown", phase: "move-confirmed" });
+      expect(after.operation?.error?.toLowerCase()).toContain(missing === "migrated session" ? "session" : "alias");
+      expect(after.workspace).toMatchObject({
+        status: "ready",
+        layout: "single",
+        projects: [{ path: fixture.legacyPath, branch: LEGACY_BRANCH, created: true }],
+      });
+      expect(after.binding).toMatchObject({
+        sessionId: fixture.originalBinding.sessionId,
+        cwd: fixture.legacyPath,
+        sessionFile: fixture.originalBinding.sessionFile,
+      });
+      expect(after.operationBlocked).toBe(true);
+      expect(await pathExists(missingPath)).toBe(false);
+      expect(fixture.worktrees.requests).toHaveLength(1);
+      expect((fixture.harness.workers as MoveFaultWorkerFactory).moveDispatches).toHaveLength(1);
+      expect(workers.prompts.filter(({ text }) => text.startsWith("/move "))).toEqual([]);
+
+      const unrelatedTaskId = await submitTaskAndWaitForHandoff(restarted, inbound({
+        ...GROUP_TARGET,
+        messageId: `unrelated-after-${missing.replaceAll(" ", "-")}`,
+        senderId: "owner-1",
+        text: "unrelated group work",
+        mentionedUserIds: [fixture.bot.uid],
+      }));
+      expect((await waitForTaskCompletion(restarted, unrelatedTaskId)).state).toBe("completed");
+    } finally {
+      if (restarted) await closeCoreHarness(restarted, { remove: false });
+      if (!fixtureClosed) await closeCoreHarness(fixture.harness, { remove: false });
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  }, { timeout: 45_000 });
+}
+
+for (const missing of ["migrated session", "original project alias"] as const) {
+  test(`manual move verification keeps the operation unknown when its ${missing} is missing`, async () => {
+    const fixture = await createReviewFixture({ moveFault: "refreshState" });
+    try {
+      await submitExpansion(fixture);
+      const operation = await stageMoveConfirmedOperation(fixture, "unknown");
+      const originalProject = operation.candidateWorkspace.projects.find(({ name }) => name === "legacy-project");
+      if (originalProject?.accessPath === undefined) throw new Error("move operation lacks its original project alias");
+      const missingPath = missing === "migrated session"
+        ? fixture.originalBinding.sessionFile
+        : originalProject.accessPath;
+      if (missingPath === null) throw new Error("fixture lacks the migrated session file");
+      await rm(missingPath, { force: true });
+
+      fixture.expansion.reconcileText = `verify move with missing ${missing}`;
+      const verifyTaskId = await submitTaskAndWaitForHandoff(fixture.harness, inbound({
+        ...GROUP_TARGET,
+        messageId: `verify-missing-${missing.replaceAll(" ", "-")}`,
+        senderId: "owner-1",
+        text: fixture.expansion.reconcileText,
+        mentionedUserIds: [fixture.bot.uid],
+      }));
+      await waitForTaskCompletion(fixture.harness, verifyTaskId);
+
+      expect(fixture.expansion.reconcileResult).toMatchObject({
+        mode: "verify",
+        state: "unknown",
+        changed: false,
+        phase: "move-confirmed",
+      });
+      const result = fixture.expansion.reconcileResult;
+      if (typeof result !== "object" || result === null || !("reason" in result)
+        || typeof result.reason !== "string") {
+        throw new Error("manual verification omitted its evidence failure reason");
+      }
+      expect(result.reason.toLowerCase()).toContain(missing === "migrated session" ? "session" : "alias");
+      const after = await readSnapshot(fixture.root, fixture.bot.uid, fixture.target);
+      expect(after.operation).toMatchObject({ id: operation.id, status: "unknown", phase: "move-confirmed" });
+      expect(after.operation?.error?.toLowerCase()).toContain(missing === "migrated session" ? "session" : "alias");
+      expect(after.workspace).toMatchObject({
+        status: "ready",
+        layout: "single",
+        projects: [{ path: fixture.legacyPath, branch: LEGACY_BRANCH, created: true }],
+      });
+      expect(after.binding).toMatchObject({
+        sessionId: fixture.originalBinding.sessionId,
+        cwd: fixture.legacyPath,
+        sessionFile: fixture.originalBinding.sessionFile,
+      });
+      expect(after.operationBlocked).toBe(true);
+      expect(await pathExists(missingPath)).toBe(false);
+      expect(fixture.worktrees.requests).toHaveLength(1);
+      expect((fixture.harness.workers as MoveFaultWorkerFactory).moveDispatches).toHaveLength(1);
+    } finally {
+      await closeCoreHarness(fixture.harness, { remove: false });
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  }, { timeout: 45_000 });
+}
+
+test("manual move verification retains the valid path for an uninitialized session", async () => {
+  const fixture = await createReviewFixture({ primeSession: false });
+  const originalUpdate = ChannelStore.prototype.updateThreadWorkspaceOperation;
+  let interrupted = false;
+  try {
+    if (fixture.originalBinding.sessionFile !== null) throw new Error("fixture unexpectedly initialized its session");
+    ChannelStore.prototype.updateThreadWorkspaceOperation = function (
+      this: ChannelStore,
+      operation: ThreadWorkspaceOperationRecord,
+    ) {
+      if (!interrupted && operation.phase === "move-confirmed") {
+        interrupted = true;
+        const confirmed = originalUpdate.call(this, operation);
+        if (confirmed === null) throw new Error("could not persist the simulated move confirmation");
+        throw new Error("fixture interruption after persisting an uninitialized-session move confirmation");
+      }
+      return originalUpdate.call(this, operation);
+    };
+
+    await submitExpansion(fixture);
+    const interruptedOperation = await waitForTerminalOperation(fixture.root, fixture.bot.uid, fixture.target);
+    expect(interrupted).toBe(true);
+    expect(interruptedOperation.operation).toMatchObject({
+      status: "unknown",
+      phase: "move-confirmed",
+      candidateBinding: { sessionId: fixture.originalBinding.sessionId, sessionFile: null },
+    });
+
+    ChannelStore.prototype.updateThreadWorkspaceOperation = originalUpdate;
+    fixture.expansion.reconcileText = "verify uninitialized-session move";
+    const verifyTaskId = await submitTaskAndWaitForHandoff(fixture.harness, inbound({
+      ...GROUP_TARGET,
+      messageId: "verify-uninitialized-session-move",
+      senderId: "owner-1",
+      text: fixture.expansion.reconcileText,
+      mentionedUserIds: [fixture.bot.uid],
+    }));
+    await waitForTaskCompletion(fixture.harness, verifyTaskId);
+    expect(fixture.expansion.reconcileResult).toMatchObject({
+      mode: "verify",
+      state: "queued",
+      phase: "move-confirmed",
+      changed: true,
+    });
+
+    const after = await waitForTerminalOperation(fixture.root, fixture.bot.uid, fixture.target);
+    expect(after.operation).toMatchObject({ status: "complete", phase: "committed" });
+    expect(after.binding).toMatchObject({
+      sessionId: fixture.originalBinding.sessionId,
+      cwd: after.operation?.candidateWorkspace.entryPath,
+      sessionFile: null,
+      cwdPinned: true,
+    });
+    expect(after.operationBlocked).toBe(false);
+    expect(fixture.worktrees.requests).toHaveLength(1);
+    expect(fixture.harness.workers.prompts.filter(({ text }) => text.startsWith("/move "))).toEqual([]);
+  } finally {
+    ChannelStore.prototype.updateThreadWorkspaceOperation = originalUpdate;
+    await closeCoreHarness(fixture.harness, { remove: false });
     await rm(fixture.root, { recursive: true, force: true });
   }
 }, { timeout: 45_000 });

@@ -85,7 +85,7 @@ test("a stale unknown-format UID lock is preserved instead of reclaimed", async 
   try {
     const seed = await createBotRegistrationGuard(registrationOptions);
     expect(await seed.prepareRegistration()).toBeUndefined();
-    seed.beginRegistration();
+    await seed.beginRegistration();
     const lock = await seed.acquireBotLock("bot-stale-lock");
     await seed.rememberBotUid("bot-stale-lock");
     await seed.releaseGate();

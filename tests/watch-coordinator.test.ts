@@ -628,3 +628,39 @@ test("failure notices do not cross an authorization boundary", async () => {
     vi.useRealTimers();
   }
 });
+
+test("an inconclusive permission read retries the failed watch's notice without another watch event", async () => {
+  vi.useFakeTimers();
+  const root = await tempRoot();
+  const store = await openChannelStore(root);
+  let now = 1_000;
+  let unavailable = true;
+  const coordinator = new WatchCoordinator({
+    store, botUid: () => botUid, enabled: () => true,
+    collect: async () => { throw new Error("terminated watch must not collect"); },
+    judge: undefined,
+    permitted: () => {
+      if (unavailable) throw new Error("permission read temporarily unavailable");
+      return true;
+    },
+    deliver: async () => null,
+    notifyFailure: (record, text) => persistFailureNotice(store, record, text),
+    acquireUse: async () => () => undefined,
+    now: () => now,
+  });
+  try {
+    store.createWatch(watch({ state: "failed", failures: 3, stopReason: "three-consecutive-failures" }));
+    await coordinator.start();
+    await advanceWatchTimersByTime(0);
+    expect(store.getOutbox("watch-failed:watch-1")).toBeNull();
+    unavailable = false;
+    now += 30_000;
+    await advanceWatchTimersByTime(30_000);
+    expect(store.getOutbox("watch-failed:watch-1")?.noticeGuard).toEqual({ kind: "watch-failure", watchId: "watch-1" });
+  } finally {
+    await coordinator.stop();
+    store.close();
+    await rm(root, { recursive: true, force: true });
+    vi.useRealTimers();
+  }
+});

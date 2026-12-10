@@ -1923,11 +1923,32 @@ test("workspace-add owner disposition cannot be authorized by a group member", a
     fixtureHarness = setup.harness;
     const taskId = await setup.startReconcile();
     const questionIds = await waitForTaskQuestionDelivery(setup.harness, taskId);
-    await submitTaskQuestionAnswerAndWait(setup.harness, taskId, questionIds, inbound({
+    const memberMessage = inbound({
       ...GROUP_TARGET,
       messageId: "workspace-abandon-member-answer",
       senderId: "member-2",
       text: "1",
+      mentionedUserIds: [setup.bot.uid],
+    });
+    const memberHandoff = await submitAndWaitForIngressHandoff(setup.harness, memberMessage);
+    expect(memberHandoff.consumerKind).not.toBe("ask");
+    const questionStore = await ChannelStore.open(join(setup.harness.stateDir, "channel.sqlite"));
+    try {
+      expect(questionIds.map(id => questionStore.getQuestion(id))).toEqual(
+        questionIds.map(() => expect.objectContaining({ state: "pending", answer: null })),
+      );
+      expect(questionIds.map(id => {
+        const question = questionStore.getQuestion(id);
+        return question === null ? null : JSON.parse(question.payload);
+      })).toEqual(questionIds.map(() => expect.objectContaining({ audience: "owner" })));
+    } finally {
+      questionStore.close();
+    }
+    await submitTaskQuestionAnswerAndWait(setup.harness, taskId, questionIds, inbound({
+      ...GROUP_TARGET,
+      messageId: "workspace-abandon-owner-answer",
+      senderId: "owner-1",
+      text: "2",
       mentionedUserIds: [setup.bot.uid],
     }));
     await waitForTaskCompletion(setup.harness, taskId);
@@ -1937,6 +1958,9 @@ test("workspace-add owner disposition cannot be authorized by a group member", a
     expect(setup.worktrees.removals).toEqual([]);
     const store = await ChannelStore.open(join(setup.harness.stateDir, "channel.sqlite"));
     try {
+      expect(questionIds.map(id => store.getQuestion(id))).toEqual(
+        questionIds.map(() => expect.objectContaining({ state: "answered", answeredBy: "owner-1", answer: "2" })),
+      );
       expect(store.getThreadWorkspaceOperation(setup.bot.uid, setup.operationId)?.status).toBe("unknown");
       expect(store.isThreadWorkspaceOperationBlocked(setup.bot.uid, THREAD)).toBe(true);
     } finally {

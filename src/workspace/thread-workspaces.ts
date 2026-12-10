@@ -1201,8 +1201,7 @@ export async function runThreadWorkspaceOperation(
     operation = updateWorkspaceOperation(host, operation, { status: "running" });
     operation = host.store.getThreadWorkspaceOperation(host.botUid, operation.id) ?? operation;
   }
-  const recoveryHasCreatedProjects = initialOperation.phase === "project-created"
-    || initialOperation.phase === "move-confirmed";
+  const recoveryHasCreatedProjects = initialOperation.phase === "project-created";
   const verifyRecoveredCreatedProjects = async (): Promise<boolean> => {
     if (!recoveryHasCreatedProjects) return true;
     if (await verifyCreatedExpansionProjects(operation)) return true;
@@ -1255,26 +1254,16 @@ export async function runThreadWorkspaceOperation(
       confirmedEffects = true;
     }
     if (operation.phase === "move-confirmed") {
-      if (!(await verifyRecoveredCreatedProjects())) return;
-      const completed = host.store.finishThreadWorkspaceOperation(
-        {
-          ...operation,
-          candidateWorkspace: { ...operation.candidateWorkspace, status: "ready", error: null },
-        },
-        "complete",
-        true,
-        true,
-      );
-      if (completed === null) {
-        markWorkspaceOperationUnknown(host, operation, "已确认的 /move 无法原子提交");
-      } else {
-        host.releaseThreadWorkspaceOperationBlock(operation.id);
-      }
+      await publishConfirmedWorkspaceMove(host, operation, "live");
       return;
     }
     finishWorkspaceOperation(host, operation, "cancelled", confirmedEffects, false, detail);
   };
   try {
+    if (initialOperation.phase === "move-confirmed") {
+      await publishConfirmedWorkspaceMove(host, operation, "recovery");
+      return;
+    }
     if (!(await verifyRecoveredCreatedProjects())) return;
     const task = host.store.getTask(operation.taskId);
     if (
@@ -1370,6 +1359,10 @@ export async function runThreadWorkspaceOperation(
       }
     }
     if (!(await verifyRecoveredCreatedProjects())) return;
+    if (operation.phase === "move-confirmed") {
+      await publishConfirmedWorkspaceMove(host, operation, "live");
+      return;
+    }
 
     operation = {
       ...operation,
@@ -1437,6 +1430,10 @@ export async function runThreadWorkspaceOperation(
       return;
     }
     const detail = boundedError(error, "thread workspace expansion failed");
+    if (current.phase === "move-confirmed") {
+      markWorkspaceOperationUnknown(host, current, detail);
+      return;
+    }
     if (confirmedEffects) {
       operation = {
         ...operation,
@@ -1927,6 +1924,83 @@ async function verifyCreatedExpansionProjects(
   return true;
 }
 
+async function verifyMoveRecoveryProjectReceipts(
+  operation: ThreadWorkspaceOperationRecord,
+): Promise<string | null> {
+  for (const requested of operation.projects) {
+    const name = oneLine(requested.name, MAX_PROJECT_NAME_CHARS);
+    const project = operation.candidateWorkspace.projects.find(item => item.name === requested.name);
+    if (project === undefined || !project.created) {
+      return `新增项目 ${name} 尚无已确认的创建记录`;
+    }
+    const receipt = workspaceCreateReceipt(operation, project);
+    if (receipt === null) return `新增项目 ${name} 缺少精确创建回执`;
+    try {
+      await verifyOwnedProject(project, new AbortController().signal, receipt);
+    } catch (error) {
+      return `新增项目 ${name} 验证失败：${boundedError(error, "Git 来源、路径或分支无法确认")}`;
+    }
+  }
+  return null;
+}
+
+async function verifyExpansionAliases(
+  operation: ThreadWorkspaceOperationRecord,
+): Promise<string | null> {
+  const entryPath = operation.candidateWorkspace.entryPath;
+  for (const project of operation.candidateWorkspace.projects) {
+    if (project.accessPath === undefined && project.accessTarget === undefined) continue;
+    const name = oneLine(project.name, MAX_PROJECT_NAME_CHARS);
+    const accessPath = project.accessPath;
+    const accessTarget = project.accessTarget;
+    if (
+      accessPath === undefined
+      || accessTarget === undefined
+      || entryPath === null
+      || project.path !== accessTarget
+      || !directChildPath(entryPath, accessPath)
+    ) return `原项目 ${name} 的 alias 登记路径或目标不完整`;
+    try {
+      const target = await realpath(accessTarget);
+      if (target !== accessTarget || !(await stat(target)).isDirectory()) {
+        return `原项目 ${name} 的 alias 目标已变化或不存在`;
+      }
+      const link = await lstat(accessPath);
+      if (!link.isSymbolicLink()) return `原项目 ${name} 的 alias 缺失或已被替换`;
+      if (await realpath(accessPath) !== target) {
+        return `原项目 ${name} 的 alias 未指向登记的 worktree`;
+      }
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return `原项目 ${name} 的 alias 或其 worktree 目标缺失`;
+      return `原项目 ${name} 的 alias 无法核验：${boundedError(error, "路径身份无法确认")}`;
+    }
+  }
+  return null;
+}
+
+type WorkspaceMoveRecoveryEvidence =
+  | { readonly operation: ThreadWorkspaceOperationRecord }
+  | { readonly reason: string };
+
+async function verifyWorkspaceMovePublicationResources(
+  operation: ThreadWorkspaceOperationRecord,
+): Promise<string | null> {
+  const projectFailure = await verifyMoveRecoveryProjectReceipts(operation);
+  if (projectFailure !== null) return projectFailure;
+  return verifyExpansionAliases(operation);
+}
+
+async function verifyWorkspaceMoveRecoveryEvidence(
+  host: ThreadWorkspaceOperationHost,
+  operation: ThreadWorkspaceOperationRecord,
+): Promise<WorkspaceMoveRecoveryEvidence> {
+  const moved = await verifyWorkspaceMoveResult(host, operation);
+  if ("reason" in moved) return moved;
+  const resourceFailure = await verifyWorkspaceMovePublicationResources(moved.operation);
+  if (resourceFailure !== null) return { reason: resourceFailure };
+  return moved;
+}
+
 interface WorkspaceAbandonPathSnapshot {
   readonly path: string;
   readonly state: "absent" | "present";
@@ -2368,57 +2442,92 @@ async function assessWorkspaceOperationAbandon(
 
 
 async function verifyWorkspaceMoveResult(
-  host: ThreadWorkspaceOperationReconciliationHost,
+  host: ThreadWorkspaceOperationHost,
   operation: ThreadWorkspaceOperationRecord,
-): Promise<ThreadWorkspaceOperationRecord | null> {
+): Promise<WorkspaceMoveRecoveryEvidence> {
   const targetCwd = operation.candidateWorkspace.entryPath;
   if (
     (operation.phase !== "move-dispatch-intent" && operation.phase !== "move-confirmed")
     || targetCwd === null
-  ) return null;
-  if (operation.phase === "move-dispatch-intent") {
-    if (operation.workerLedgerId === null) return null;
-    const ledger = host.store.getWorkerLedger(host.botUid, operation.workerLedgerId);
-    if (
-      ledger === null
-      || ledger.id !== operation.workerLedgerId
-      || ledger.botUid !== operation.botUid
-      || ledger.state !== "stopped"
-      || ledger.cwd !== operation.expectedBinding.cwd
-      || ledger.sessionId !== operation.expectedBinding.sessionId
-      || ledger.sessionFile !== operation.expectedBinding.sessionFile
-      || ledger.moveTargetCwd !== targetCwd
-    ) return null;
-  }
+  ) return { reason: "operation has no exact confirmed move target" };
   const currentBinding = host.store.getBinding(host.botUid, {
     channelType: 5,
     channelId: operation.channelId,
   });
-  if (!sameWorkspaceBinding(currentBinding, operation.expectedBinding)) return null;
-  const moved = await host.findConfirmedMovedSession(operation.expectedBinding, targetCwd);
-  if (
-    moved === undefined
-    || moved.sessionId !== operation.expectedBinding.sessionId
-    || moved.cwd !== targetCwd
-    || moved.sessionFile === null
-  ) return null;
-  const candidateBinding: BindingRecord = {
-    ...operation.expectedBinding,
-    sessionId: moved.sessionId,
-    cwd: moved.cwd,
-    sessionFile: moved.sessionFile,
-    cwdPinned: true,
-  };
+  if (!sameWorkspaceBinding(currentBinding, operation.expectedBinding)) {
+    return { reason: "current child-thread binding no longer matches the exact original binding" };
+  }
+  if (operation.phase === "move-dispatch-intent") {
+    if (operation.expectedBinding.sessionFile === null) {
+      const ledger = operation.workerLedgerId === null
+        ? null
+        : host.store.getWorkerLedger(host.botUid, operation.workerLedgerId);
+      if (ledger !== null) return { reason: "uninitialized session unexpectedly has a move worker ledger" };
+    } else {
+      if (operation.workerLedgerId === null) {
+        return { reason: "exact move worker ledger is missing for the initialized session" };
+      }
+      const ledger = host.store.getWorkerLedger(host.botUid, operation.workerLedgerId);
+      if (
+        ledger === null
+        || ledger.id !== operation.workerLedgerId
+        || ledger.botUid !== operation.botUid
+        || ledger.state !== "stopped"
+        || ledger.cwd !== operation.expectedBinding.cwd
+        || ledger.sessionId !== operation.expectedBinding.sessionId
+        || ledger.sessionFile !== operation.expectedBinding.sessionFile
+        || ledger.moveTargetCwd !== targetCwd
+      ) return { reason: "exact move worker ledger does not confirm a stopped move from the original binding" };
+    }
+  } else if (operation.workerLedgerId !== null) {
+    return { reason: "move-confirmed operation still has an unsettled worker ledger" };
+  }
+
+  let candidateBinding: BindingRecord;
+  if (operation.expectedBinding.sessionFile === null) {
+    candidateBinding = {
+      ...operation.expectedBinding,
+      cwd: targetCwd,
+      sessionFile: null,
+      cwdPinned: true,
+    };
+  } else {
+    let moved: { sessionId: string; cwd: string; sessionFile: string | null } | undefined;
+    try {
+      moved = await host.findConfirmedMovedSession(operation.expectedBinding, targetCwd);
+    } catch (error) {
+      return {
+        reason: `could not inspect the exact target session migration chain: ${boundedError(error, "session evidence unavailable")}`,
+      };
+    }
+    if (moved === undefined) {
+      return { reason: "target session file is missing or ambiguous; original session ID and migration chain are unverified" };
+    }
+    if (
+      moved.sessionId !== operation.expectedBinding.sessionId
+      || moved.cwd !== targetCwd
+      || moved.sessionFile === null
+    ) return { reason: "target session file does not preserve the original session ID and destination cwd" };
+    candidateBinding = {
+      ...operation.expectedBinding,
+      sessionId: moved.sessionId,
+      cwd: moved.cwd,
+      sessionFile: moved.sessionFile,
+      cwdPinned: true,
+    };
+  }
   if (
     operation.phase === "move-confirmed"
     && !sameWorkspaceBinding(operation.candidateBinding, candidateBinding)
-  ) return null;
+  ) return { reason: "move-confirmed binding differs from the exact original session identity" };
   return {
-    ...operation,
-    candidateBinding,
-    phase: "move-confirmed",
-    workerLedgerId: null,
-    error: null,
+    operation: {
+      ...operation,
+      candidateBinding,
+      phase: "move-confirmed",
+      workerLedgerId: null,
+      error: null,
+    },
   };
 }
 
@@ -2426,12 +2535,20 @@ async function scheduleVerifiedWorkspaceOperation(
   host: ThreadWorkspaceOperationReconciliationHost,
   operation: ThreadWorkspaceOperationRecord,
 ): Promise<ThreadWorkspaceOperationRecord | null> {
-  if (!(await verifyCreatedExpansionProjects(operation))) {
+  let verifiedOperation = operation;
+  if (operation.phase === "move-dispatch-intent" || operation.phase === "move-confirmed") {
+    const evidence = await verifyWorkspaceMoveRecoveryEvidence(host, operation);
+    if ("reason" in evidence) {
+      markWorkspaceOperationUnknown(host, operation, evidence.reason);
+      return null;
+    }
+    verifiedOperation = evidence.operation;
+  } else if (!(await verifyCreatedExpansionProjects(operation))) {
     markWorkspaceOperationUnknown(host, operation, "a created project changed before recovery could publish the workspace");
     return null;
   }
   const queued = host.store.updateThreadWorkspaceOperation({
-    ...operation,
+    ...verifiedOperation,
     status: "queued",
     error: null,
   });
@@ -2439,6 +2556,62 @@ async function scheduleVerifiedWorkspaceOperation(
   host.scheduleThreadWorkspaceOperation(queued);
   return queued;
 }
+
+async function publishConfirmedWorkspaceMove(
+  host: ThreadWorkspaceOperationHost,
+  initial: ThreadWorkspaceOperationRecord,
+  evidenceMode: "recovery" | "live",
+): Promise<void> {
+  let operation = initial;
+  if (operation.phase !== "move-confirmed") {
+    markWorkspaceOperationUnknown(host, operation, "workspace publication requires a confirmed /move");
+    return;
+  }
+  if (evidenceMode === "recovery") {
+    const evidence = await verifyWorkspaceMoveRecoveryEvidence(host, operation);
+    if ("reason" in evidence) {
+      markWorkspaceOperationUnknown(host, operation, evidence.reason);
+      return;
+    }
+    operation = evidence.operation;
+  } else {
+    const resourceFailure = await verifyWorkspaceMovePublicationResources(operation);
+    if (resourceFailure !== null) {
+      markWorkspaceOperationUnknown(host, operation, resourceFailure);
+      return;
+    }
+  }
+  try {
+    assertWorkspaceOperationSnapshot(host, operation);
+  } catch (error) {
+    markWorkspaceOperationUnknown(
+      host,
+      operation,
+      boundedError(error, "original workspace/binding snapshot changed before move publication"),
+    );
+    return;
+  }
+  const completed = host.store.finishThreadWorkspaceOperation(
+    {
+      ...operation,
+      candidateWorkspace: {
+        ...operation.candidateWorkspace,
+        status: "ready",
+        error: null,
+        projects: operation.candidateWorkspace.projects.map(project => ({ ...project })),
+      },
+    },
+    "complete",
+    true,
+    true,
+  );
+  if (completed === null) {
+    markWorkspaceOperationUnknown(host, operation, "已确认的 /move 无法原子提交");
+  } else {
+    host.releaseThreadWorkspaceOperationBlock(operation.id);
+  }
+}
+
 
 export async function reconcileThreadWorkspaceOperation(
   host: ThreadWorkspaceOperationReconciliationHost,
@@ -2486,23 +2659,31 @@ export async function reconcileThreadWorkspaceOperation(
       return JSON.stringify({ mode: "verify", operation_id: operation.id, state: "unknown", reason: boundedError(error, "original workspace/binding snapshot changed") });
     }
     let recovered: ThreadWorkspaceOperationRecord | null = null;
+    let recoveryFailureReason: string | undefined;
+    const scheduleRecovered = async (
+      candidate: ThreadWorkspaceOperationRecord,
+    ): Promise<ThreadWorkspaceOperationRecord | null> => {
+      const queued = await scheduleVerifiedWorkspaceOperation(host, candidate);
+      if (queued === null) {
+        recoveryFailureReason = host.store.getThreadWorkspaceOperation(host.botUid, operation.id)?.error
+          ?? "exact operation evidence did not allow recovery to be queued";
+      }
+      return queued;
+    };
     if (operation.phase === "project-process-exited") {
       const reconciled = await reconcileExitedProject(host, operation);
       if (reconciled === "created") {
         const current = host.store.getThreadWorkspaceOperation(host.botUid, operation.id);
-        if (current !== null) recovered = await scheduleVerifiedWorkspaceOperation(host, current);
+        if (current !== null) recovered = await scheduleRecovered(current);
       }
     } else if (operation.phase === "move-dispatch-intent" || operation.phase === "move-confirmed") {
-      const confirmedMove = await verifyWorkspaceMoveResult(host, operation);
-      if (confirmedMove !== null) {
-        recovered = await scheduleVerifiedWorkspaceOperation(host, confirmedMove);
-      }
+      recovered = await scheduleRecovered(operation);
     } else if (operation.phase === "accepted" || operation.phase === "project-not-started") {
       if (operation.processIdentity === null && operation.workerLedgerId === null) {
-        recovered = await scheduleVerifiedWorkspaceOperation(host, operation);
+        recovered = await scheduleRecovered(operation);
       }
     } else if (operation.phase === "project-created") {
-      recovered = await scheduleVerifiedWorkspaceOperation(host, operation);
+      recovered = await scheduleRecovered(operation);
     }
     if (recovered !== null) {
       return JSON.stringify({
@@ -2511,17 +2692,19 @@ export async function reconcileThreadWorkspaceOperation(
         state: "queued",
         phase: recovered.phase,
         changed: true,
-        evidence: "the exact original operation receipt/process ledger/session identity was verified; only this same durable operation was scheduled",
+        evidence: "the original binding, exact session lineage (or uninitialized-session path), new-project receipts, and existing aliases were verified; only this operation was scheduled",
       });
     }
-    const abandon = await assessWorkspaceOperationAbandon(host, task, target, operation);
+    const currentOperation = host.store.getThreadWorkspaceOperation(host.botUid, operation.id) ?? operation;
+    const abandon = await assessWorkspaceOperationAbandon(host, task, target, currentOperation);
     return JSON.stringify({
       mode: "verify",
       operation_id: operation.id,
       state: "unknown",
-      phase: operation.phase,
+      phase: currentOperation.phase,
       changed: false,
-      reason: "reason" in abandon ? abandon.reason : "no operation-specific result proves completion or safe non-dispatch",
+      reason: recoveryFailureReason
+        ?? ("reason" in abandon ? abandon.reason : "no operation-specific result proves completion or safe non-dispatch"),
       owner_disposition: "preview is available only for an exact project-process-exited operation with no live worker ledger, unchanged original binding, and no session move; the recorded shared root/entry/aliases plus each path/ref snapshot are shown, retained unclaimed, and rechecked before terminalizing only this operation",
       owner_disposition_available: !("reason" in abandon),
       ...("reason" in abandon
@@ -2678,15 +2861,24 @@ function markWorkspaceOperationUnknown(
   operation: ThreadWorkspaceOperationRecord,
   error: string,
 ): void {
+  const errorMessage = boundedError(error, "thread workspace operation outcome is unknown");
   if (operation.status === "unknown") {
-    host.blockOperationResources(operation);
+    let durable = operation;
+    if (operation.error !== errorMessage) {
+      try {
+        durable = updateWorkspaceOperation(host, operation, { error: errorMessage });
+      } catch {
+        // Keep the existing unknown row and its blocker if another update won the CAS.
+      }
+    }
+    host.blockOperationResources(durable);
     return;
   }
   let durable = operation;
   try {
     durable = updateWorkspaceOperation(host, operation, {
       status: "unknown",
-      error: boundedError(error, "thread workspace operation outcome is unknown"),
+      error: errorMessage,
     });
   } catch {
     // The prior durable running record still blocks the thread; never release an unconfirmed effect.

@@ -229,12 +229,18 @@ test("thread-fork-reconcile does not accept a duplicate-risk answer from a non-o
     const task = harness.service.submitInbound(actionMessage);
     const taskId = await waitForTaskIdForMessage(harness, actionMessage);
     const question = await waitForTaskQuestion(harness, taskId);
+    expect(JSON.parse(question.payload)).toMatchObject({ audience: "owner" });
     const memberAnswer = {
       ...ownerMessage(harness, FORK_GROUP, "fork-reconcile-member-answer", "1"),
       senderId: "member-2",
     };
-    const answered = await submitAndWaitForExactQuestionAnswer(harness, memberAnswer, taskId, question);
-    expect(answered).toMatchObject({ answeredBy: "member-2", answer: "1" });
+    const memberHandoff = await submitAndWaitForIngressHandoff(harness, memberAnswer);
+    expect(memberHandoff.consumerKind).not.toBe("ask");
+    expect(await withStore(harness, store => store.getQuestion(question.id)))
+      .toMatchObject({ state: "pending", answer: null });
+    const ownerAnswer = ownerMessage(harness, FORK_GROUP, "fork-reconcile-owner-answer", "2");
+    const answered = await submitAndWaitForExactQuestionAnswer(harness, ownerAnswer, taskId, question);
+    expect(answered).toMatchObject({ answeredBy: ownerAnswer.senderId, answer: "2" });
     await task;
     await waitForTaskCompletion(harness, taskId);
 
@@ -459,16 +465,24 @@ test("fork preview replays one exact owner receipt only for the same native call
         && question.id !== firstQuestion.id
         && question.id !== freshQuestion.id,
     );
-    const changedPayload = JSON.parse(changedQuestion.payload) as { sourceId?: string };
-    await submitAndWaitForExactQuestionAnswer(
+    const changedPayload = JSON.parse(changedQuestion.payload) as { sourceId?: string; audience?: string };
+    expect(changedPayload.audience).toBe("owner");
+    const memberAnswer = {
+      ...ownerAnswer(harness, "fork-preview-changed-member-answer", "1"),
+      senderId: "member-2",
+    };
+    const memberHandoff = await submitAndWaitForIngressHandoff(harness, memberAnswer);
+    expect(memberHandoff.consumerKind).not.toBe("ask");
+    expect(await withStore(harness, store => store.getQuestion(changedQuestion.id)))
+      .toMatchObject({ state: "pending", answer: null });
+    const changedOwnerAnswer = ownerAnswer(harness, "fork-preview-changed-owner-rejection", "2");
+    const changedAnswered = await submitAndWaitForExactQuestionAnswer(
       harness,
-      {
-        ...ownerAnswer(harness, "fork-preview-changed-member-answer", "1"),
-        senderId: "member-2",
-      },
+      changedOwnerAnswer,
       taskId,
       changedQuestion,
     );
+    expect(changedAnswered).toMatchObject({ answeredBy: changedOwnerAnswer.senderId, answer: "2" });
     await task;
     await waitForTaskCompletion(harness, taskId);
 

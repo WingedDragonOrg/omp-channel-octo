@@ -198,6 +198,7 @@ export class FakeTransport implements ChannelTransport {
   /** Card actions remain opt-in for other tests. */
   cardSupported = false;
   readonly sentCards: SentCard[] = [];
+  cardMessageIdPrefix = "card";
   readonly cardEdits: CardEdit[] = [];
   readonly botEvents: BotEvent[] = [];
   readonly eventFetches: number[] = [];
@@ -750,7 +751,7 @@ export class FakeTransport implements ChannelTransport {
     if (!this.cardSupported) return null;
     if (this.cardSendRefusal?.(frame) === true) return null;
     if (this.cardSendFailure) throw this.cardSendFailure;
-    const messageId = `card-${this.sentCards.length + 1}`;
+    const messageId = `${this.cardMessageIdPrefix}-${this.sentCards.length + 1}`;
     this.sentCards.push({ target, frame, clientMsgNo, messageId });
     this.notifyCardEdit();
     return { messageId };
@@ -2305,7 +2306,8 @@ export async function waitForStatus(
   target: ChatTarget,
   predicate: (status: ChannelStatus) => boolean,
 ): Promise<ChannelStatus> {
-  for (let attempt = 0; attempt < 10000; attempt += 1) {
+  const deadline = process.hrtime.bigint() + 10_000_000_000n;
+  while (process.hrtime.bigint() < deadline) {
     const status = await service.status(target);
     if (predicate(status)) {
       return status;

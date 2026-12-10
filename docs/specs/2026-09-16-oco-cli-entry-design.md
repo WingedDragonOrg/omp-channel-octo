@@ -33,8 +33,9 @@ channel 的日常操作目前散落在四处：`bun run src/cli.ts serve --confi
 
 - `super add`/`super update` 不暴露按服务指定日志路径的参数（stack 里存在 `stdout_logfile`/`stderr_logfile` 字段，但默认 null），服务日志实际写在 `~/.super/logs/<id>.out|.err` 且不轮转；因此 oco 的日志读取只依赖自持文件，Super 那份捕获只是副产品。
 - 探测可用的 Super 数据面：`super export --format json` 给出全部程序的 `name`/`command`/`args`/`cwd`；`super info <program>` 给出 `State:`/`PID:`/`Full Cmd:`/`CWD:`；`super list` 给出程序名与 PID。三者都是本机 CLI 调用，没有稳定的 JSON 状态接口。
-- 同一 Bot 只允许一个实例。`start`、`run` 与 `check` 在注册前经统一原子注册门协调；能由当前 token 的可信记录确定身份时，先独占该 Bot 再注册。身份未知时不猜测旧状态盘中的 uid，只有确认没有在线或状态不可判定的 Bot 锁，才允许在注册门内首次注册并保存真实身份。
-- 新版本 gate、可信绑定与稳定 UID 锁位于当前 OS 账号 canonical home 下的共享 `~/.oco/registration/`，通过系统账号 UID/euid 校验确定，不受 `HOME`/`TMPDIR` 影响。既有 `.oco` 仅验证 owner、非 symlink 且不允许 group/other 写（可保留 `0755`），不修改其权限；注册目录和 stable lock 子目录必须私有，缺失时按 `0700` 新建，既有权限不安全则拒绝。新版本同时持有当前进程 `TMPDIR` 下的旧版兼容锁，以保护同一旧临时目录中的可见实例；无法通过当前 `TMPDIR` 找到的旧版实例不作跨环境兼容承诺。
+- `start`、`run` 与 `check` 在注册前经统一原子注册门协调；可信绑定按当前 API/token 指纹定位，先独占对应 Bot；身份未知时不猜测旧状态盘中的 uid，只有确认没有在线或状态不可判定的 Bot 锁，才允许在注册门内首次注册并保存真实身份。
+- 注册门记录版本化持久化当前 OS 平台与 UID、凭据指纹、attempt、持有进程及 gate 文件 dev/inode；gate 文件阶段只区分未派发与已派发待确认，绑定已落盘由 `bindings.json` 中与同 attempt/fingerprint/UID 匹配的完成证据独立证明，不需改写 gate。SQLite `BEGIN IMMEDIATE` 串行化检查、回收与创建；只有确认旧持有进程已退出且文件身份未变，未派发 gate 或具有同 attempt 绑定证据的 gate 才可回收。未知、活锁、部分记录与旧格式均拒绝猜测；绑定完成证据不能由既有 UID 映射冒认。
+- 新版本的全局注册门、可信绑定与稳定 UID 锁位于当前 OS 账号 canonical home 下的共享 `~/.oco/registration/`，通过系统账号 UID/euid 校验确定，不受 `HOME`/`TMPDIR` 影响。既有 `.oco` 仅验证 owner、非 symlink 且不允许 group/other 写（可保留 `0755`），不修改其权限；注册目录和 stable lock 子目录必须私有，缺失时按 `0700` 新建，既有权限不安全则拒绝。新版本同时持有当前进程 `TMPDIR` 下的旧版兼容锁，以保护同一旧临时目录中的可见实例；无法通过当前 `TMPDIR` 找到的旧版实例不作跨环境兼容承诺。
 - 服务运行期输出全部经 `console.log`/`console.error`；`src/omp/process.ts` 的 watchdog 直接写 `process.stdout`（协议标记），不得被日志层包装。
 - 配置含 `botToken` 时文件权限必须为 `0600`（现有 `loadConfig` 校验），迁移必须保持该权限。
 
@@ -45,7 +46,7 @@ channel 的日常操作目前散落在四处：`bun run src/cli.ts serve --confi
 | `oco` 归属 | `package.json` 的 `bin` 增加 `"oco": "src/cli.ts"`，安装用 `bun link` | 一个程序两个名字，零分叉；`~/.bun/bin` 已在 PATH；软链跟随工作树，与 Super 启动的是同一份代码 |
 | 守护进程识别 | 新增 `src/runtime/supervisor.ts`，`SupervisorTarget` 抽象 + 本期 `kind: "super"`；自动探测，不接受服务名参数、不读 channel 配置 | 部署姿势属于机器环境，不是 channel 配置；写进配置会让同一份代码换机器就要改配置 |
 | 启动动词 | `start` 是唯一的服务进程入口（原 `serve`），`run` 是不参与守护进程的调试入口 | 两个前台动词语义靠"是否参与守护进程"区分；守护进程 Stack 与 launchd 运行 `start`，调试用 `run` |
-| 重复启动 | 注册前取得共享注册门及已知 Bot 的原子独占锁；未知身份只能在没有活动或不确定 Bot 锁时建立身份 | 第二个实例的重新注册会切断在线实例的 WebSocket |
+| 重复启动 | 注册门以稳定 SQLite 写事务串行化获取、旧 gate 回收与新 gate 发布；只有未派发或本次 attempt 已持久绑定的 gate 能安全恢复，随后按已知 UID 配对取得独占锁 | 第二个实例的重新注册会切断在线实例的 WebSocket；未知、活锁或未确认的注册结果不得自动重试 |
 | 日志归属 | 服务自持：`start`/`run` 把 `console` 输出同时写终端与 `~/.oco/logs/channel-YYYY-MM-DD.log` | 不依赖守护进程的日志实现；前台运行也有文件；14 天窗口与附件清理一致 |
 | `restart.command` | 删除 | 与自动探测重复；"未配置"分支不再有意义 |
 | 目录 | `~/.oco/{config,logs}` | 与 `~/.super`、`~/.omp` 同风格；token 不进仓库；跨 worktree 与 checkout 移动稳定 |
@@ -86,7 +87,9 @@ channel 的日常操作目前散落在四处：`bun run src/cli.ts serve --confi
 
 ### 服务进程：`start` 与 `run`
 
-两者执行同一段服务启动逻辑（构建 transport、worker factory、`CoreService`，装日志 tee，等待 SIGINT/SIGTERM），差别只有守护进程参与度。注册前先在经过 UID/euid 校验的当前 OS 账号 canonical home `~/.oco/registration/` 取得跨进程注册门；由先前实际注册结果与当前 token 关联的可信身份可预占 Bot 独占锁，锁持有至服务结束。当前 token 无可信身份时，仅在没有在线或不可判定的 Bot 锁时注册，并在注册门内锁定真实返回身份。可信身份的本协议残留锁仅在确认原进程已退出、配对记录和文件身份未变时回收；旧格式或归属不明的锁、注册结果未知的残留注册门保留并提示核查。
+- `start`、`run` 与 `check` 共用同一注册门。gate 初次记录写入同目录 staging 文件并 fsync 后才 hard-link 发布；记录包含当前 OS 平台/UID、API 与 token 指纹、唯一 attempt、holder PID/进程实例及 gate 文件身份。gate 文件阶段仅为 `not-dispatched` 与 `pending`：`beginRegistration()` 将完整的 pending staging 文件 fsync 后原子替换 gate，并同步目录；成功返回后才允许发送注册请求。`rememberBotUid()` 在严格取得该 UID 锁后，把 `{attempt, fingerprint, botUid}` 完成证据与可信绑定一并原子落盘，不再写第二份 gate 完成状态。既有 v1 UID 映射可用于可信 UID 锁定，但不能充当本次 attempt 的完成证据。
+- gate 获取、核验、阶段替换、回收和新 gate 发布都在 `registration-gate.sqlite` 的 `BEGIN IMMEDIATE` 事务内串行执行。只有 holder 确认已退出、OS/UID 与文件身份匹配，且 gate 未派发，或绑定文件存在与 gate attempt/fingerprint/UID 完全匹配的 durable completion，才可回收；pending 可由同 attempt completion 证明绑定落盘后的中断。活锁或状态不可判定的 Bot 锁、无匹配证据的 pending、文件身份变化、部分记录和旧格式均拒绝回收。旧 gate 先原子移入唯一隔离路径并再次核对 inode/内容，绝不直接按过期路径 unlink。
+- 能从当前 token 可信绑定确定身份时，先独占该 Bot 并保留锁至服务结束；身份未知时，只有确认 stable 与当前 `TMPDIR` 中没有在线或状态不可判定的 Bot 锁，才允许首次注册。绑定 gate 恢复后，各 Bot 仅核验/恢复自己的 UID 锁；另一个已知 Bot 的锁不构成全目录误拦截，旧格式锁仍不猜测回收。
 
 - `start`：守护进程 Stack 与 launchd 运行的就是它。启动时以自身 PID 走一次守护进程探测；命中即注入重启端口，聊天内 `/restart` 与 `channel_control.restart` 因此可用（自迭代路径）；未命中则不注入端口，服务对这些请求回复"未检测到守护进程，无法重启 channel"。
 - `run`：不探测守护进程、不注入重启端口；重复启动拒绝、日志与锁行为与 `start` 相同。调试时不会因为一次 `/restart` 而重启生产实例。
@@ -128,7 +131,7 @@ channel 的日常操作目前散落在四处：`bun run src/cli.ts serve --confi
 | `oco logs` 无日志文件 | 提示日志目录与"尚未产生日志"，退出码 1 |
 | `.envrc` 缺失（`test --card`） | 按既有 acceptance 测试的环境校验报错，退出码透传 |
 | 日志目录不可写 | `start`/`run` 打印一行错误后继续运行 |
-| 前台 `start`/`run` 与常驻实例并存 | 注册 Bot 之前报错退出（退出码 1），在线实例不受影响；已知身份的本协议锁可在确认原进程退出后恢复，无法确认归属的残留锁或注册门须先核查 |
+| 前台 `start`/`run` 与常驻实例并存 | 注册前报错退出（退出码 1），在线实例不受影响；dead holder 的未派发 gate 或具有同 attempt durable completion 的 gate 可在 SQLite 串行事务及文件身份复核后恢复；未知、活锁、无本次绑定证据的 gate、部分记录或旧格式须先核查 |
 
 ## 验收标准
 
@@ -142,7 +145,7 @@ channel 的日常操作目前散落在四处：`bun run src/cli.ts serve --confi
 8. 默认配置路径为 `~/.oco/config/config.json`；旧路径不再被读取；`config.example.json` 不含 `restart` 块；含 `botToken` 的配置文件仍要求 `0600`。
 9. `restart.sh` 已删除；`AGENTS.md`、主规格与运维 skill 不再引用它，且 `oco restart`/`oco status`/`oco logs` 为其记载的操作路径。
 10. `oco run` 启动的进程不提供重启端口：该实例里聊天内 `/restart` 与 `channel_control.restart` 回复"未检测到守护进程，无法重启 channel"；`oco start` 由守护进程拉起时同一请求可用。
-11. 新版本常驻实例运行时，即使另一调用的 `HOME`/`TMPDIR` 不同，再执行 `oco start` 或 `oco check` 也必须在注册前拒绝；全过程不发生 Bot 重复注册，在线实例继续收发。常驻实例异常退出后，已知身份的本协议锁在确认进程退出且记录未变时可恢复启动。
+11. 新版本常驻实例运行时，即使另一调用的 `HOME`/`TMPDIR` 不同，再执行 `oco start` 或 `oco check` 也必须在注册前拒绝；全过程不发生 Bot 重复注册，在线实例继续收发。异常退出后仅未派发 gate 或持有同 attempt 绑定完成证据的 gate 可在确认 holder 退出、OS/UID 与 gate 文件身份一致并经过 SQLite 串行回收后恢复；未知、活锁、旧格式和未确认注册结果均不得自动接管。
 
 ## 未决事项
 

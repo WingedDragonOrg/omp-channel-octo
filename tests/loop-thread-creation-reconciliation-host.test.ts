@@ -198,6 +198,9 @@ async function createScenario(options: ScenarioOptions = {}): Promise<Scenario> 
       currentTask: TaskRecord,
       target: { channelType: 2; channelId: string },
       args: Record<string, unknown>,
+      _signal: AbortSignal,
+      _toolCallId?: string,
+      audience?: "owner",
     ) => {
       questionCount += 1;
       const requested = args.questions as Array<{
@@ -221,6 +224,7 @@ async function createScenario(options: ScenarioOptions = {}): Promise<Scenario> 
           options: question.options,
           multi: question.multi,
           allowFreeText: question.allowFreeText,
+          ...(audience === "owner" ? { audience } : {}),
         }),
       });
       if (!store.answerQuestion(questionId, botUid, target, "1", ownerUid)) {
@@ -274,6 +278,9 @@ async function prepareOwnerApprovedPlan(scenario: Scenario, callId: string): Pro
   }, `${callId}-preview`);
   expect(preview.authorization).toBe("owner approved");
   expect(scenario.questionCount()).toBe(1);
+  const [approval] = scenario.store.listTaskQuestions(approvalTaskId);
+  if (approval === undefined) throw new Error("Loop owner approval question was not persisted");
+  expect(JSON.parse(approval.payload)).toMatchObject({ audience: "owner" });
   return preview.plan_id as string;
 }
 
