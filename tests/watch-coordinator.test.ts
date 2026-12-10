@@ -95,6 +95,7 @@ async function persistFailureNotice(
     path: null,
     fileKind: null,
     clientMsgNo: id,
+    noticeGuard: { kind: "watch-failure", watchId: record.id },
   });
 }
 
@@ -514,7 +515,11 @@ test("three consecutive failures persist one bounded chat notice without creatin
     expect(noticeText).not.toContain("private condition");
     expect(noticeText).not.toContain("collector-failed");
     expect(Buffer.byteLength(noticeText, "utf8")).toBeLessThan(256);
-    expect(store.getOutbox("watch-failed:watch-1")).toMatchObject({ taskId: null, text: noticeText });
+    expect(store.getOutbox("watch-failed:watch-1")).toMatchObject({
+      taskId: null,
+      text: noticeText,
+      noticeGuard: { kind: "watch-failure", watchId: "watch-1" },
+    });
     expect(store.listWatchFailureNotices(botUid, 50)).toEqual([]);
 
     await coordinator.stop();
@@ -572,7 +577,10 @@ test("restart recovery reaching the failure threshold emits the same durable not
       latest: { kind: "failure", code: "interrupted-by-restart" },
     });
     expect(noticeCalls).toBe(1);
-    expect(store.getOutbox("watch-failed:watch-1")).toMatchObject({ taskId: null });
+    expect(store.getOutbox("watch-failed:watch-1")).toMatchObject({
+      taskId: null,
+      noticeGuard: { kind: "watch-failure", watchId: "watch-1" },
+    });
   } finally {
     await coordinator.stop();
     store.close();

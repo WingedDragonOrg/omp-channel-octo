@@ -3,7 +3,12 @@ import { stat } from "node:fs/promises";
 import type { ChannelTransport, ChatTarget, TextEvent, TextMention } from "./contracts.ts";
 import { asAppError, failureText, type AppError } from "./errors.ts";
 import type { ChannelStore } from "./store/index.ts";
-import type { OutboxRecord, TextStreamOutboxCommit, TextStreamOutboxSegment } from "./store/store-records.ts";
+import type {
+  OutboxNoticeGuard,
+  OutboxRecord,
+  TextStreamOutboxCommit,
+  TextStreamOutboxSegment,
+} from "./store/store-records.ts";
 import { parseReplyMemberMarkers, type ReplyTextPart } from "./outbox-mentions.ts";
 import {
   createFileLinkStream,
@@ -15,6 +20,7 @@ import {
   type FileLinkStream,
 } from "./file-links.ts";
 import { streamTargetKey, targetKey } from "./target.ts";
+export type { OutboxNoticeGuard } from "./store/store-records.ts";
 
 const MAX_TEXT_BYTES = 3_000;
 /** 同一条文本流两次编辑之间的最小间隔，合并高频快照。 */
@@ -301,8 +307,8 @@ export interface OutboxDeps {
   botUid(): string | undefined;
   /** 只有已启动的服务才投递；未启动时入队内容留给下一个进程恢复。 */
   started(): boolean;
-  /** 当前 watch 通知聊天权限；未接线时 watch failure notices fail closed. */
-  watchFailureNoticeAllowed?(target: ChatTarget): boolean;
+  /** Revalidates guarded notice authorization and source state at each transport dispatch. */
+  noticeAllowed?(target: ChatTarget, botUid: string, guard: OutboxNoticeGuard): boolean;
   /** Called synchronously after a changed assistant final snapshot is durably committed. */
   onAssistantFinal?(target: ChatTarget, taskId: string, messageId: string, text: string): void;
 }
@@ -312,16 +318,6 @@ export interface OutboxTextEnqueueReceipt {
   wait(signal: AbortSignal): Promise<"sent" | "dead">;
 }
 
-function watchFailureNoticeId(outboxId: string): string | null {
-  const prefix = "watch-failed:";
-  if (!outboxId.startsWith(prefix)) return null;
-  const suffix = outboxId.slice(prefix.length);
-  const lastColon = suffix.lastIndexOf(":");
-  if (lastColon < 0) return suffix.length > 0 ? suffix : null;
-  const segment = suffix.slice(lastColon + 1);
-  const watchId = /^\d+$/u.test(segment) ? suffix.slice(0, lastColon) : suffix;
-  return watchId.length > 0 ? watchId : null;
-}
 
 function stableTextOutboxId(prefix: string, index: number): string {
   return index === 0 ? prefix : `${prefix}:${index}`;
@@ -330,6 +326,18 @@ function stableTextOutboxId(prefix: string, index: number): string {
 export function stableTextOutboxIds(prefix: string, text: string): string[] {
   return splitUtf8(text).map((_chunk, index) => stableTextOutboxId(prefix, index));
 }
+
+function sameNoticeGuard(left: OutboxNoticeGuard | null, right: OutboxNoticeGuard | null): boolean {
+  if (left === null || right === null) return left === right;
+  if (left.kind !== right.kind) return false;
+  if (left.kind === "loop" && right.kind === "loop") {
+    return left.workspaceId === right.workspaceId && left.bindingVersion === right.bindingVersion;
+  }
+  return left.kind === "watch-failure"
+    && right.kind === "watch-failure"
+    && left.watchId === right.watchId;
+}
+
 function deliveryWaitAbortError(signal: AbortSignal): Error {
   return signal.reason instanceof Error ? signal.reason : new Error("outbox delivery wait aborted");
 }
@@ -352,6 +360,12 @@ export interface Outbox {
     taskId: string | null,
     stableIdPrefix?: string,
   ): OutboxTextEnqueueReceipt | void;
+  enqueueNotice(
+    target: ChatTarget,
+    text: string,
+    guard: OutboxNoticeGuard,
+    stableIdPrefix?: string,
+  ): void;
   enqueueStreamText(
     target: ChatTarget,
     taskId: string,
@@ -652,6 +666,25 @@ export function createOutboxDelivery(deps: OutboxDeps): Outbox {
     taskId: string | null,
     stableIdPrefix?: string,
   ): OutboxTextEnqueueReceipt | undefined {
+    return enqueueTextInternal(target, text, taskId, stableIdPrefix, null);
+  }
+
+  function enqueueNotice(
+    target: ChatTarget,
+    text: string,
+    guard: OutboxNoticeGuard,
+    stableIdPrefix?: string,
+  ): void {
+    void enqueueTextInternal(target, text, null, stableIdPrefix, guard);
+  }
+
+  function enqueueTextInternal(
+    target: ChatTarget,
+    text: string,
+    taskId: string | null,
+    stableIdPrefix: string | undefined,
+    noticeGuard: OutboxNoticeGuard | null,
+  ): OutboxTextEnqueueReceipt | undefined {
     const botUid = currentBotUid();
     const ids: string[] = [];
     for (const [index, chunk] of splitUtf8(text).entries()) {
@@ -659,6 +692,11 @@ export function createOutboxDelivery(deps: OutboxDeps): Outbox {
       const clientMsgNo = stableIdPrefix === undefined ? randomUUID() : id;
       const existing = stableIdPrefix === undefined ? null : deps.store.getOutbox(id);
       if (existing !== null) {
+        if (!sameNoticeGuard(existing.noticeGuard, noticeGuard)) {
+          throw new Error(noticeGuard === null
+            ? "stable text outbox identity conflicts with a guarded notice"
+            : "stable notice outbox identity conflicts with a different delivery");
+        }
         if (
           existing.botUid !== botUid
           || existing.channelType !== target.channelType
@@ -680,6 +718,7 @@ export function createOutboxDelivery(deps: OutboxDeps): Outbox {
           path: null,
           fileKind: null,
           clientMsgNo,
+          noticeGuard,
         });
       }
       ids.push(id);
@@ -722,6 +761,22 @@ export function createOutboxDelivery(deps: OutboxDeps): Outbox {
     return drain;
   }
 
+  function noticeAllowed(item: OutboxRecord, target: ChatTarget): boolean {
+    if (item.noticeGuard === null) return true;
+    try {
+      return deps.noticeAllowed?.(target, item.botUid, item.noticeGuard) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  function dropUnauthorizedNotice(item: OutboxRecord, target: ChatTarget): boolean {
+    if (noticeAllowed(item, target)) return false;
+    deps.store.markOutboxDead(item.id, "notice is no longer current or authorized");
+    notifyTextDeliveryChanged(item.id);
+    return true;
+  }
+
   async function flushTargetInternal(
     target: ChatTarget,
     announceUnknown: boolean,
@@ -732,21 +787,6 @@ export function createOutboxDelivery(deps: OutboxDeps): Outbox {
       while (deps.started() && deps.botUid()) {
         const item = deps.store.listPendingOutbox(currentBotUid(), target)[0];
         if (!item) return;
-        const watchId = watchFailureNoticeId(item.id);
-        if (watchId !== null) {
-          let permitted = false;
-          try {
-            permitted = deps.watchFailureNoticeAllowed?.(target) === true
-              && deps.store.isCurrentWatchFailureNotice(currentBotUid(), target, watchId);
-          } catch {
-            permitted = false;
-          }
-          if (!permitted) {
-            deps.store.markOutboxDead(item.id, "watch failure notice is no longer current or authorized");
-            notifyTextDeliveryChanged(item.id);
-            continue;
-          }
-        }
         if (
           item.streamMessageId &&
           !item.remoteMessageId &&
@@ -771,11 +811,14 @@ export function createOutboxDelivery(deps: OutboxDeps): Outbox {
           !item.streamMessageId &&
           !unknownNoticeSent
         ) {
+          if (dropUnauthorizedNotice(item, target)) continue;
           unknownNoticeSent = true;
           await sendUnknownNotice(target, item);
-          // Shutdown can land while the notice is in flight: do not start a real send after it.
+          // Shutdown or revocation can land while the best-effort status notice is in flight.
           if (!deps.started()) return;
         }
+        // Keep the final check adjacent to sendOutbox: no await occurs before its transport call.
+        if (dropUnauthorizedNotice(item, target)) continue;
         let attempted = item;
         try {
           const delivery = await sendOutbox(item, target);
@@ -1015,6 +1058,7 @@ export function createOutboxDelivery(deps: OutboxDeps): Outbox {
     forgetTask,
     releaseIfIdle: releaseTextAbortIfIdle,
     abortAll,
+    enqueueNotice,
     stopTimers,
     settle,
     settleStreamText,

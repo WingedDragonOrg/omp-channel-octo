@@ -432,7 +432,13 @@ export function listWatchFailureNotices(
       `SELECT w.* FROM watches AS w
        WHERE w.bot_uid = ? AND w.state = 'failed' AND w.failures >= 3
          AND w.stop_reason = 'three-consecutive-failures'
-         AND NOT EXISTS (SELECT 1 FROM outbox AS o WHERE o.id = 'watch-failed:' || w.id)
+         AND NOT EXISTS (
+           SELECT 1 FROM outbox AS o
+           WHERE o.bot_uid = w.bot_uid
+             AND o.channel_type = w.channel_type
+             AND o.channel_id = w.channel_id
+             AND o.notice_kind = 'watch-failure' AND o.notice_watch_id = w.id
+         )
        ORDER BY w.id ASC LIMIT ?`,
       [botUid, safeLimit],
     )
@@ -440,7 +446,13 @@ export function listWatchFailureNotices(
       `SELECT w.* FROM watches AS w
        WHERE w.bot_uid = ? AND w.id > ? AND w.state = 'failed' AND w.failures >= 3
          AND w.stop_reason = 'three-consecutive-failures'
-         AND NOT EXISTS (SELECT 1 FROM outbox AS o WHERE o.id = 'watch-failed:' || w.id)
+         AND NOT EXISTS (
+           SELECT 1 FROM outbox AS o
+           WHERE o.bot_uid = w.bot_uid
+             AND o.channel_type = w.channel_type
+             AND o.channel_id = w.channel_id
+             AND o.notice_kind = 'watch-failure' AND o.notice_watch_id = w.id
+         )
        ORDER BY w.id ASC LIMIT ?`,
       [botUid, afterId, safeLimit],
     );

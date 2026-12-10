@@ -21,13 +21,15 @@ export function enqueueOutbox(db: Database, record: OutboxInsert): void {
       ? { text: record.text, mention }
       : null
   );
+  const guard = record.noticeGuard ?? null;
   run(db,
     `INSERT INTO outbox(
        id, bot_uid, channel_type, channel_id, task_id, kind, text, path, file_kind, client_msg_no,
        remote_message_id, stream_message_id, segment_index, desired_version, acked_version,
-       mention_json, stream_final, create_payload_json, state, created_at
+       mention_json, stream_final, create_payload_json,
+       notice_kind, notice_workspace_id, notice_binding_version, notice_watch_id, state, created_at
      )
-     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
     [
       record.id,
       record.botUid,
@@ -47,6 +49,10 @@ export function enqueueOutbox(db: Database, record: OutboxInsert): void {
       mention === null ? null : JSON.stringify(mention),
       record.streamFinal === true ? 1 : 0,
       createPayload === null ? null : JSON.stringify(createPayload),
+      guard?.kind ?? null,
+      guard?.kind === "loop" ? guard.workspaceId : null,
+      guard?.kind === "loop" ? guard.bindingVersion : null,
+      guard?.kind === "watch-failure" ? guard.watchId : null,
       Date.now(),
     ],
   );

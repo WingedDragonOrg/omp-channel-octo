@@ -6,7 +6,7 @@
 import { Database } from "bun:sqlite";
 import type { ChatExecutionState, ChatTarget, TextMention } from "../contracts.ts";
 import { threadParentGroupId } from "../threads/thread-target.ts";
-import type { ContextLedgerRecord, HistoryLedgerRecord, OutboxRecord, OutboxTextPayload, QuestionRecord, TaskRecord, TaskStopIntent } from "./store-records.ts";
+import type { ContextLedgerRecord, HistoryLedgerRecord, OutboxNoticeGuard, OutboxRecord, OutboxTextPayload, QuestionRecord, TaskRecord, TaskStopIntent } from "./store-records.ts";
 import type { WorkerProcess } from "../contracts.ts";
 
 export type SqlValue = string | number | null | Uint8Array;
@@ -539,6 +539,10 @@ export function applySchema(db: Database): void {
       mention_json TEXT,
       stream_final INTEGER NOT NULL DEFAULT 0,
       create_payload_json TEXT,
+      notice_kind TEXT CHECK(notice_kind IS NULL OR notice_kind IN ('loop', 'watch-failure')),
+      notice_workspace_id TEXT,
+      notice_binding_version INTEGER,
+      notice_watch_id TEXT,
       created_at INTEGER NOT NULL,
       sent_at INTEGER
     );
@@ -1008,6 +1012,11 @@ export function applySchema(db: Database): void {
       if (!String(error).includes("duplicate column")) throw error;
     }
   }
+  migrateOutboxNoticeGuards(db);
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS outbox_notice_guard_target
+    ON outbox(bot_uid, channel_type, channel_id, notice_kind, notice_watch_id)
+  `);
   migrateThreadWorkspaceOperationPhases(db);
   migrateThreadWorkspaceCleanupOutcomes(db);
   migrateSchedulerOrder(db);
@@ -1406,6 +1415,57 @@ function migrateThreadWorkspaceCleanupOutcomes(db: Database): void {
     }
   });
 }
+// Atomically add guard columns and classify only exact legacy watch alerts once. The ID range hits
+// the outbox primary key; matching the stable ID, recipient-independent payload and client number
+// also keeps deleted watches guarded so recovery can never reinterpret their alerts as ordinary text.
+function migrateOutboxNoticeGuards(db: Database): void {
+  const outboxColumns = new Set(
+    query(db, "PRAGMA table_info(outbox)").map((row) => asString(row.name)),
+  );
+  const migrationDone = query(
+    db,
+    "SELECT 1 FROM meta WHERE key = ?",
+    ["outbox_notice_guard_migration"],
+  ).length > 0;
+  const noticeColumns = [
+    [
+      "notice_kind",
+      "notice_kind TEXT CHECK(notice_kind IS NULL OR notice_kind IN ('loop', 'watch-failure'))",
+    ],
+    ["notice_workspace_id", "notice_workspace_id TEXT"],
+    ["notice_binding_version", "notice_binding_version INTEGER"],
+    ["notice_watch_id", "notice_watch_id TEXT"],
+  ] as const;
+  if (migrationDone && noticeColumns.every(([name]) => outboxColumns.has(name))) return;
+
+  transaction(db, () => {
+    for (const [name, definition] of noticeColumns) {
+      if (!outboxColumns.has(name)) db.exec(`ALTER TABLE outbox ADD COLUMN ${definition}`);
+    }
+    run(db, `
+      UPDATE outbox
+      SET notice_kind = 'watch-failure',
+          notice_watch_id = substr(id, length('watch-failed:') + 1)
+      WHERE notice_kind IS NULL
+        AND notice_workspace_id IS NULL
+        AND notice_binding_version IS NULL
+        AND notice_watch_id IS NULL
+        AND id > 'watch-failed:'
+        AND id < 'watch-failed;'
+        AND task_id IS NULL
+        AND kind = 'text'
+        AND client_msg_no = id
+        AND text = 'watch:' || substr(id, length('watch-failed:') + 1)
+          || ' 已连续三次采集或判定失败，已自动停止。使用 /watch '
+          || substr(id, length('watch-failed:') + 1) || ' 查看最近一次失败原因。'
+    `);
+    run(db,
+      `INSERT INTO meta(key, value) VALUES('outbox_notice_guard_migration', '1')
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    );
+  });
+}
+
 
 
 function migrateThreadListen(db: Database): void {
@@ -1681,6 +1741,39 @@ function createPayloadFromJson(value: unknown): OutboxTextPayload | null {
   }
 }
 
+function outboxNoticeGuardFromRow(row: SqlRow): OutboxNoticeGuard | null {
+  const kind = asNullableString(row.notice_kind);
+  const workspaceId = asNullableString(row.notice_workspace_id);
+  const watchId = asNullableString(row.notice_watch_id);
+  const bindingVersion = row.notice_binding_version === null || row.notice_binding_version === undefined
+    ? null
+    : asNumber(row.notice_binding_version);
+
+  if (kind === null) {
+    if (workspaceId !== null || watchId !== null || bindingVersion !== null) {
+      throw new Error("outbox notice guard fields are incomplete");
+    }
+    return null;
+  }
+  if (
+    kind === "watch-failure"
+    && watchId !== null
+    && watchId.length > 0
+    && workspaceId === null
+    && bindingVersion === null
+  ) return { kind, watchId };
+  if (
+    kind === "loop"
+    && workspaceId !== null
+    && workspaceId.length > 0
+    && watchId === null
+    && bindingVersion !== null
+    && Number.isSafeInteger(bindingVersion)
+    && bindingVersion >= 1
+  ) return { kind, workspaceId, bindingVersion };
+  throw new Error("outbox notice guard is invalid");
+}
+
 export function outboxFromRow(row: SqlRow): OutboxRecord {
   const kind = row.kind === "file" ? "file" : "text";
   const fileKind = row.file_kind === "image" || row.file_kind === "file" ? row.file_kind : null;
@@ -1707,6 +1800,7 @@ export function outboxFromRow(row: SqlRow): OutboxRecord {
     mention: mentionFromJson(row.mention_json),
     streamFinal: asNumber(row.stream_final) !== 0,
     createPayload: createPayloadFromJson(row.create_payload_json),
+    noticeGuard: outboxNoticeGuardFromRow(row),
   };
 }
 

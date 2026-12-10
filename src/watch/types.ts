@@ -113,7 +113,7 @@ export interface WatchCoordinatorOptions {
   judge: WatchJudge | undefined;
   permitted: (target: ChatTarget) => boolean;
   deliver: (record: WatchRecord, text: string) => Promise<string | null>;
-  /** Resolves once durably enqueued as `watch-failed:<id>`; outbox delivery is independent. */
+  /** Resolves once the guarded failure notice is durably enqueued; outbox delivery is independent. */
   notifyFailure: (record: WatchRecord, text: string) => Promise<void>;
   acquireUse: (record: WatchRecord) => Promise<(() => void) | undefined>;
   now?: () => number;

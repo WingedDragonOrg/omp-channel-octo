@@ -360,6 +360,10 @@ export interface OutboxTextPayload {
   text: string;
   mention: TextMention | null;
 }
+export type OutboxNoticeGuard =
+  | { readonly kind: "loop"; readonly workspaceId: string; readonly bindingVersion: number }
+  | { readonly kind: "watch-failure"; readonly watchId: string };
+
 
 export interface OutboxRecord extends ChatTarget {
   id: string;
@@ -381,6 +385,7 @@ export interface OutboxRecord extends ChatTarget {
   mention: TextMention | null;
   streamFinal: boolean;
   createPayload: OutboxTextPayload | null;
+  noticeGuard: OutboxNoticeGuard | null;
 }
 
 export interface TextStreamOutboxSegment {
@@ -411,6 +416,7 @@ export type OutboxInsert = Omit<
   | "mention"
   | "streamFinal"
   | "createPayload"
+  | "noticeGuard"
 > & {
   remoteMessageId?: string | null;
   streamMessageId?: string | null;
@@ -420,6 +426,7 @@ export type OutboxInsert = Omit<
   mention?: TextMention | null;
   streamFinal?: boolean;
   createPayload?: OutboxTextPayload | null;
+  noticeGuard?: OutboxNoticeGuard | null;
 };
 
 /** 关闭原因：`cancelled`＝用户 `/cancel`，`interrupted`＝用户 `/interrupt`，`ended`＝生命周期收尾。 */

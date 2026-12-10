@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -235,7 +236,7 @@ test("listing is paged and does not include command or evidence payloads", async
   }
 });
 
-test("failure notice candidates are exact-bot, cursor-paged, and suppressed by any stable outbox row", async () => {
+test("failure notice candidates are exact-bot, cursor-paged, and suppressed by a matching guarded outbox row", async () => {
   const root = await tempRoot();
   const store = await openChannelStore(root);
   try {
@@ -273,10 +274,11 @@ test("failure notice candidates are exact-bot, cursor-paged, and suppressed by a
         channelId: target.channelId,
         taskId: null,
         kind: "text",
-        text: "bounded notice",
+        text: `watch:${watchId} 已连续三次采集或判定失败，已自动停止。使用 /watch ${watchId} 查看最近一次失败原因。`,
         path: null,
         fileKind: null,
         clientMsgNo: id,
+        noticeGuard: { kind: "watch-failure", watchId },
       });
       if (state === "sent") store.markOutboxSent(id);
       else store.markOutboxDead(id, "delivery exhausted");
@@ -443,6 +445,74 @@ test("a late unknown result after stop persists a blocker without reviving the t
     expect(store.claimDueWatches(200)).toEqual([]);
   } finally {
     store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+test("legacy watch-failure rows remain guarded after chat deletion without claiming ordinary prefixed messages", async () => {
+  const root = await tempRoot();
+  let store = await openChannelStore(root);
+  let storeClosed = false;
+  const id = "legacy-watch-id";
+  const noticeId = `watch-failed:${id}`;
+  const text = `watch:${id} 已连续三次采集或判定失败，已自动停止。使用 /watch ${id} 查看最近一次失败原因。`;
+  try {
+    store.createWatch(watch({
+      id,
+      failures: 3,
+      state: "failed",
+      stopReason: "three-consecutive-failures",
+    }));
+    store.enqueueOutbox({
+      id: noticeId,
+      botUid,
+      ...target,
+      taskId: null,
+      kind: "text",
+      text,
+      path: null,
+      fileKind: null,
+      clientMsgNo: noticeId,
+    });
+    store.enqueueOutbox({
+      id: "watch-failed:ordinary-message",
+      botUid,
+      ...target,
+      taskId: null,
+      kind: "text",
+      text: "ordinary message",
+      path: null,
+      fileKind: null,
+      clientMsgNo: "watch-failed:ordinary-message",
+    });
+    store.deleteWatchChat(botUid, target, 500);
+    store.close();
+    storeClosed = true;
+
+    const legacy = new Database(join(root, "channel.sqlite"));
+    try {
+      legacy.exec("DELETE FROM meta WHERE key = 'outbox_notice_guard_migration'");
+      legacy.exec("DROP INDEX outbox_notice_guard_target");
+      legacy.exec("ALTER TABLE outbox DROP COLUMN notice_watch_id");
+      legacy.exec("ALTER TABLE outbox DROP COLUMN notice_binding_version");
+      legacy.exec("ALTER TABLE outbox DROP COLUMN notice_workspace_id");
+      legacy.exec("ALTER TABLE outbox DROP COLUMN notice_kind");
+    } finally {
+      legacy.close();
+    }
+
+    store = await openChannelStore(root);
+    storeClosed = false;
+    expect(store.getOutbox(noticeId)).toMatchObject({
+      state: "pending",
+      noticeGuard: { kind: "watch-failure", watchId: id },
+    });
+    expect(store.getOutbox("watch-failed:ordinary-message")).toMatchObject({
+      text: "ordinary message",
+      noticeGuard: null,
+    });
+    expect(store.isCurrentWatchFailureNotice(botUid, target, id)).toBe(false);
+  } finally {
+    if (!storeClosed) store.close();
     await rm(root, { recursive: true, force: true });
   }
 });

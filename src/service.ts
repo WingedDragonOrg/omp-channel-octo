@@ -143,7 +143,7 @@ import { readRepositoryHead, readWorkspaceChanges, readWorkspaceGitState } from 
 import { memberSnapshotFor, normalizeAgentMembers, type AgentContext, type AgentMemberSnapshot } from "./session/agent-context.ts";
 import { threadShortId, threadParentGroupId } from "./threads/thread-target.ts";
 import { createBotEventLoop, type BotEventLoop } from "./bot-events.ts";
-import { createOutboxDelivery, splitUtf8, type Outbox } from "./outbox.ts";
+import { createOutboxDelivery, splitUtf8, type Outbox, type OutboxNoticeGuard } from "./outbox.ts";
 import { createHostTools, type HostToolHost } from "./host-tools.ts";
 import { InboundMaterializer } from "./inbound/inbound-materializer.ts";
 import {
@@ -848,7 +848,7 @@ class CoreService implements ChannelService {
       onAssistantFinal: (target, taskId, messageId, text) => {
         this.observeAssistantReference(target, taskId, messageId, text);
       },
-      watchFailureNoticeAllowed: target => this.isWatchTargetPermitted(target),
+      noticeAllowed: (target, botUid, guard) => this.isNoticeAllowed(target, botUid, guard),
     });
     this.researchReports = createResearchReportStore({
       rootDir: researchReportsRoot(options.config.stateDir),
@@ -1182,11 +1182,15 @@ class CoreService implements ChannelService {
     this.lock = lock;
     await registration.rememberBotUid(identity.uid);
     await registration.releaseGate();
-    this.bot = identity;
     let watchStarted = false;
     let sourceWatchStarted = false;
     let scheduleStartupAttempted = false;
     try {
+      const expectedBotUid = this.options.stateMigrationBotUid;
+      if (expectedBotUid !== undefined && identity.uid !== expectedBotUid) {
+        throw new Error("注册返回的 Bot 身份与迁移数据库不一致，拒绝启动");
+      }
+      this.bot = identity;
       this.store.setBotUid(identity.uid);
       this.store.releaseOrphanedReviewClaims(identity.uid);
       if (this.options.loop && this.loopController === undefined) {
@@ -1211,8 +1215,8 @@ class CoreService implements ChannelService {
               onWorkerSteerAccepted,
             ),
           isStopping: () => this.stopping,
-          notifyFault: (groupId) => this.notifyLoopRouteFault(groupId),
-          notifyScanFault: binding => this.notifyLoopScanFault(binding),
+          notifyFault: binding => this.notifyLoopFault(binding, "Loop 关联子区暂不可用；相关变化已保留，恢复后会继续交付。"),
+          notifyScanFault: binding => this.notifyLoopFault(binding, "Loop 工作区扫描持续失败；已保留上次完整快照，请检查连接或权限。"),
         });
       }
       if (this.stopping) throw new Error("channel 正在停止");
@@ -7341,77 +7345,29 @@ class CoreService implements ChannelService {
     }
   }
 
-  private async notifyLoopRouteFault(groupId: string): Promise<void> {
-    const botUid = this.bot?.uid;
-    if (this.stopping || botUid === undefined || !this.store.getOwnerId(botUid)?.trim()) return;
-    const target: ChatTarget = { channelType: 2, channelId: groupId };
-    if (!this.authorization.isPermittedChat(target)) return;
-    await this.outbox.enqueueText(
-      target,
-      "Loop 关联子区暂不可用；相关变化已保留，恢复后会继续交付。",
-      null,
-    );
+  private isNoticeAllowed(target: ChatTarget, botUid: string, guard: OutboxNoticeGuard): boolean {
+    if (this.stopping || this.bot?.uid !== botUid) return false;
+    if (guard.kind === "watch-failure") {
+      return this.isWatchTargetPermitted(target)
+        && this.store.isCurrentWatchFailureNotice(botUid, target, guard.watchId);
+    }
+    if (target.channelType !== 2 || !this.store.getOwnerId(botUid)?.trim()
+      || !this.authorization.isPermittedChat(target)) return false;
+    const current = this.store.getLoopBinding(botUid, target.channelId);
+    return current?.workspaceId === guard.workspaceId && current.version === guard.bindingVersion;
   }
 
-  private async notifyLoopScanFault(binding: LoopBinding): Promise<void> {
-    const botUid = this.bot?.uid;
-    const ownerId = botUid === undefined ? "" : this.store.getOwnerId(botUid)?.trim() ?? "";
+  private async notifyLoopFault(binding: LoopBinding, text: string): Promise<void> {
     const target: ChatTarget = { channelType: 2, channelId: binding.groupId };
-    const currentBinding = this.store.getLoopBinding(binding.botUid, binding.groupId);
-    if (
-      this.stopping
-      || botUid !== binding.botUid
-      || ownerId.length === 0
-      || currentBinding === null
-      || currentBinding.workspaceId !== binding.workspaceId
-      || currentBinding.version !== binding.version
-      || !this.authorization.isPermittedChat(target)
-    ) return;
-    this.outbox.enqueueText(
-      target,
-      "Loop 工作区扫描持续失败；已保留上次完整快照，请检查连接或权限。",
-      null,
-    );
-    void this.outbox.flush(target).catch(() => {});
+    const guard = { kind: "loop", workspaceId: binding.workspaceId, bindingVersion: binding.version } as const;
+    if (this.isNoticeAllowed(target, binding.botUid, guard)) this.outbox.enqueueNotice(target, text, guard);
   }
 
   private async notifyWatchFailure(record: WatchRecord, text: string): Promise<void> {
-    const botUid = this.bot?.uid;
-    const id = `watch-failed:${record.id}`;
-    if (
-      this.stopping
-      || botUid === undefined
-      || botUid !== record.botUid
-      || !this.isWatchTargetPermitted(record.target)
-      || !this.store.isCurrentWatchFailureNotice(botUid, record.target, record.id)
-      || this.store.isWatchChatDeleted(botUid, record.target)
-    ) return;
-    const existing = this.store.getOutbox(id);
-    if (existing !== null) {
-      if (
-        existing.botUid !== botUid
-        || existing.channelType !== record.target.channelType
-        || existing.channelId !== record.target.channelId
-        || existing.taskId !== null
-        || existing.kind !== "text"
-        || existing.text !== text
-        || existing.clientMsgNo !== id
-      ) throw new Error("watch failure notice identity conflicts with an existing outbox row");
-    } else {
-      this.store.enqueueOutbox({
-        id,
-        botUid,
-        channelType: record.target.channelType,
-        channelId: record.target.channelId,
-        taskId: null,
-        kind: "text",
-        text,
-        path: null,
-        fileKind: null,
-        clientMsgNo: id,
-      });
+    const guard = { kind: "watch-failure", watchId: record.id } as const;
+    if (this.isNoticeAllowed(record.target, record.botUid, guard)) {
+      this.outbox.enqueueNotice(record.target, text, guard, `watch-failed:${record.id}`);
     }
-    void this.outbox.flush(record.target).catch(() => {});
   }
 
   private async deliverLoopInput(
