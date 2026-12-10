@@ -1994,38 +1994,56 @@ test("a timed-out question set stops the turn once and keeps every row answerabl
   }
 });
 
-test.each(["single", "set"] as const)("text answers before the %s card receipt are rendered when it binds", async (kind) => {
-  const published = Promise.withResolvers<void>();
-  const receiptGate = Promise.withResolvers<void>();
+test.each([
+  ["single", "delivered"], ["single", "refused"],
+  ["set", "delivered"], ["set", "refused"],
+])("ordinary input stays queued until the %s ask is visible (%s card)", async (kind, outcome) => {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
   const questions = kind === "single"
     ? [{ id: "first", question: "First question?" }]
     : [{ id: "first", question: "First question?" }, { id: "second", question: "Second question?" }];
-  const harness = await startAskHarness(questions, {
-    setup: (transport) => {
-      const send = transport.sendCard.bind(transport);
-      transport.sendCard = async (...args) => {
-        const receipt = await send(...args);
-        published.resolve();
-        await receiptGate.promise;
-        return receipt;
-      };
+  const transport = new FakeTransport();
+  transport.cardSupported = true;
+  const send = transport.sendCard.bind(transport);
+  transport.sendCard = async (...args) => {
+    const receipt = outcome === "refused" ? null : await send(...args);
+    started.resolve();
+    await release.promise;
+    return receipt;
+  };
+  const harness = await createCoreHarness({
+    transport,
+    prompt: async ({ text, append, promptContext }) => {
+      if (text !== "ask") return;
+      const ask = promptContext!.tools!.find(tool => tool.name === "ask")!;
+      await append("answer.log", await ask.execute({ questions }, new AbortController().signal));
     },
   });
+  const target: ChatTarget = { channelType: 1, channelId: "held-card" };
+  const store = await openChannelStore(harness.stateDir);
   try {
-    const target: ChatTarget = { channelType: 1, channelId: `late-text-${kind}` };
+    store.setChatMode(harness.bot.uid, target, "queue");
     await submitAndWaitForIngressHandoff(harness, inbound({ ...target, text: "ask" }));
-    await published.promise;
-    await submitAndWaitForIngressHandoff(harness, inbound({ ...target, text: "receipt-answer" }));
-    receiptGate.resolve();
-    await waitForStatus(harness.service, target, (status) => status.state === "completed");
-    const edit = harness.transport.cardEdits.at(-1);
-    expect(edit).toBeDefined();
-    const replies = answeredTexts(edit!.frame.card);
-    expect(replies).toHaveLength(questions.length);
-    for (const reply of replies) expect(reply).toContain("receipt-answer");
-    expect(cardActions(edit!)).toEqual([]);
+    await started.promise;
+    await submitAndWaitForIngressHandoff(harness, inbound({ ...target, messageId: "ordinary", text: "separate request" }));
+    expect(store.getTaskByMessageId(harness.bot.uid, target, "ordinary")?.state).toBe("queued");
+    expect(store.listPendingQuestions(harness.bot.uid, target)).toHaveLength(questions.length);
+    release.resolve();
+    if (outcome === "refused") {
+      await waitForQuestionTextDelivery(harness, target);
+    } else {
+      await waitForStatus(harness.service, target, () =>
+        store.listPendingQuestions(harness.bot.uid, target).every(q => q.cardMessageId !== null));
+    }
+    await submitAndWaitForIngressHandoff(harness, inbound({ ...target, text: "confirmed answer" }));
+    await waitForTaskMessageState(harness, target, "ordinary", "completed");
+    expect(await readAnswers(harness)).toMatchObject({
+      answers: questions.map(({ id }) => ({ id, answer: "confirmed answer" })),
+    });
   } finally {
-    receiptGate.resolve();
+    release.resolve();
+    store.close();
     await closeCoreHarness(harness);
   }
 });
@@ -2421,39 +2439,6 @@ test("a partial editor set keeps defaults and records an explicitly empty answer
       ],
     });
   } finally {
-    await closeCoreHarness(harness);
-  }
-});
-
- 
-test("a text answer to a published card is not re-asked while its receipt binds", async () => {
-  const sending = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  const harness = await startAskHarness({ id: "fallback", question: "Pending fallback question?" }, {
-    setup: (transport) => {
-      const send = transport.sendCard.bind(transport);
-      transport.sendCard = async (...args) => {
-        const receipt = await send(...args);
-        sending.resolve();
-        await release.promise;
-        return receipt;
-      };
-    },
-  });
-  try {
-    const target: ChatTarget = { channelType: 1, channelId: "late-declined-card" };
-    await submitAndWaitForIngressHandoff(harness, inbound({ ...target, text: "ask" }));
-    await sending.promise;
-    expect(harness.transport.sentCards).toHaveLength(1);
-    await submitAndWaitForIngressHandoff(harness, inbound({ ...target, text: "recorded-answer" }));
-    release.resolve();
-    await waitForStatus(harness.service, target, (status) => status.state === "completed");
-    expect(sentToChat(harness.transport, target)).toHaveLength(0);
-    expect(await readAnswers(harness)).toMatchObject({
-      answers: [{ id: "fallback", answer: "recorded-answer", answeredBy: "owner-1" }],
-    });
-  } finally {
-    release.resolve();
     await closeCoreHarness(harness);
   }
 });

@@ -144,6 +144,92 @@ function parseQuestionPayload(question: QuestionRecord): Record<string, unknown>
     return null;
   }
 }
+
+/** Exact two-choice question contract shared by owner-approval prompts and their stored receipt checks. */
+export interface OwnerApprovalQuestionSpec {
+  readonly id: string;
+  readonly question: string;
+  readonly options: readonly [
+    { readonly id: "1"; readonly label: string },
+    { readonly id: "2"; readonly label: string },
+  ];
+  readonly multi: false;
+  readonly allowFreeText: false;
+}
+
+export function ownerApprovalQuestionSpec(
+  id: string,
+  question: string,
+  approveLabel: string,
+  rejectLabel: string,
+): OwnerApprovalQuestionSpec {
+  return {
+    id,
+    question,
+    options: [
+      { id: "1", label: approveLabel },
+      { id: "2", label: rejectLabel },
+    ],
+    multi: false,
+    allowFreeText: false,
+  };
+}
+
+export function exactOwnerApprovalReceipt(
+  store: Pick<ChannelStore, "listTaskQuestions">,
+  request: {
+    botUid: string;
+    taskId: string;
+    approvalChannelId: string | null;
+    approval: OwnerApprovalQuestionSpec;
+    ownerId: string | null;
+  },
+): QuestionRecord | null {
+  if (
+    request.approvalChannelId === null
+    || request.ownerId === null
+    || request.ownerId.length === 0
+  ) return null;
+  const matches: Array<{ question: QuestionRecord; payload: Record<string, unknown> }> = [];
+  for (const question of store.listTaskQuestions(request.taskId)) {
+    const payload = parseQuestionPayload(question);
+    if (payload?.sourceId === request.approval.id) matches.push({ question, payload });
+  }
+  if (matches.length !== 1) return null;
+  const { question, payload } = matches[0]!;
+  const options = payload.options;
+  const [approve, reject] = request.approval.options;
+  if (
+    question.botUid !== request.botUid
+    || question.taskId !== request.taskId
+    || question.channelType !== 2
+    || question.channelId !== request.approvalChannelId
+    || payload.question !== request.approval.question
+    || payload.multi !== request.approval.multi
+    || payload.allowFreeText !== request.approval.allowFreeText
+    || !Array.isArray(options)
+    || options.length !== 2
+  ) return null;
+  const storedApprove = options[0];
+  const storedReject = options[1];
+  if (
+    storedApprove === null
+    || typeof storedApprove !== "object"
+    || Array.isArray(storedApprove)
+    || storedReject === null
+    || typeof storedReject !== "object"
+    || Array.isArray(storedReject)
+    || (storedApprove as Record<string, unknown>).id !== approve.id
+    || (storedApprove as Record<string, unknown>).label !== approve.label
+    || (storedReject as Record<string, unknown>).id !== reject.id
+    || (storedReject as Record<string, unknown>).label !== reject.label
+    || question.state !== "answered"
+    || question.answeredBy !== request.ownerId
+    || question.answer !== approve.id
+  ) return null;
+  return question;
+}
+
 function questionTextOutboxIds(payload: Record<string, unknown>): string[] | null {
   const ids = payload.textOutboxIds;
   if (!Array.isArray(ids) || ids.length === 0 || !ids.every((id) => typeof id === "string")) {
@@ -420,7 +506,7 @@ export function createQuestionDesk(deps: QuestionDeskDeps): QuestionDesk {
       taskCanStillDeliver: boolean;
     }> = [];
     for (const question of questions) {
-      if (question.cardMessageId !== null || sendingQuestions.has(question.id)) {
+      if (question.cardMessageId !== null) {
         routedIds.add(question.id);
         continue;
       }
@@ -962,31 +1048,57 @@ function settleQuietly(specs: readonly AskSpec[]): void {
  */
 function claimRecoveredQuestions(taskId: string, specs: AskSpec[], call: AskCall): void {
   const groups = recoveryQuestions.get(taskId);
-  if (groups === undefined) return;
-  // 精确身份是权威：同一个工具调用 id 的组一定优先，且这一轮不再去语义认领别组的行——同一个调用
-  // 重执行的参数与首执行一致，对不上就说明这不是可复用的那一轮，重新提问比错认安全。
   const exact = call.toolCallId === null
     ? undefined
-    : groups.find((group) => group.toolCallId === call.toolCallId);
+    : groups?.find((group) => group.toolCallId === call.toolCallId);
   if (exact !== undefined) {
     const claimed = matchGroup(exact, specs, true);
     if (claimed === undefined) {
-      // 同一个工具调用的重执行参数与首执行一致；对不上说明这不是可复用的那一轮，明确失败，
-      // 绝不另起一张新题把旧行留在恢复里。
       throw new Error("同一工具调用的重执行与原提问不一致：没有可复用的提问行");
     }
     takeOver(exact, claimed, specs, call, false);
     return;
   }
+  // The recovery map is only a startup snapshot; persisted native call identity also covers
+  // retries after an answer has settled or when no recovery snapshot was initialized.
+  if (claimPersistedCallQuestions(taskId, specs, call)) return;
+  if (groups === undefined) return;
   // 语义认领：最近一轮优先——续跑的调用对应的是被中断的那一次，不是同一任务更早的提问。
   for (const group of [...groups].reverse()) {
-    if (group === exact || !group.recoverable) continue;
+    if (!group.recoverable) continue;
     const claimed = matchGroup(group, specs, false);
     if (claimed !== undefined) {
       takeOver(group, claimed, specs, call, true);
       return;
     }
   }
+}
+
+function claimPersistedCallQuestions(taskId: string, specs: AskSpec[], call: AskCall): boolean {
+  if (call.toolCallId === null) return false;
+  const entries: RecoveredQuestion[] = [];
+  for (const question of deps.store.listTaskQuestions(taskId)) {
+    const payload = parseQuestionPayload(question);
+    if (payload?.toolCallId !== call.toolCallId) continue;
+    entries.push({
+      questionId: question.id,
+      identity: questionIdentity(payload, payloadSourceId(payload)),
+      claimed: false,
+    });
+  }
+  if (entries.length === 0) return false;
+  const group: RecoveredGroup = {
+    callKey: call.key,
+    toolCallId: call.toolCallId,
+    recoverable: false,
+    entries,
+  };
+  const claimed = entries.length === specs.length ? matchGroup(group, specs, true) : undefined;
+  if (claimed === undefined) {
+    throw new Error("同一工具调用的重执行与原提问不一致：没有可复用的提问行");
+  }
+  takeOver(group, claimed, specs, call, false);
+  return true;
 }
 
 /**

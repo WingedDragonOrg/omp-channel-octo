@@ -364,6 +364,134 @@ test("thread-fork-reconcile requires a fresh preview when the remote candidate l
     if (harness) await closeCoreHarness(harness);
   }
 }, 120_000);
+test("fork preview replays one exact owner receipt only for the same native call and snapshot", async () => {
+  const actionText = "replay fork preview with its original tool call";
+  const nativeToolCallId = "fork-preview-native-call-1";
+  let harness: CoreHarness | undefined;
+  let transport: ForkTestTransport | undefined;
+  let original: ThreadForkRecord | undefined;
+  let replay: {
+    first?: { state?: string; plan_id?: string };
+    sameCall?: { state?: string; plan_id?: string };
+    freshCall?: { state?: string; plan_id?: string };
+    freshReplay?: { state?: string; plan_id?: string };
+    changedSnapshot?: { state?: string; plan_id?: string };
+    changedReplay?: { state?: string; plan_id?: string };
+  } = {};
+  const prompt: FakePrompt = async ({ promptContext, text }) => {
+    if (!text.includes(actionText)) return;
+    const management = toolsOf(promptContext).find(({ name }) => name === "octo_management");
+    if (!management || !transport || !original) throw new Error("fork replay fixture is incomplete");
+    const signal = new AbortController().signal;
+    const base = { action: "thread-fork-reconcile", operation_id: original.id, mode: "preview" };
+    replay.first = JSON.parse(await management.execute(
+      base,
+      signal,
+      nativeToolCallId,
+    )) as { state?: string; plan_id?: string };
+    replay.sameCall = JSON.parse(await management.execute(
+      base,
+      signal,
+      nativeToolCallId,
+    )) as { state?: string; plan_id?: string };
+
+    replay.freshCall = JSON.parse(await management.execute(
+      base,
+      signal,
+      "fork-preview-native-call-2",
+    )) as { state?: string; plan_id?: string };
+    replay.freshReplay = JSON.parse(await management.execute(
+      base,
+      signal,
+      "fork-preview-native-call-2",
+    )) as { state?: string; plan_id?: string };
+    const candidates = await transport.listThreads(FORK_GROUP.channelId);
+    transport.setThreads(FORK_GROUP.channelId, [
+      ...candidates,
+      threadSummary(FORK_GROUP.channelId, "fork-preview-late-candidate", original.name),
+    ]);
+    replay.changedSnapshot = JSON.parse(await management.execute(
+      base,
+      signal,
+      nativeToolCallId,
+    )) as { state?: string; plan_id?: string };
+    replay.changedReplay = JSON.parse(await management.execute(
+      base,
+      signal,
+      nativeToolCallId,
+    )) as { state?: string; plan_id?: string };
+  };
+
+  try {
+    const prepared = await createUnknownForkHarness(prompt);
+    harness = prepared.harness;
+    transport = prepared.transport;
+    original = prepared.original;
+    const actionMessage = ownerMessage(harness, FORK_GROUP, "fork-preview-native-replay", actionText);
+    const task = harness.service.submitInbound(actionMessage);
+    const taskId = await waitForTaskIdForMessage(harness, actionMessage);
+    const firstQuestion = await waitForTaskQuestion(harness, taskId);
+    const firstPayload = JSON.parse(firstQuestion.payload) as { sourceId?: string };
+    await submitAndWaitForExactQuestionAnswer(
+      harness,
+      ownerAnswer(harness, "fork-preview-first-owner-answer", "1"),
+      taskId,
+      firstQuestion,
+    );
+
+    const freshQuestion = await waitForTaskQuestion(
+      harness,
+      taskId,
+      question => question.state === "pending" && question.id !== firstQuestion.id,
+    );
+    const freshPayload = JSON.parse(freshQuestion.payload) as { sourceId?: string };
+    await submitAndWaitForExactQuestionAnswer(
+      harness,
+      ownerAnswer(harness, "fork-preview-fresh-owner-rejection", "2"),
+      taskId,
+      freshQuestion,
+    );
+
+    const changedQuestion = await waitForTaskQuestion(
+      harness,
+      taskId,
+      question => question.state === "pending"
+        && question.id !== firstQuestion.id
+        && question.id !== freshQuestion.id,
+    );
+    const changedPayload = JSON.parse(changedQuestion.payload) as { sourceId?: string };
+    await submitAndWaitForExactQuestionAnswer(
+      harness,
+      {
+        ...ownerAnswer(harness, "fork-preview-changed-member-answer", "1"),
+        senderId: "member-2",
+      },
+      taskId,
+      changedQuestion,
+    );
+    await task;
+    await waitForTaskCompletion(harness, taskId);
+
+    expect(replay.first).toMatchObject({ state: "owner-approved" });
+    expect(replay.sameCall).toMatchObject({ state: "owner-approved", plan_id: replay.first?.plan_id });
+    expect(replay.freshCall).toMatchObject({ state: "previewed" });
+    expect(replay.freshReplay).toMatchObject({ state: "previewed", plan_id: replay.freshCall?.plan_id });
+    expect(replay.changedSnapshot).toMatchObject({ state: "previewed" });
+    expect(replay.changedReplay).toMatchObject({ state: "previewed", plan_id: replay.changedSnapshot?.plan_id });
+    expect(replay.freshCall?.plan_id).not.toBe(replay.first?.plan_id);
+    expect(replay.changedSnapshot?.plan_id).not.toBe(replay.first?.plan_id);
+    expect(firstPayload.sourceId).toBeTruthy();
+    expect(freshPayload.sourceId).not.toBe(firstPayload.sourceId);
+    expect(changedPayload.sourceId).not.toBe(firstPayload.sourceId);
+    expect(changedPayload.sourceId).not.toBe(freshPayload.sourceId);
+    const questionIds = await withStore(harness, store => store.listTaskQuestions(taskId).map(question => question.id));
+    expect(questionIds).toHaveLength(3);
+    expect(new Set(questionIds).size).toBe(3);
+  } finally {
+    if (harness) await closeCoreHarness(harness);
+  }
+}, 120_000);
+
 
 test("thread-fork-reconcile rejects approval when the original operation changes after preview", async () => {
   const actionText = "preview then change original fork operation";

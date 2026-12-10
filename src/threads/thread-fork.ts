@@ -7,12 +7,13 @@ import { OctoError } from "../octo/error.ts";
 import { isTransientServerFailure } from "../errors.ts";
 import { loadValidatedSessionState } from "../session/project-session.ts";
 import type { ChannelStore } from "../store/index.ts";
-import type { QuestionRecord, TaskRecord, TanOperation, ThreadForkRecord, WorkerLedgerRecord } from "../store/store-records.ts";
+import type { TaskRecord, TanOperation, ThreadForkRecord, WorkerLedgerRecord } from "../store/store-records.ts";
 import type { DestructiveResourceLease, TaskScheduler } from "../tasks/task-scheduler.ts";
 import { targetKey, taskTarget } from "../target.ts";
 import { openTrackedWorker } from "../runtime/worker-lease.ts";
 import { canonicalExistingDirectory } from "../workspace/workdir.ts";
 import { threadChannelId, threadParentGroupId, threadShortId } from "./thread-target.ts";
+import { exactOwnerApprovalReceipt, ownerApprovalQuestionSpec } from "../questions.ts";
 
 const FORK_NAME_LIMIT = 200;
 const FORK_LEDGER_PREFIX = "thread-fork:";
@@ -285,7 +286,13 @@ export class ThreadForkController {
     } catch (error) {
       return JSON.stringify({ mode, operation_id: record.id, state: "blocked", reason: `cannot read current remote candidate snapshot: ${boundedForkError(error)}` });
     }
-    const assessment = this.assessDuplicateRisk(task, record, candidates, mode === "execute" ? planId as string : undefined);
+    const assessment = this.assessDuplicateRisk(
+      task,
+      record,
+      candidates,
+      mode === "execute" ? planId as string : undefined,
+      toolCallId,
+    );
     if (assessment === null) {
       return JSON.stringify({ mode, operation_id: record.id, plan_id: planId, state: "stale", reason: "owner plan id does not match the exact current operation and same-name remote candidate snapshot" });
     }
@@ -293,30 +300,27 @@ export class ThreadForkController {
     if (ownerId === null || ownerId.length === 0) {
       return JSON.stringify({ mode, operation_id: record.id, plan_id: assessment.planId, state: "blocked", reason: "persisted channel owner is unavailable" });
     }
+    const approval = ownerApprovalQuestionSpec(
+      assessment.sourceId,
+      assessment.question,
+      FORK_DUPLICATE_APPROVE_LABEL,
+      FORK_DUPLICATE_REJECT_LABEL,
+    );
     if (mode === "preview") {
       await this.deps.askQuestions(
         task,
         { channelType: 2, channelId: record.groupId },
-        {
-          questions: [{
-            id: assessment.sourceId,
-            question: assessment.question,
-            options: [
-              { id: "1", label: FORK_DUPLICATE_APPROVE_LABEL },
-              { id: "2", label: FORK_DUPLICATE_REJECT_LABEL },
-            ],
-            multi: false,
-            allowFreeText: false,
-          }],
-        },
+        { questions: [approval] },
         signal,
         `${toolCallId ?? task.id}:fork-duplicate-risk:${assessment.planId}`,
       );
-      const question = this.exactDuplicateRiskQuestion(task, record, assessment);
-      const authorized = question !== null
-        && question.state === "answered"
-        && question.answeredBy === ownerId
-        && question.answer === "1";
+      const authorized = exactOwnerApprovalReceipt(this.deps.store, {
+        botUid,
+        taskId: task.id,
+        approvalChannelId: record.groupId,
+        approval,
+        ownerId,
+      }) !== null;
       return JSON.stringify({
         mode,
         operation_id: record.id,
@@ -327,13 +331,14 @@ export class ThreadForkController {
         next: authorized ? "call mode=execute with this operation_id and plan_id" : "original result remains unknown; no create or bind was attempted",
       });
     }
-    const question = this.exactDuplicateRiskQuestion(task, record, assessment);
-    if (
-      question === null
-      || question.state !== "answered"
-      || question.answeredBy !== ownerId
-      || question.answer !== "1"
-    ) {
+    const question = exactOwnerApprovalReceipt(this.deps.store, {
+      botUid,
+      taskId: task.id,
+      approvalChannelId: record.groupId,
+      approval,
+      ownerId,
+    });
+    if (question === null) {
       return JSON.stringify({ mode, operation_id: record.id, plan_id: assessment.planId, state: "blocked", reason: "no exact persisted owner approval for this operation and remote-list snapshot" });
     }
     const authorization: ForkDuplicateRiskAuthorization = {
@@ -1048,6 +1053,7 @@ export class ThreadForkController {
     record: ThreadForkRecord,
     candidates: readonly ForkRemoteCandidate[],
     requestedPlanId?: string,
+    toolCallId?: string,
   ): ForkDuplicateRiskAssessment | null {
     const snapshotHash = forkReconcileHash(forkReconcileStableJson([
       task.botUid,
@@ -1056,10 +1062,16 @@ export class ThreadForkController {
       candidates,
     ]));
     const prefix = `fork-duplicate:${snapshotHash}:`;
-    const planId = requestedPlanId ?? `${prefix}${randomUUID()}`;
-    if (!planId.startsWith(prefix) || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(planId.slice(prefix.length))) {
-      return null;
-    }
+    const invocationId = toolCallId === undefined || toolCallId.length === 0
+      ? randomUUID()
+      : forkReconcileHash(forkReconcileStableJson(toolCallId)).slice(0, 32);
+    const planId = requestedPlanId ?? `${prefix}${invocationId}`;
+    const suffix = planId.slice(prefix.length);
+    if (
+      !planId.startsWith(prefix)
+      || (!/^[0-9a-f]{32}$/.test(suffix)
+        && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(suffix))
+    ) return null;
     const sourceId = `fork-duplicate:${forkReconcileHash(forkReconcileStableJson([
       task.botUid,
       task.id,
@@ -1082,39 +1094,6 @@ ${shownCandidates.map(candidate => `- ${candidate}`).join("\n")}${omitted > 0 ? 
     return { snapshotHash, planId, candidates: [...candidates], question, sourceId };
   }
 
-  private exactDuplicateRiskQuestion(
-    task: TaskRecord,
-    record: ThreadForkRecord,
-    assessment: ForkDuplicateRiskAssessment,
-  ): QuestionRecord | null {
-    const botUid = this.deps.botUid();
-    if (botUid === undefined) return null;
-    const matches = this.deps.store.listTaskQuestions(task.id).filter((entry) => {
-      if (
-        entry.botUid !== botUid
-        || entry.taskId !== task.id
-        || entry.channelType !== 2
-        || entry.channelId !== record.groupId
-      ) return false;
-      try {
-        const payload = JSON.parse(entry.payload) as Record<string, unknown>;
-        const options = payload.options;
-        return payload.sourceId === assessment.sourceId
-          && payload.question === assessment.question
-          && payload.multi === false
-          && payload.allowFreeText === false
-          && Array.isArray(options)
-          && options.length === 2
-          && (options[0] as Record<string, unknown>)?.id === "1"
-          && (options[0] as Record<string, unknown>)?.label === FORK_DUPLICATE_APPROVE_LABEL
-          && (options[1] as Record<string, unknown>)?.id === "2"
-          && (options[1] as Record<string, unknown>)?.label === FORK_DUPLICATE_REJECT_LABEL;
-      } catch {
-        return false;
-      }
-    });
-    return matches.length === 1 ? matches[0]! : null;
-  }
 
   private async startOwnerApprovedDuplicateFork(
     botUid: string,

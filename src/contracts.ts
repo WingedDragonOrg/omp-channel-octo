@@ -1230,6 +1230,8 @@ export interface ChannelServiceOptions {
   loopWebOrigin?: string;
   /** Legacy state-migration lock, released on shutdown; never authorizes Bot registration. */
   migrationLock?: { botUid: string; lock: LockHandle };
+  /** UID copied from legacy state; checked against the real registration response before state writes. */
+  stateMigrationBotUid?: string;
   /** Required before startup transport initialization; state UIDs and migration locks are not identity proof. */
   botRegistration?: BotRegistrationGuard;
   commandHandlers?: readonly ChannelCommandHandler[];

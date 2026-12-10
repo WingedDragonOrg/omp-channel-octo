@@ -16,13 +16,17 @@ import type { ChannelStore } from "../store/index.ts";
 import type {
   BindingRecord,
   OutboxInsert,
-  QuestionRecord,
   TaskRecord,
   ThreadWorkspaceOperationRecord,
   ThreadWorkspaceProjectRecord,
   ThreadWorkspaceRecord,
 } from "../store/store-records.ts";
 import { threadParentGroupId, threadShortId } from "../threads/thread-target.ts";
+import {
+  exactOwnerApprovalReceipt,
+  ownerApprovalQuestionSpec,
+  type OwnerApprovalQuestionSpec,
+} from "../questions.ts";
 import { isTransientServerFailure } from "../errors.ts";
 import { OctoError } from "../octo/error.ts";
 import { splitUtf8 } from "../outbox.ts";
@@ -1197,6 +1201,18 @@ export async function runThreadWorkspaceOperation(
     operation = updateWorkspaceOperation(host, operation, { status: "running" });
     operation = host.store.getThreadWorkspaceOperation(host.botUid, operation.id) ?? operation;
   }
+  const recoveryHasCreatedProjects = initialOperation.phase === "project-created"
+    || initialOperation.phase === "move-confirmed";
+  const verifyRecoveredCreatedProjects = async (): Promise<boolean> => {
+    if (!recoveryHasCreatedProjects) return true;
+    if (await verifyCreatedExpansionProjects(operation)) return true;
+    markWorkspaceOperationUnknown(
+      host,
+      operation,
+      "a previously created project changed before recovered workspace publication",
+    );
+    return false;
+  };
   let confirmedEffects = operation.phase === "entry-root-created"
     || operation.phase === "entry-create-intent"
     || operation.phase === "entry-created"
@@ -1239,6 +1255,7 @@ export async function runThreadWorkspaceOperation(
       confirmedEffects = true;
     }
     if (operation.phase === "move-confirmed") {
+      if (!(await verifyRecoveredCreatedProjects())) return;
       const completed = host.store.finishThreadWorkspaceOperation(
         {
           ...operation,
@@ -1258,6 +1275,7 @@ export async function runThreadWorkspaceOperation(
     finishWorkspaceOperation(host, operation, "cancelled", confirmedEffects, false, detail);
   };
   try {
+    if (!(await verifyRecoveredCreatedProjects())) return;
     const task = host.store.getTask(operation.taskId);
     if (
       task?.state === "cancelled"
@@ -1351,6 +1369,7 @@ export async function runThreadWorkspaceOperation(
         return;
       }
     }
+    if (!(await verifyRecoveredCreatedProjects())) return;
 
     operation = {
       ...operation,
@@ -1848,6 +1867,27 @@ function workspaceReconcileHash(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
+function workspaceAbandonApprovalQuestion(
+  host: ThreadWorkspaceOperationHost,
+  task: TaskRecord,
+  operation: ThreadWorkspaceOperationRecord,
+  assessment: WorkspaceOperationAbandonAssessment,
+): OwnerApprovalQuestionSpec {
+  const sourceId = `workspace-operation-abandon:${workspaceReconcileHash(JSON.stringify([
+    host.botUid,
+    task.id,
+    operation.id,
+    assessment.planId,
+  ]))}`;
+  return ownerApprovalQuestionSpec(
+    sourceId,
+    assessment.question,
+    WORKSPACE_ABANDON_APPROVE_LABEL,
+    WORKSPACE_ABANDON_REJECT_LABEL,
+  );
+}
+
+
 function workspaceCreateReceipt(
   operation: ThreadWorkspaceOperationRecord,
   project: ThreadWorkspaceProjectRecord,
@@ -2326,89 +2366,40 @@ async function assessWorkspaceOperationAbandon(
   return { plan, planId, question, resourceObservations };
 }
 
-function parsedQuestionPayload(question: QuestionRecord): Record<string, unknown> | null {
-  try {
-    const value: unknown = JSON.parse(question.payload);
-    if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
-    return value as Record<string, unknown>;
-  } catch {
-    return null;
-  }
-}
-
-function exactWorkspaceAbandonQuestion(
-  host: ThreadWorkspaceOperationReconciliationHost,
-  task: TaskRecord,
-  sourceId: string,
-  text: string,
-): QuestionRecord | null {
-  const matches = host.store.listTaskQuestions(task.id).filter(question =>
-    parsedQuestionPayload(question)?.sourceId === sourceId
-  );
-  if (matches.length !== 1) return null;
-  const question = matches[0]!;
-  const payload = parsedQuestionPayload(question);
-  const options = payload?.options;
-  const approvalGroupId = task.channelType === 2
-    ? task.channelId
-    : task.channelType === 5
-      ? threadParentGroupId(task.channelId)
-      : null;
-  if (
-    approvalGroupId === null
-    || question.botUid !== host.botUid
-    || question.taskId !== task.id
-    || question.channelType !== 2
-    || question.channelId !== approvalGroupId
-    || payload?.question !== text
-    || payload?.multi !== false
-    || payload?.allowFreeText !== false
-    || !Array.isArray(options)
-    || options.length !== 2
-  ) return null;
-  const [approve, reject] = options as Array<Record<string, unknown>>;
-  if (
-    approve?.id !== "1"
-    || approve?.label !== WORKSPACE_ABANDON_APPROVE_LABEL
-    || reject?.id !== "2"
-    || reject?.label !== WORKSPACE_ABANDON_REJECT_LABEL
-  ) return null;
-  return question;
-}
 
 async function verifyWorkspaceMoveResult(
   host: ThreadWorkspaceOperationReconciliationHost,
   operation: ThreadWorkspaceOperationRecord,
 ): Promise<ThreadWorkspaceOperationRecord | null> {
+  const targetCwd = operation.candidateWorkspace.entryPath;
   if (
-    operation.phase !== "move-dispatch-intent"
-    || operation.workerLedgerId === null
-    || operation.candidateWorkspace.entryPath === null
+    (operation.phase !== "move-dispatch-intent" && operation.phase !== "move-confirmed")
+    || targetCwd === null
   ) return null;
-  const ledger = host.store.getWorkerLedger(host.botUid, operation.workerLedgerId);
-  if (
-    ledger === null
-    || ledger.id !== operation.workerLedgerId
-    || ledger.botUid !== operation.botUid
-    || ledger.state !== "stopped"
-    || ledger.cwd !== operation.expectedBinding.cwd
-    || ledger.sessionId !== operation.expectedBinding.sessionId
-    || ledger.sessionFile !== operation.expectedBinding.sessionFile
-    || ledger.moveTargetCwd !== operation.candidateWorkspace.entryPath
-  ) return null;
+  if (operation.phase === "move-dispatch-intent") {
+    if (operation.workerLedgerId === null) return null;
+    const ledger = host.store.getWorkerLedger(host.botUid, operation.workerLedgerId);
+    if (
+      ledger === null
+      || ledger.id !== operation.workerLedgerId
+      || ledger.botUid !== operation.botUid
+      || ledger.state !== "stopped"
+      || ledger.cwd !== operation.expectedBinding.cwd
+      || ledger.sessionId !== operation.expectedBinding.sessionId
+      || ledger.sessionFile !== operation.expectedBinding.sessionFile
+      || ledger.moveTargetCwd !== targetCwd
+    ) return null;
+  }
   const currentBinding = host.store.getBinding(host.botUid, {
     channelType: 5,
     channelId: operation.channelId,
   });
   if (!sameWorkspaceBinding(currentBinding, operation.expectedBinding)) return null;
-  const moved = await host.findConfirmedMovedSession(
-    operation.expectedBinding,
-    operation.candidateWorkspace.entryPath,
-  );
+  const moved = await host.findConfirmedMovedSession(operation.expectedBinding, targetCwd);
   if (
     moved === undefined
     || moved.sessionId !== operation.expectedBinding.sessionId
-    || moved.cwd !== operation.candidateWorkspace.entryPath
+    || moved.cwd !== targetCwd
     || moved.sessionFile === null
   ) return null;
   const candidateBinding: BindingRecord = {
@@ -2418,20 +2409,27 @@ async function verifyWorkspaceMoveResult(
     sessionFile: moved.sessionFile,
     cwdPinned: true,
   };
-  return host.store.updateThreadWorkspaceOperation({
+  if (
+    operation.phase === "move-confirmed"
+    && !sameWorkspaceBinding(operation.candidateBinding, candidateBinding)
+  ) return null;
+  return {
     ...operation,
     candidateBinding,
     phase: "move-confirmed",
-    status: "queued",
     workerLedgerId: null,
     error: null,
-  });
+  };
 }
 
-function scheduleVerifiedWorkspaceOperation(
+async function scheduleVerifiedWorkspaceOperation(
   host: ThreadWorkspaceOperationReconciliationHost,
   operation: ThreadWorkspaceOperationRecord,
-): ThreadWorkspaceOperationRecord | null {
+): Promise<ThreadWorkspaceOperationRecord | null> {
+  if (!(await verifyCreatedExpansionProjects(operation))) {
+    markWorkspaceOperationUnknown(host, operation, "a created project changed before recovery could publish the workspace");
+    return null;
+  }
   const queued = host.store.updateThreadWorkspaceOperation({
     ...operation,
     status: "queued",
@@ -2462,6 +2460,11 @@ export async function reconcileThreadWorkspaceOperation(
   if (!workspaceTaskMatchesOperation(task, operation)) {
     return JSON.stringify({ mode: request.mode, operation_id: operation.id, state: "blocked", reason: "current task is outside the operation's source group/thread" });
   }
+  const approvalChannelId = task.channelType === 2
+    ? task.channelId
+    : task.channelType === 5
+      ? threadParentGroupId(task.channelId)
+      : null;
   if (request.mode === "inspect") {
     return JSON.stringify({
       mode: "inspect",
@@ -2484,48 +2487,22 @@ export async function reconcileThreadWorkspaceOperation(
     }
     let recovered: ThreadWorkspaceOperationRecord | null = null;
     if (operation.phase === "project-process-exited") {
-      if (await verifyCreatedExpansionProjects(operation)) {
-        const reconciled = await reconcileExitedProject(host, operation);
-        if (reconciled === "created") {
-          const current = host.store.getThreadWorkspaceOperation(host.botUid, operation.id);
-          if (current !== null) recovered = scheduleVerifiedWorkspaceOperation(host, current);
-        }
+      const reconciled = await reconcileExitedProject(host, operation);
+      if (reconciled === "created") {
+        const current = host.store.getThreadWorkspaceOperation(host.botUid, operation.id);
+        if (current !== null) recovered = await scheduleVerifiedWorkspaceOperation(host, current);
       }
-    } else if (operation.phase === "move-dispatch-intent") {
-      recovered = await verifyWorkspaceMoveResult(host, operation);
-      if (recovered !== null) host.scheduleThreadWorkspaceOperation(recovered);
-    } else if (operation.phase === "move-confirmed") {
-      const targetCwd = operation.candidateWorkspace.entryPath;
-      const currentBinding = host.store.getBinding(host.botUid, target);
-      const moved = targetCwd === null
-        ? undefined
-        : await host.findConfirmedMovedSession(operation.expectedBinding, targetCwd);
-      if (
-        sameWorkspaceBinding(currentBinding, operation.expectedBinding)
-        && sameWorkspaceBinding(operation.candidateBinding, {
-          ...operation.expectedBinding,
-          ...(moved ?? {}),
-          cwdPinned: true,
-        })
-        && moved !== undefined
-        && moved.sessionFile !== null
-        && moved.sessionId === operation.expectedBinding.sessionId
-        && moved.cwd === targetCwd
-        && await verifyCreatedExpansionProjects(operation)
-      ) {
-        recovered = scheduleVerifiedWorkspaceOperation(host, operation);
+    } else if (operation.phase === "move-dispatch-intent" || operation.phase === "move-confirmed") {
+      const confirmedMove = await verifyWorkspaceMoveResult(host, operation);
+      if (confirmedMove !== null) {
+        recovered = await scheduleVerifiedWorkspaceOperation(host, confirmedMove);
       }
     } else if (operation.phase === "accepted" || operation.phase === "project-not-started") {
-      if (
-        operation.processIdentity === null
-        && operation.workerLedgerId === null
-        && await verifyCreatedExpansionProjects(operation)
-      ) recovered = scheduleVerifiedWorkspaceOperation(host, operation);
-    } else if (
-      operation.phase === "project-created"
-      && await verifyCreatedExpansionProjects(operation)
-    ) {
-      recovered = scheduleVerifiedWorkspaceOperation(host, operation);
+      if (operation.processIdentity === null && operation.workerLedgerId === null) {
+        recovered = await scheduleVerifiedWorkspaceOperation(host, operation);
+      }
+    } else if (operation.phase === "project-created") {
+      recovered = await scheduleVerifiedWorkspaceOperation(host, operation);
     }
     if (recovered !== null) {
       return JSON.stringify({
@@ -2568,30 +2545,21 @@ export async function reconcileThreadWorkspaceOperation(
         resource_observations: assessment.resourceObservations,
       });
     }
-    const sourceId = `workspace-operation-abandon:${workspaceReconcileHash(JSON.stringify([host.botUid, task.id, operation.id, assessment.planId]))}`;
+    const approval = workspaceAbandonApprovalQuestion(host, task, operation, assessment);
     await host.askQuestions(
       task,
       { channelType: 2, channelId: operation.groupId },
-      {
-        questions: [{
-          id: sourceId,
-          question: assessment.question,
-          options: [
-            { id: "1", label: WORKSPACE_ABANDON_APPROVE_LABEL },
-            { id: "2", label: WORKSPACE_ABANDON_REJECT_LABEL },
-          ],
-          multi: false,
-          allowFreeText: false,
-        }],
-      },
+      { questions: [approval] },
       signal,
       `${request.toolCallId ?? task.id}:workspace-abandon:${assessment.planId}`,
     );
-    const question = exactWorkspaceAbandonQuestion(host, task, sourceId, assessment.question);
-    const authorized = question !== null
-      && question.state === "answered"
-      && question.answeredBy === ownerId
-      && question.answer === "1";
+    const authorized = exactOwnerApprovalReceipt(host.store, {
+      botUid: host.botUid,
+      taskId: task.id,
+      approvalChannelId,
+      approval,
+      ownerId,
+    }) !== null;
     return JSON.stringify({
       mode: "preview",
       operation_id: operation.id,
@@ -2621,14 +2589,14 @@ export async function reconcileThreadWorkspaceOperation(
   if (ownerId === null || ownerId.length === 0) {
     return JSON.stringify({ mode: "execute", operation_id: operation.id, plan_id: request.planId, state: "blocked", reason: "persisted channel owner is unavailable" });
   }
-  const sourceId = `workspace-operation-abandon:${workspaceReconcileHash(JSON.stringify([host.botUid, task.id, operation.id, assessment.planId]))}`;
-  const question = exactWorkspaceAbandonQuestion(host, task, sourceId, assessment.question);
-  if (
-    question === null
-    || question.state !== "answered"
-    || question.answeredBy !== ownerId
-    || question.answer !== "1"
-  ) {
+  const approval = workspaceAbandonApprovalQuestion(host, task, operation, assessment);
+  if (exactOwnerApprovalReceipt(host.store, {
+    botUid: host.botUid,
+    taskId: task.id,
+    approvalChannelId,
+    approval,
+    ownerId,
+  }) === null) {
     return JSON.stringify({ mode: "execute", operation_id: operation.id, plan_id: request.planId, state: "blocked", reason: "no exact persisted owner approval for this operation snapshot" });
   }
   const detail = "owner-approved terminalization; candidate residuals were retained unclaimed without retry, publication, or deletion";

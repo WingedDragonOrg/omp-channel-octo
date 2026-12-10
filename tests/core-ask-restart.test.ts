@@ -106,7 +106,12 @@ interface DeskRecord {
 /** 第二段进程的问答子系统：真 store、真卡片构造，服务侧端口换成记录器。 */
 function resumeDesk(
   store: ChannelStore,
-  options: { stopping?: boolean; timeoutMs?: number; transport?: FakeTransport } = {},
+  options: {
+    stopping?: boolean;
+    timeoutMs?: number;
+    transport?: FakeTransport;
+    memberAnswerAllowed?: () => boolean;
+  } = {},
 ) {
   const transport = options.transport ?? new FakeTransport({ bot: { uid: BOT_UID, name: "Fixture Bot" } });
   transport.cardSupported = true;
@@ -229,7 +234,7 @@ function resumeDesk(
     wakeTurn: (target, text) => {
       record.wakes.push({ target, text });
     },
-    memberAnswerAllowed: () => false,
+    memberAnswerAllowed: options.memberAnswerAllowed ?? (() => false),
   });
   return { desk, transport, record };
 }
@@ -313,8 +318,9 @@ const SELECT = [
 ];
 const SELECT_ONLY = [{ ...SELECT[0]!, allowFreeText: false }];
 
-test("停机不吊销待答问题：恢复端认领原行，原卡片点击照旧作答", async () => {
-  const interrupted = await interruptAsk(SINGLE);
+test("停机不吊销待答问题：同一原生 toolCallId 跨进程认领原行，原卡片点击照旧作答", async () => {
+  const toolCallId = "call-pending-restart-replay";
+  const interrupted = await interruptAsk(SINGLE, { toolCallId });
   await withStore(interrupted, async (store) => {
     const task = latestTask(store);
     const [row] = store.listTaskQuestions(task.id);
@@ -324,7 +330,7 @@ test("停机不吊销待答问题：恢复端认领原行，原卡片点击照�
 
     const { desk, transport } = resumeDesk(store);
     desk.beginRecovery(task.id);
-    const call = desk.askQuestions(task, TARGET, args(SINGLE), new AbortController().signal);
+    const call = desk.askQuestions(task, TARGET, args(SINGLE), new AbortController().signal, toolCallId);
 
     // 认领：不新建行、不重发卡。
     expect(store.listTaskQuestions(task.id).map(({ id }) => id)).toEqual([row.id]);
@@ -710,6 +716,54 @@ test("同一次工具调用的重复执行是幂等的，即使上次已经交�
     expect(record.wakes).toHaveLength(0);
   });
 });
+
+for (const scenario of [
+  { name: "owner rejection", toolCallId: "call-reuse-owner-rejection", actionId: "ask_opt_2", answer: "2", answerer: OWNER },
+  { name: "non-owner answer", toolCallId: "call-reuse-member-answer", actionId: "ask_opt_1", answer: "1", answerer: "member-2" },
+] as const) {
+  test(`same native toolCallId reuses an already answered question without asking again (${scenario.name})`, async () => {
+    const interrupted = await interruptAsk(SELECT_ONLY, { toolCallId: scenario.toolCallId });
+    await withStore(interrupted, async (store) => {
+      const task = latestTask(store);
+      const rowId = interrupted.questionIds[0]!;
+      const { desk, transport } = resumeDesk(store, {
+        memberAnswerAllowed: () => scenario.answerer !== OWNER,
+      });
+      const firstReplay = desk.askQuestions(
+        task,
+        TARGET,
+        args(SELECT_ONLY),
+        new AbortController().signal,
+        scenario.toolCallId,
+      );
+      expect(store.listTaskQuestions(task.id).map(({ id }) => id)).toEqual([rowId]);
+      expect(transport.sentCards).toHaveLength(0);
+
+      expect(await desk.answerFromCard({
+        ...click(interrupted.cardMessageId, scenario.actionId),
+        operatorUid: scenario.answerer,
+      })).toBe("handled");
+      const expected = [{
+        id: "deployment-target",
+        questionId: rowId,
+        answer: scenario.answer,
+        answeredBy: scenario.answerer,
+      }];
+      expect(answers(await firstReplay)).toEqual(expected);
+
+      const replay = desk.askQuestions(
+        task,
+        TARGET,
+        args(SELECT_ONLY),
+        new AbortController().signal,
+        scenario.toolCallId,
+      );
+      expect(answers(await replay)).toEqual(expected);
+      expect(store.listTaskQuestions(task.id).map(({ id }) => id)).toEqual([rowId]);
+      expect(transport.sentCards).toHaveLength(0);
+    });
+  });
+}
 
 test("落定写不进库：答复不当作交付，本次 ask 明确失败", async () => {
   const interrupted = await interruptAsk(SINGLE);

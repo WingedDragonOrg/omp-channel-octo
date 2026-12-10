@@ -101,6 +101,51 @@ async function waitForSignal<T>(
   }
 }
 
+test("Loop route fault notifications carry the binding that authorized the input", async () => {
+  const root = await mkdtemp(join(tmpdir(), "loop-route-fault-binding-"));
+  const botUid = "loop-route-fault-bot";
+  const groupId = "loop-route-fault-group";
+  const loop = loopFixture([]);
+  let store: ChannelStore | undefined;
+  let controller: LoopController | undefined;
+  const notices: LoopBinding[] = [];
+  const notice = Promise.withResolvers<LoopBinding>();
+  try {
+    store = await openChannelStore(root);
+    store.setOwnerId(botUid, "owner-1");
+    controller = new LoopController({
+      store,
+      read: loop,
+      botUid,
+      validateTarget: async () => { throw new Error("linked thread unavailable"); },
+      deliver: async () => "accepted",
+      isStopping: () => false,
+      notifyFault: async binding => {
+        notices.push(binding);
+        notice.resolve(binding);
+      },
+      notifyScanFault: async () => {},
+    });
+    await controller.recover();
+    await controller.bind(groupId, WORKSPACE.workspaceId);
+    loop.tasks.set(WORKSPACE.workspaceId, [task("route-fault-task", "Snapshot B")]);
+    const { binding } = await controller.bind(groupId, WORKSPACE.workspaceId);
+    await waitForSignal(notice.promise, "Loop route fault notice");
+
+    expect(notices).toEqual([binding]);
+    expect(notices[0]).toMatchObject({
+      botUid,
+      groupId,
+      workspaceId: WORKSPACE.workspaceId,
+      version: binding.version,
+    });
+  } finally {
+    await controller?.stop();
+    store?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("an old periodic poll cannot overwrite a newer same-workspace bind snapshot", async () => {
   const root = await mkdtemp(join(tmpdir(), "loop-poll-bind-race-"));
   const loop = loopFixture([task("loop-race-task", "Snapshot A")]);

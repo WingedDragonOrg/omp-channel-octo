@@ -222,6 +222,8 @@ export interface OctoProtocolFixtureOptions {
   registrationBarrier?: FixtureRegistrationBarrier;
   /** Tokens issued by successive successful registrations. */
   registrationTokens?: string[];
+  /** Valid bearer tokens mapped to distinct registration identities for identity-fence tests. */
+  registrationIdentities?: Record<string, { uid: string; name?: string }>;
   /** CONNACK reason codes for successive WebSocket connections. */
   connackReasonCodes?: number[];
   /** Delay before the fixture sends CONNACK, in milliseconds. */
@@ -1024,12 +1026,20 @@ export class OctoProtocolFixture {
       this.registerRequests.push({ path: `${url.pathname}${url.search}`, authorization, body: parsedBody });
       this.registerCount += 1;
       await this.options.registrationBarrier?.wait();
-      const status = authorization === `Bearer ${BOT_TOKEN}`
-        ? this.options.registerStatuses?.[this.registerCount - 1]
+      const bearerToken = authorization?.startsWith("Bearer ")
+        ? authorization.slice("Bearer ".length)
+        : undefined;
+      const identity = bearerToken === BOT_TOKEN
+        ? { uid: BOT_UID, name: BOT_NAME }
+        : bearerToken === undefined
+          ? undefined
+          : this.options.registrationIdentities?.[bearerToken];
+      const status = identity === undefined
+        ? 401
+        : this.options.registerStatuses?.[this.registerCount - 1]
           ?? this.options.registerStatus
-          ?? 200
-        : 401;
-      if (status < 200 || status >= 300) {
+          ?? 200;
+      if (identity === undefined || status < 200 || status >= 300) {
         writeJson(response, status, { error: "invalid bot token" });
         return;
       }
@@ -1037,8 +1047,8 @@ export class OctoProtocolFixture {
         ?? `im-token-${this.registerCount}`;
       this.issuedTokens.push(token);
       writeJson(response, 200, {
-        robot_id: BOT_UID,
-        name: BOT_NAME,
+        robot_id: identity.uid,
+        name: identity.name ?? BOT_NAME,
         im_token: token,
         ws_url: `${this.wsUrl}${this.options.advertisedWsQuery ?? ""}`,
         api_url: this.apiUrl,

@@ -27,7 +27,7 @@ export interface LoopControllerOptions {
     onWorkerSteerAccepted: () => void,
   ) => Promise<LoopDeliveryOutcome>;
   readonly isStopping: () => boolean;
-  readonly notifyFault: (groupId: string) => Promise<void>;
+  readonly notifyFault: (binding: LoopBinding) => Promise<void>;
   readonly notifyScanFault: (binding: LoopBinding) => Promise<void>;
 }
 
@@ -485,7 +485,7 @@ export class LoopController {
       } catch {
         if (shouldStop()) return null;
         if (this.guard(input, binding, destination)) {
-          await this.notifyInputFault(input);
+          await this.notifyInputFault(input, binding);
           return null;
         }
       }
@@ -504,7 +504,7 @@ export class LoopController {
           await this.options.validateTarget(binding, destination.target, signal);
         } catch {
           if (shouldStop()) return null;
-          if (this.guard(input, binding, destination)) await this.notifyInputFault(input);
+          if (this.guard(input, binding, destination)) await this.notifyInputFault(input, binding);
           return null;
         }
         if (shouldStop()) return null;
@@ -611,7 +611,7 @@ export class LoopController {
     return this.options.store.claimLoopInputIntent(input.id, target);
   }
 
-  private async notifyInputFault(input: LoopInput): Promise<void> {
+  private async notifyInputFault(input: LoopInput, binding: LoopBinding): Promise<void> {
     const relatedFault = this.options.store.listLoopInputs(this.options.botUid).some((candidate) =>
       candidate.id !== input.id
       && candidate.faultNotified
@@ -622,7 +622,7 @@ export class LoopController {
     const changed = this.options.store.markLoopInputFault(input.id, true);
     if (!changed || relatedFault) return;
     try {
-      await this.options.notifyFault(input.groupId);
+      await this.options.notifyFault(binding);
     } catch {
       // The durable input remains pending; another input in the same fault episode will not spam.
     }
