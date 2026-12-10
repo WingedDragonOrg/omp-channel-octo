@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants, type Dirent, type Stats } from "node:fs";
-import { mkdir, open, readFile, readdir, lstat, stat, unlink } from "node:fs/promises";
+import { mkdir, open, readFile, readdir, lstat, link, rename, stat, unlink } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -33,11 +33,13 @@ export interface StableBotLockIdentity {
   pid: number;
   processInstanceId: string;
   nonce: string;
+  compatibilityProof?: StableBotLockIdentity;
 }
 
 export interface RecoverableBotLock extends LockHandle {
   readonly owner: StableBotLockIdentity;
   readonly previousOwner: StableBotLockIdentity | undefined;
+  finalise(): Promise<void>;
   preserve(): Promise<void>;
 }
 
@@ -54,7 +56,9 @@ type CompatibilityBotLockIdentity = {
   stablePath: string;
 };
 
-function stableLockRecord(value: unknown, botUid: string): StableBotLockIdentity | undefined {
+
+
+function stableIdentityBase(value: unknown, botUid: string): StableBotLockIdentity | undefined {
   if (!isJsonRecord(value)) return undefined;
   if (
     value.protocol !== STABLE_BOT_LOCK_PROTOCOL
@@ -73,6 +77,26 @@ function stableLockRecord(value: unknown, botUid: string): StableBotLockIdentity
     pid: value.pid,
     processInstanceId: value.processInstanceId,
     nonce: value.nonce,
+  };
+}
+
+function stableLockRecord(value: unknown, botUid: string): StableBotLockIdentity | undefined {
+  if (!isJsonRecord(value) || "compatibilityProofs" in value) return undefined;
+  const identity = stableIdentityBase(value, botUid);
+  if (identity === undefined || !("compatibilityProof" in value)) return identity;
+  const proof = stableIdentityBase(value.compatibilityProof, botUid);
+  if (proof === undefined) return undefined;
+  identity.compatibilityProof = proof;
+  return identity;
+}
+
+function stableIdentityWithoutProofs(identity: StableBotLockIdentity): StableBotLockIdentity {
+  return {
+    protocol: identity.protocol,
+    botUid: identity.botUid,
+    pid: identity.pid,
+    processInstanceId: identity.processInstanceId,
+    nonce: identity.nonce,
   };
 }
 
@@ -153,6 +177,69 @@ async function assertDeadOwner(pid: number): Promise<void> {
   }
 }
 
+function matchesCompatibilityProof(
+  compatibility: CompatibilityBotLockIdentity,
+  stable: StableBotLockIdentity,
+  stablePath: string,
+): boolean {
+  return compatibility.ownerPid === stable.pid
+    && compatibility.processInstanceId === stable.processInstanceId
+    && compatibility.nonce === stable.nonce
+    && compatibility.stablePath === resolve(stablePath);
+}
+
+async function readCompatibilityProof(
+  botUid: string,
+  directory: string,
+  stablePath: string,
+  stableOwner: StableBotLockIdentity | undefined,
+): Promise<StableBotLockIdentity | undefined> {
+  const path = lockFilePath(botUid, directory);
+  let file: FileHandle;
+  try {
+    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (error) {
+    if (asAppError(error).code === "ENOENT") return undefined;
+    throw new Error("无法读取 Bot 兼容锁，拒绝稳定锁接管", { cause: error });
+  }
+  try {
+    const snapshot = await readOwnedLockFile(file, path);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(snapshot.text);
+    } catch (error) {
+      throw new Error("既有 Bot 兼容锁格式未知，拒绝回收", { cause: error });
+    }
+    const compatibility = compatibilityLockRecord(parsed, botUid);
+    if (
+      compatibility === undefined
+      || stableOwner === undefined
+      || (
+        !matchesCompatibilityProof(compatibility, stableOwner, stablePath)
+        && (stableOwner.compatibilityProof === undefined
+          || !matchesCompatibilityProof(compatibility, stableOwner.compatibilityProof, stablePath))
+      )
+    ) {
+      throw new Error("既有 Bot 兼容锁缺少对应稳定锁证明，拒绝回收");
+    }
+    await assertDeadOwner(compatibility.ownerPid);
+    const unchanged = await readOwnedLockFile(file, path);
+    if (snapshot.text !== unchanged.text || !sameFile(snapshot.identity, unchanged.identity)) {
+      throw new Error("Bot 兼容锁在稳定锁接管期间发生变化，拒绝回收");
+    }
+    await assertDeadOwner(compatibility.ownerPid);
+    return {
+      protocol: STABLE_BOT_LOCK_PROTOCOL,
+      botUid,
+      pid: compatibility.ownerPid,
+      processInstanceId: compatibility.processInstanceId,
+      nonce: compatibility.nonce,
+    };
+  } finally {
+    await file.close();
+  }
+}
+
 async function unlinkSameLockFile(path: string, identity: Stats): Promise<void> {
   const current = await lstat(path).catch((error: unknown) => {
     if (asAppError(error).code === "ENOENT") return undefined;
@@ -165,31 +252,100 @@ async function unlinkSameLockFile(path: string, identity: Stats): Promise<void> 
   await unlink(path);
 }
 
-async function writeOwnedLockFile(file: FileHandle, path: string, record: object): Promise<Stats> {
-  const before = await readOwnedLockFile(file, path);
-  const text = JSON.stringify(record);
-  const bytes = new TextEncoder().encode(text);
-  await file.truncate(0);
-  const { bytesWritten } = await file.write(bytes, 0, bytes.length, 0);
-  if (bytesWritten !== bytes.length) throw new Error("Bot 独占锁写入不完整，拒绝继续");
-  await file.sync();
-  const after = await readOwnedLockFile(file, path);
-  if (!sameFile(before.identity, after.identity) || after.text !== text) {
-    throw new Error("Bot 独占锁写入后身份无法确认，拒绝继续");
+
+async function replaceOwnedLockFile(
+  path: string,
+  expectedText: string,
+  expectedIdentity: Stats,
+  replacementText: string,
+): Promise<{ text: string; identity: Stats }> {
+  const temporaryPath = `${path}.handoff-${randomUUID()}.tmp`;
+  const file = await open(
+    temporaryPath,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    0o600,
+  );
+  let temporaryIdentity: Stats | undefined;
+  let fileClosed = false;
+  let replaced = false;
+  try {
+    temporaryIdentity = await file.stat();
+    await file.writeFile(replacementText, "utf8");
+    await file.sync();
+    const temporaryPathInfo = await lstat(temporaryPath);
+    if (
+      !temporaryIdentity.isFile()
+      || !temporaryPathInfo.isFile()
+      || temporaryPathInfo.isSymbolicLink()
+      || !sameFile(temporaryIdentity, temporaryPathInfo)
+      || (temporaryPathInfo.mode & 0o077) !== 0
+    ) {
+      throw new Error("Bot 独占锁临时文件身份或权限无法确认");
+    }
+    await file.close();
+    fileClosed = true;
+    const current = await readOwnedLockFileByPath(path);
+    if (current.text !== expectedText || !sameFile(expectedIdentity, current.identity)) {
+      throw new Error("Bot 独占锁在原子更新期间发生变化");
+    }
+    await rename(temporaryPath, path);
+    replaced = true;
+    return { text: replacementText, identity: temporaryIdentity };
+  } finally {
+    if (!fileClosed) await file.close().catch(() => {});
+    if (!replaced && temporaryIdentity !== undefined) {
+      await unlinkSameLockFile(temporaryPath, temporaryIdentity).catch(() => {});
+    }
   }
-  return after.identity;
 }
 
-async function createExclusiveLockFile(path: string): Promise<{ file: FileHandle; created: boolean }> {
-  const flags = constants.O_RDWR | constants.O_NOFOLLOW;
+async function createOwnedLockFileIfAbsent(path: string, text: string): Promise<Stats | undefined> {
+  const temporaryPath = `${path}.handoff-${randomUUID()}.tmp`;
+  const file = await open(
+    temporaryPath,
+    constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    0o600,
+  );
+  let identity: Stats | undefined;
+  let fileClosed = false;
   try {
-    const file = await open(path, flags | constants.O_CREAT | constants.O_EXCL, 0o600);
-    return { file, created: true };
-  } catch (error) {
-    if (asAppError(error).code !== "EEXIST") throw error;
-    return { file: await open(path, flags), created: false };
+    identity = await file.stat();
+    await file.writeFile(text, "utf8");
+    await file.sync();
+    const temporaryPathInfo = await lstat(temporaryPath);
+    if (
+      !identity.isFile()
+      || !temporaryPathInfo.isFile()
+      || temporaryPathInfo.isSymbolicLink()
+      || !sameFile(identity, temporaryPathInfo)
+      || (temporaryPathInfo.mode & 0o077) !== 0
+    ) {
+      throw new Error("Bot 独占锁临时文件身份或权限无法确认");
+    }
+    await file.close();
+    fileClosed = true;
+    try {
+      await link(temporaryPath, path);
+      return identity;
+    } catch (error) {
+      if (asAppError(error).code === "EEXIST") return undefined;
+      throw error;
+    }
+  } finally {
+    if (!fileClosed) await file.close().catch(() => {});
+    if (identity !== undefined) await unlinkSameLockFile(temporaryPath, identity).catch(() => {});
   }
 }
+
+async function syncDirectory(path: string): Promise<void> {
+  const directory = await open(path, "r");
+  try {
+    await directory.sync();
+  } finally {
+    await directory.close();
+  }
+}
+
 
 function lockFilePath(botUid: string, directory = defaultBotLockDirectory()): string {
   const digest = createHash("sha256").update(botUid, "utf8").digest("hex");
@@ -303,25 +459,97 @@ export async function acquireBotLockStrict(
 export async function acquireBotLockRecoverable(
   botUid: string,
   directory: string,
+  compatibilityDirectory: string,
 ): Promise<RecoverableBotLock> {
   const path = lockFilePath(botUid, directory);
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  let { file, created } = await createExclusiveLockFile(path);
-  let fileClosed = false;
-  let createdIdentity: Stats | undefined;
-  let previousOwner: StableBotLockIdentity | undefined;
-  try {
-    let snapshot = await readOwnedLockFile(file, path);
-    if (created) {
-      if (snapshot.text !== "") throw new Error("新建 Bot 锁文件非空，拒绝覆盖");
-    } else {
+
+  const makeLock = (
+    owner: StableBotLockIdentity,
+    previousOwner: StableBotLockIdentity | undefined,
+    previousRecordText: string | undefined,
+    initialIdentity: Stats,
+    initiallyPaired: boolean,
+  ): RecoverableBotLock => {
+    let serialized = JSON.stringify(owner);
+    let ownedIdentity = initialIdentity;
+    let paired = initiallyPaired;
+    let finished = false;
+    return {
+      path,
+      owner,
+      previousOwner,
+      finalise: async () => {
+        if (paired) return;
+        if (owner.compatibilityProof !== undefined) {
+          const replacementText = JSON.stringify(stableIdentityWithoutProofs(owner));
+          const updated = await replaceOwnedLockFile(path, serialized, ownedIdentity, replacementText);
+          serialized = updated.text;
+          ownedIdentity = updated.identity;
+          await syncDirectory(dirname(path));
+        }
+        paired = true;
+      },
+      preserve: async () => {
+        finished = true;
+      },
+      release: async () => {
+        if (finished) return;
+        const current = await readOwnedLockFileByPath(path);
+        if (current.text !== serialized || !sameFile(ownedIdentity, current.identity)) {
+          throw new Error("Bot 锁归属已变化，拒绝释放其他进程的锁");
+        }
+        if (!paired && previousRecordText !== undefined) {
+          const restored = await replaceOwnedLockFile(path, serialized, ownedIdentity, previousRecordText);
+          serialized = restored.text;
+          ownedIdentity = restored.identity;
+          await syncDirectory(dirname(path));
+        } else {
+          await unlinkSameLockFile(path, ownedIdentity);
+        }
+        finished = true;
+      },
+    };
+  };
+
+  while (true) {
+    let file: FileHandle;
+    try {
+      file = await open(path, constants.O_RDWR | constants.O_NOFOLLOW);
+    } catch (error) {
+      if (asAppError(error).code !== "ENOENT") {
+        throw new Error("无法读取 Bot 独占锁，拒绝接管", { cause: error });
+      }
+      await readCompatibilityProof(botUid, compatibilityDirectory, path, undefined);
+      const owner: StableBotLockIdentity = {
+        protocol: STABLE_BOT_LOCK_PROTOCOL,
+        botUid,
+        pid: process.pid,
+        processInstanceId: PROCESS_INSTANCE_ID,
+        nonce: randomUUID(),
+      };
+      const serialized = JSON.stringify(owner);
+      const identity = await createOwnedLockFileIfAbsent(path, serialized);
+      if (identity === undefined) continue;
+      try {
+        await syncDirectory(dirname(path));
+      } catch (syncError) {
+        await unlinkSameLockFile(path, identity).catch(() => {});
+        throw syncError;
+      }
+      return makeLock(owner, undefined, undefined, identity, true);
+    }
+
+    let fileClosed = false;
+    try {
+      const snapshot = await readOwnedLockFile(file, path);
       let parsed: unknown;
       try {
         parsed = JSON.parse(snapshot.text);
       } catch (error) {
         throw new Error("既有 Bot 锁不是可验证的新协议记录，拒绝回收", { cause: error });
       }
-      previousOwner = stableLockRecord(parsed, botUid);
+      const previousOwner = stableLockRecord(parsed, botUid);
       if (previousOwner === undefined) {
         throw new Error("既有 Bot 锁格式未知或身份不匹配，拒绝回收");
       }
@@ -331,57 +559,37 @@ export async function acquireBotLockRecoverable(
         throw new Error("Bot 锁持有者核验期间记录发生变化，拒绝回收");
       }
       await assertDeadOwner(previousOwner.pid);
+      const compatibilityProof = await readCompatibilityProof(
+        botUid,
+        compatibilityDirectory,
+        path,
+        previousOwner,
+      );
+      const previousRecordText = snapshot.text;
+      const owner: StableBotLockIdentity = {
+        protocol: STABLE_BOT_LOCK_PROTOCOL,
+        botUid,
+        pid: process.pid,
+        processInstanceId: PROCESS_INSTANCE_ID,
+        nonce: randomUUID(),
+        ...(compatibilityProof === undefined ? {} : { compatibilityProof }),
+      };
+      const serialized = JSON.stringify(owner);
       await file.close();
       fileClosed = true;
-      await unlinkSameLockFile(path, snapshot.identity);
-      const replacement = await createExclusiveLockFile(path);
-      if (!replacement.created) {
-        await replacement.file.close();
-        throw new Error("Bot 锁路径在回收期间被其他进程占用，拒绝重复注册");
+      const replacement = await replaceOwnedLockFile(path, snapshot.text, snapshot.identity, serialized);
+      const lock = makeLock(owner, previousOwner, previousRecordText, replacement.identity, false);
+      try {
+        await syncDirectory(dirname(path));
+      } catch (syncError) {
+        await lock.release().catch(() => {});
+        throw syncError;
       }
-      file = replacement.file;
-      fileClosed = false;
-      created = true;
-      snapshot = await readOwnedLockFile(file, path);
-      if (snapshot.text !== "") throw new Error("回收后的 Bot 锁文件非空，拒绝覆盖");
+      return lock;
+    } catch (error) {
+      if (!fileClosed) await file.close().catch(() => {});
+      throw error;
     }
-
-    createdIdentity = snapshot.identity;
-    const owner: StableBotLockIdentity = {
-      protocol: STABLE_BOT_LOCK_PROTOCOL,
-      botUid,
-      pid: process.pid,
-      processInstanceId: PROCESS_INSTANCE_ID,
-      nonce: randomUUID(),
-    };
-    const serialized = JSON.stringify(owner);
-    const identity = await writeOwnedLockFile(file, path, owner);
-    await file.close();
-    fileClosed = true;
-    let finished = false;
-    return {
-      path,
-      owner,
-      previousOwner,
-      preserve: async () => {
-        finished = true;
-      },
-      release: async () => {
-        if (finished) return;
-        const current = await readOwnedLockFileByPath(path);
-        if (current.text !== serialized || !sameFile(identity, current.identity)) {
-          throw new Error("Bot 锁归属已变化，拒绝释放其他进程的锁");
-        }
-        await unlinkSameLockFile(path, identity);
-        finished = true;
-      },
-    };
-  } catch (error) {
-    if (!fileClosed) await file.close().catch(() => {});
-    if (created && createdIdentity !== undefined) {
-      await unlinkSameLockFile(path, createdIdentity).catch(() => {});
-    }
-    throw error;
   }
 }
 
@@ -405,14 +613,24 @@ export async function acquireBotCompatibilityLock(
 ): Promise<RecoverableCompatibilityLock> {
   const path = lockFilePath(botUid, directory);
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  let { file, created } = await createExclusiveLockFile(path);
-  let fileClosed = false;
+  const owner: CompatibilityBotLockIdentity = {
+    protocol: COMPAT_BOT_LOCK_PROTOCOL,
+    botUid,
+    ownerPid: stableLock.owner.pid,
+    processInstanceId: stableLock.owner.processInstanceId,
+    nonce: stableLock.owner.nonce,
+    stablePath: resolve(stableLock.path),
+  };
+  const serialized = JSON.stringify(owner);
+  let file: FileHandle | undefined;
+  let fileClosed = true;
   let createdIdentity: Stats | undefined;
   try {
-    let snapshot = await readOwnedLockFile(file, path);
-    if (created) {
-      if (snapshot.text !== "") throw new Error("新建 Bot 兼容锁文件非空，拒绝覆盖");
-    } else {
+    createdIdentity = await createOwnedLockFileIfAbsent(path, serialized);
+    if (createdIdentity === undefined) {
+      file = await open(path, constants.O_RDWR | constants.O_NOFOLLOW);
+      fileClosed = false;
+      const snapshot = await readOwnedLockFile(file, path);
       let parsed: unknown;
       try {
         parsed = JSON.parse(snapshot.text);
@@ -420,15 +638,13 @@ export async function acquireBotCompatibilityLock(
         throw new Error("既有 Bot 兼容锁格式未知，拒绝回收", { cause: error });
       }
       const previous = compatibilityLockRecord(parsed, botUid);
-      const priorStable = stableLock.previousOwner;
-      if (
-        previous === undefined
-        || priorStable === undefined
-        || previous.ownerPid !== priorStable.pid
-        || previous.processInstanceId !== priorStable.processInstanceId
-        || previous.nonce !== priorStable.nonce
-        || previous.stablePath !== resolve(stableLock.path)
-      ) {
+      const hasProof = previous !== undefined && (
+        (stableLock.previousOwner !== undefined
+          && matchesCompatibilityProof(previous, stableLock.previousOwner, stableLock.path))
+        || (stableLock.owner.compatibilityProof !== undefined
+          && matchesCompatibilityProof(previous, stableLock.owner.compatibilityProof, stableLock.path))
+      );
+      if (!hasProof) {
         throw new Error("既有 Bot 兼容锁缺少对应稳定锁证明，拒绝回收");
       }
       await assertDeadOwner(previous.ownerPid);
@@ -439,32 +655,12 @@ export async function acquireBotCompatibilityLock(
       await assertDeadOwner(previous.ownerPid);
       await file.close();
       fileClosed = true;
-      await unlinkSameLockFile(path, snapshot.identity);
-      const replacement = await createExclusiveLockFile(path);
-      if (!replacement.created) {
-        await replacement.file.close();
-        throw new Error("Bot 兼容锁路径在回收期间被其他进程占用，拒绝重复注册");
-      }
-      file = replacement.file;
-      fileClosed = false;
-      created = true;
-      snapshot = await readOwnedLockFile(file, path);
-      if (snapshot.text !== "") throw new Error("回收后的 Bot 兼容锁文件非空，拒绝覆盖");
+      const replacement = await replaceOwnedLockFile(path, snapshot.text, snapshot.identity, serialized);
+      createdIdentity = replacement.identity;
     }
 
-    createdIdentity = snapshot.identity;
-    const owner: CompatibilityBotLockIdentity = {
-      protocol: COMPAT_BOT_LOCK_PROTOCOL,
-      botUid,
-      ownerPid: stableLock.owner.pid,
-      processInstanceId: stableLock.owner.processInstanceId,
-      nonce: stableLock.owner.nonce,
-      stablePath: resolve(stableLock.path),
-    };
-    const serialized = JSON.stringify(owner);
-    const identity = await writeOwnedLockFile(file, path, owner);
-    await file.close();
-    fileClosed = true;
+    await syncDirectory(dirname(path));
+    await stableLock.finalise();
     let finished = false;
     return {
       path,
@@ -474,16 +670,16 @@ export async function acquireBotCompatibilityLock(
       release: async () => {
         if (finished) return;
         const current = await readOwnedLockFileByPath(path);
-        if (current.text !== serialized || !sameFile(identity, current.identity)) {
+        if (current.text !== serialized || createdIdentity === undefined || !sameFile(createdIdentity, current.identity)) {
           throw new Error("Bot 兼容锁归属已变化，拒绝释放其他进程的锁");
         }
-        await unlinkSameLockFile(path, identity);
+        await unlinkSameLockFile(path, createdIdentity);
         finished = true;
       },
     };
   } catch (error) {
-    if (!fileClosed) await file.close().catch(() => {});
-    if (created && createdIdentity !== undefined) {
+    if (file !== undefined && !fileClosed) await file.close().catch(() => {});
+    if (createdIdentity !== undefined) {
       await unlinkSameLockFile(path, createdIdentity).catch(() => {});
     }
     throw error;

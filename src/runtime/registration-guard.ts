@@ -13,6 +13,13 @@ import {
   defaultBotLockDirectory,
 } from "./bot-lock.ts";
 import type { RecoverableCompatibilityLock } from "./bot-lock.ts";
+import {
+  acquireRegistrationGate,
+  closeRegistrationGate,
+  releaseRegistrationGate,
+  markRegistrationPending,
+} from "./registration-gate.ts";
+import type { RegistrationGateRecord } from "./registration-gate.ts";
 
 type RegistrationGuardOptions = {
   apiUrl: string;
@@ -28,6 +35,11 @@ const GATE_NAME = "registration.gate";
 const BINDINGS_NAME = "bindings.json";
 const FINGERPRINT_PATTERN = /^[a-f0-9]{64}$/u;
 const BOT_UID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/u;
+type BindingCompletion = { attempt: string; fingerprint: string; botUid: string };
+type RegistrationBindings = {
+  bindings: Record<string, string>;
+  completion?: BindingCompletion;
+};
 
 
 function registrationFingerprint(apiUrl: string, botToken: string): string {
@@ -93,7 +105,7 @@ async function acquireRegistrationLock(
   keepStableOnLegacyFailure: boolean,
   preserveUntilBound: () => boolean,
 ): Promise<BotRegistrationLock> {
-  const stableLock = await acquireBotLockRecoverable(botUid, stableDirectory);
+  const stableLock = await acquireBotLockRecoverable(botUid, stableDirectory, legacyDirectory);
   let legacyLock: RecoverableCompatibilityLock;
   try {
     legacyLock = await acquireBotCompatibilityLock(botUid, legacyDirectory, stableLock);
@@ -119,12 +131,14 @@ async function acquireRegistrationLock(
   };
 }
 
-async function readBindings(path: string): Promise<Record<string, string>> {
+async function readBindings(path: string): Promise<RegistrationBindings> {
   let text: string;
   try {
     text = await readFile(path, "utf8");
   } catch (error) {
-    if (asAppError(error).code === "ENOENT") return Object.create(null) as Record<string, string>;
+    if (asAppError(error).code === "ENOENT") {
+      return { bindings: Object.create(null) as Record<string, string> };
+    }
     throw new Error("无法读取 Bot 注册身份记录，拒绝注册", { cause: error });
   }
   const info = await lstat(path).catch((error: unknown) => {
@@ -139,7 +153,11 @@ async function readBindings(path: string): Promise<Record<string, string>> {
   } catch (error) {
     throw new Error("Bot 注册身份记录格式无效，拒绝注册", { cause: error });
   }
-  if (!isJsonRecord(value) || value.version !== 1 || !isJsonRecord(value.bindings)) {
+  if (
+    !isJsonRecord(value)
+    || (value.version !== 1 && value.version !== 2)
+    || !isJsonRecord(value.bindings)
+  ) {
     throw new Error("Bot 注册身份记录版本无效，拒绝注册");
   }
   const bindings: Record<string, string> = Object.create(null) as Record<string, string>;
@@ -149,7 +167,28 @@ async function readBindings(path: string): Promise<Record<string, string>> {
     }
     bindings[fingerprint] = uid;
   }
-  return bindings;
+  let completion: BindingCompletion | undefined;
+  if (value.version === 2 && value.completion !== undefined) {
+    const candidate = value.completion;
+    if (
+      !isJsonRecord(candidate)
+      || typeof candidate.attempt !== "string"
+      || !/^[a-f0-9-]{36}$/u.test(candidate.attempt)
+      || typeof candidate.fingerprint !== "string"
+      || !FINGERPRINT_PATTERN.test(candidate.fingerprint)
+      || typeof candidate.botUid !== "string"
+      || !BOT_UID_PATTERN.test(candidate.botUid)
+      || bindings[candidate.fingerprint] !== candidate.botUid
+    ) {
+      throw new Error("Bot 注册身份完成证据无效，拒绝注册");
+    }
+    completion = {
+      attempt: candidate.attempt,
+      fingerprint: candidate.fingerprint,
+      botUid: candidate.botUid,
+    };
+  }
+  return { bindings, ...(completion === undefined ? {} : { completion }) };
 }
 
 async function syncDirectory(path: string): Promise<void> {
@@ -161,12 +200,16 @@ async function syncDirectory(path: string): Promise<void> {
   }
 }
 
-async function writeBindings(path: string, bindings: Record<string, string>): Promise<void> {
+async function writeBindings(path: string, bindings: RegistrationBindings): Promise<void> {
   const directory = dirname(path);
   const temporaryPath = join(directory, `.bindings-${randomUUID()}.tmp`);
   const file: FileHandle = await open(temporaryPath, "wx", 0o600);
   try {
-    await file.writeFile(JSON.stringify({ version: 1, bindings }), "utf8");
+    await file.writeFile(JSON.stringify({
+      version: 2,
+      bindings: bindings.bindings,
+      ...(bindings.completion === undefined ? {} : { completion: bindings.completion }),
+    }), "utf8");
     await file.sync();
   } catch (error) {
     await file.close().catch(() => {});
@@ -183,28 +226,6 @@ async function writeBindings(path: string, bindings: Record<string, string>): Pr
   }
 }
 
-async function releaseOwnedGate(path: string, pid: number, token: string): Promise<boolean> {
-  let file: FileHandle;
-  try {
-    file = await open(path, "r");
-  } catch (error) {
-    if (asAppError(error).code === "ENOENT") return false;
-    throw error;
-  }
-  try {
-    const text = await file.readFile("utf8");
-    const current: unknown = JSON.parse(text);
-    if (!isJsonRecord(current) || current.pid !== pid || current.token !== token) return false;
-    const [held, currentPath] = await Promise.all([file.stat(), lstat(path)]);
-    if (!currentPath.isFile() || currentPath.isSymbolicLink() || held.dev !== currentPath.dev || held.ino !== currentPath.ino) {
-      return false;
-    }
-    await unlink(path);
-    return true;
-  } finally {
-    await file.close();
-  }
-}
 
 /**
  * Coordinates CLI registration below the validated canonical home of the current OS account;
@@ -222,50 +243,48 @@ export async function createBotRegistrationGuard(
   const fingerprint = registrationFingerprint(options.apiUrl, options.botToken);
   await preparePrivateDirectory(stableLockDirectory, uid);
 
-  const gateToken = randomUUID();
-  let gateFile: FileHandle;
-  try {
-    gateFile = await open(gatePath, "wx", 0o600);
-  } catch (error) {
-    if (asAppError(error).code === "EEXIST") {
-      throw new Error("Bot 注册门已被占用或上次注册结果未确认；拒绝并发注册");
-    }
-    throw new Error("无法取得本机 Bot 注册门，拒绝注册", { cause: error });
-  }
-  try {
-    await gateFile.writeFile(JSON.stringify({ pid: process.pid, token: gateToken }), "utf8");
-    await gateFile.sync();
-  } catch (error) {
-    const held = await gateFile.stat().catch(() => undefined);
-    const current = await lstat(gatePath).catch(() => undefined);
-    await gateFile.close().catch(() => {});
-    if (held && current?.isFile() && !current.isSymbolicLink() && held.dev === current.dev && held.ino === current.ino) {
-      await unlink(gatePath).catch(() => {});
-    }
-    throw new Error("无法持久化本机 Bot 注册门，拒绝注册", { cause: error });
-  }
-  await gateFile.close();
+  const gate = await acquireRegistrationGate({
+    path: gatePath,
+    uid,
+    fingerprint,
+    canRecoverBoundAttempt: async (record: RegistrationGateRecord): Promise<boolean> => {
+      const persisted = await readBindings(bindingsPath);
+      const completion = persisted.completion;
+      return completion !== undefined
+        && completion.attempt === record.attempt
+        && completion.fingerprint === record.fingerprint
+        && persisted.bindings[record.fingerprint] === completion.botUid
+    },
+  });
 
-  let bindings: Record<string, string>;
+  let bindings: RegistrationBindings;
   try {
     bindings = await readBindings(bindingsPath);
   } catch (error) {
-    await releaseOwnedGate(gatePath, process.pid, gateToken).catch(() => false);
+    await releaseRegistrationGate(gate).catch(() => false);
+    await closeRegistrationGate(gate).catch(() => {});
     throw error;
   }
 
-  const trustedBotUid = bindings[fingerprint];
+  const trustedBotUid = bindings.bindings[fingerprint];
   let prepared = false;
+  let registrationStarting = false;
   let registrationStarted = false;
   let bound = false;
   let lockedBotUid: string | undefined;
   let ownedLock: BotRegistrationLock | undefined;
   let gateReleased = false;
+  let gateFileClosed = false;
+  const closeGateHandle = async (): Promise<void> => {
+    if (gateFileClosed) return;
+    await closeRegistrationGate(gate);
+    gateFileClosed = true;
+  };
 
   return {
     trustedBotUid,
     async prepareRegistration(): Promise<BotRegistrationLock | undefined> {
-      if (gateReleased) throw new Error("Bot 注册门已释放");
+      if (gateReleased || gateFileClosed) throw new Error("Bot 注册门已释放");
       if (prepared) return ownedLock;
       if (registrationStarted) throw new Error("Bot 注册已开始，不能重复准备");
       if (trustedBotUid === undefined) {
@@ -284,14 +303,22 @@ export async function createBotRegistrationGuard(
       prepared = true;
       return ownedLock;
     },
-    beginRegistration(): void {
-      if (!prepared || gateReleased || registrationStarted) {
+    async beginRegistration(): Promise<void> {
+      if (!prepared || gateReleased || gateFileClosed || registrationStarted || registrationStarting) {
         throw new Error("Bot 注册门状态无效，拒绝重复注册");
       }
-      registrationStarted = true;
+      registrationStarting = true;
+      try {
+        await markRegistrationPending(gate);
+        registrationStarted = true;
+      } finally {
+        registrationStarting = false;
+      }
     },
     async acquireBotLock(botUid: string): Promise<BotRegistrationLock> {
-      if (!registrationStarted || gateReleased) throw new Error("必须在注册响应后取得 Bot 独占锁");
+      if (!registrationStarted || gateReleased || gateFileClosed) {
+        throw new Error("必须在注册响应后取得 Bot 独占锁");
+      }
       if (!BOT_UID_PATTERN.test(botUid)) throw new Error("Octo Bot 注册返回的 UID 无效");
       if (trustedBotUid !== undefined && botUid !== trustedBotUid) {
         throw new Error("Octo Bot 注册返回身份与当前 token 的可信身份不一致，拒绝继续");
@@ -311,29 +338,35 @@ export async function createBotRegistrationGuard(
       return ownedLock;
     },
     async rememberBotUid(botUid: string): Promise<void> {
-      if (!registrationStarted || lockedBotUid !== botUid || ownedLock === undefined) {
+      if (!registrationStarted || gateReleased || gateFileClosed || lockedBotUid !== botUid || ownedLock === undefined) {
         throw new Error("必须取得注册返回 UID 的严格独占锁后才能保存身份");
       }
       if (!BOT_UID_PATTERN.test(botUid)) throw new Error("Octo Bot 注册返回的 UID 无效");
       const latest = await readBindings(bindingsPath);
-      const existing = latest[fingerprint];
+      const existing = latest.bindings[fingerprint];
       if (existing !== undefined && existing !== botUid) {
         throw new Error("Bot 注册身份记录与本次真实注册结果冲突，拒绝覆盖");
       }
-      if (existing === undefined) {
-        latest[fingerprint] = botUid;
-        await writeBindings(bindingsPath, latest);
-      }
+      if (existing === undefined) latest.bindings[fingerprint] = botUid;
+      latest.completion = { attempt: gate.record.attempt, fingerprint, botUid };
+      await writeBindings(bindingsPath, latest);
       bound = true;
     },
     async releaseGate(): Promise<void> {
       if (gateReleased) return;
       if (registrationStarted && (!bound || ownedLock === undefined)) {
+        await closeGateHandle();
         throw new Error("Bot 注册结果尚未可靠绑定；保留注册门，禁止自动重试");
       }
-      if (!(await releaseOwnedGate(gatePath, process.pid, gateToken))) {
-        throw new Error("无法确认本进程持有 Bot 注册门；拒绝释放其他进程的门");
+      try {
+        if (!(await releaseRegistrationGate(gate))) {
+          throw new Error("无法确认本进程持有 Bot 注册门；拒绝释放其他进程的门");
+        }
+      } catch (error) {
+        await closeGateHandle().catch(() => {});
+        throw error;
       }
+      await closeGateHandle();
       gateReleased = true;
     },
   };

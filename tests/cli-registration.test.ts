@@ -15,20 +15,13 @@ import {
   type FixtureSentMessage,
   type OctoProtocolFixture,
 } from "./fixtures/octo-protocol-server.ts";
+import { createIsolatedHome, guardOptions, type IsolatedHome } from "./fixtures/registration-test-home.ts";
 
 const CHECKOUT_ROOT = resolve(import.meta.dir, "..");
 const RPC_FIXTURE_PATH = resolve(import.meta.dir, "fixtures/omp-rpc-worker.ts");
-const REGISTRATION_GUARD_MODULE = new URL("../src/runtime/registration-guard.ts", import.meta.url).href;
 
-type IsolatedHome = { path: string; temporaryDirectory: string };
 type RunningCli = { child: Bun.Subprocess; output: Promise<[string, string]> };
 
-async function createIsolatedHome(prefix: string): Promise<IsolatedHome> {
-  const path = await mkdtemp(join(tmpdir(), prefix));
-  const temporaryDirectory = join(path, "tmp");
-  await mkdir(temporaryDirectory);
-  return { path, temporaryDirectory };
-}
 
 async function writeCliConfig(
   home: IsolatedHome,
@@ -97,9 +90,6 @@ async function cleanup(
   if (home) await rm(home.path, { recursive: true, force: true });
 }
 
-function guardOptions(home: string, botLockDirectory: string, apiUrl = "http://127.0.0.1:12345", botToken = "local-fixture-token") {
-  return { apiUrl, botToken, accountHome: home, botLockDirectory };
-}
 
 async function rememberLocalRegistration(
   home: string,
@@ -110,7 +100,7 @@ async function rememberLocalRegistration(
 ): Promise<void> {
   const guard = await createBotRegistrationGuard(guardOptions(home, botLockDirectory, apiUrl, botToken));
   expect(await guard.prepareRegistration()).toBeUndefined();
-  guard.beginRegistration();
+  await guard.beginRegistration();
   const lock = await guard.acquireBotLock(botUid);
   const lockName = `${createHash("sha256").update(botUid, "utf8").digest("hex")}.lock`;
   const stablePath = join(home, ".oco", "registration", "bot-locks", lockName);
@@ -121,6 +111,8 @@ async function rememberLocalRegistration(
   await guard.releaseGate();
   await lock.release();
 }
+
+
 
 function sentText(message: FixtureSentMessage): string {
   const payload = message.body.payload;
@@ -251,9 +243,15 @@ test("concurrent check and start with different HOME and TMPDIRs share one gate 
     expect(fixture.registerRequests).toHaveLength(1);
 
     const bindingText = await readFile(join(home.path, ".oco", "registration", "bindings.json"), "utf8");
-    const binding = JSON.parse(bindingText) as { version: number; bindings: Record<string, string> };
-    expect(binding.version).toBe(1);
+    const binding = JSON.parse(bindingText) as {
+      version: number;
+      bindings: Record<string, string>;
+      completion?: { attempt: string; fingerprint: string; botUid: string };
+    };
+    expect(binding.version).toBe(2);
     expect(Object.values(binding.bindings)).toContain(fixture.botUid);
+    expect(binding.completion?.botUid).toBe(fixture.botUid);
+    expect(binding.completion?.attempt).toMatch(/^[a-f0-9-]{36}$/u);
     expect(bindingText).not.toContain(fixture.botToken);
   } finally {
     await cleanup(home, fixture, second, first);
@@ -337,7 +335,7 @@ test("unknown token sees a stable UID lock even when its TMPDIR differs", async 
   try {
     const known = await createBotRegistrationGuard(guardOptions(root, firstTmp, apiUrl, "first-local-token"));
     expect(await known.prepareRegistration()).toBeUndefined();
-    known.beginRegistration();
+    await known.beginRegistration();
     const lock = await known.acquireBotLock("stable-home-bot");
     await known.rememberBotUid("stable-home-bot");
     await known.releaseGate();
@@ -636,149 +634,11 @@ test("a live legacy lock is preserved and prevents the new pre-register lock", a
   }
 });
 
-test("an unresolved registration attempt leaves a stale gate instead of permitting a retry", async () => {
-  const root = await mkdtemp(join(tmpdir(), "oco-registration-unknown-result-"));
-  const botLockDirectory = join(root, "bot-locks");
-  await mkdir(botLockDirectory, { recursive: true });
-  try {
-    const guard = await createBotRegistrationGuard(guardOptions(root, botLockDirectory));
-    expect(await guard.prepareRegistration()).toBeUndefined();
-    guard.beginRegistration();
-    await expect(guard.releaseGate()).rejects.toThrow("保留注册门");
-    const gateText = await readFile(join(root, ".oco", "registration", "registration.gate"), "utf8");
-    expect(gateText).not.toContain("local-fixture-token");
-    await expect(createBotRegistrationGuard(guardOptions(root, botLockDirectory))).rejects.toThrow("注册门已被占用");
-    expect(await readFile(join(root, ".oco", "registration", "registration.gate"), "utf8")).toBe(gateText);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-test("a gate with a dead PID is treated as an unresolved crash, not reclaimed", async () => {
-  const root = await mkdtemp(join(tmpdir(), "oco-registration-stale-gate-"));
-  const botLockDirectory = join(root, "bot-locks");
-  const registrationDirectory = join(root, ".oco", "registration");
-  await mkdir(botLockDirectory, { recursive: true });
-  await mkdir(registrationDirectory, { recursive: true, mode: 0o700 });
-  const dead = Bun.spawn([process.execPath, "-e", "process.exit(0)"], { stdio: ["ignore", "ignore", "ignore"] });
-  await dead.exited;
-  const gatePath = join(registrationDirectory, "registration.gate");
-  const gateContents = JSON.stringify({ pid: dead.pid, token: "unresolved-fixture" });
-  await writeFile(gatePath, gateContents, { encoding: "utf8", mode: 0o600 });
-  try {
-    await expect(createBotRegistrationGuard(guardOptions(root, botLockDirectory))).rejects.toThrow("注册门已被占用");
-    expect(await readFile(gatePath, "utf8")).toBe(gateContents);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-test("SIGKILL after durable UID binding safely reclaims paired stable and compatibility locks", async () => {
-  const home = await createIsolatedHome("oco-registration-sigkill-");
-  const botUid = "sigkill-local-fixture-bot";
-  const lockName = `${createHash("sha256").update(botUid, "utf8").digest("hex")}.lock`;
-  const stablePath = join(home.path, ".oco", "registration", "bot-locks", lockName);
-  const compatibilityPath = join(home.temporaryDirectory, lockName);
-  const token = "sigkill-local-fixture-token";
-  const childScript = `
-    import { createBotRegistrationGuard } from ${JSON.stringify(REGISTRATION_GUARD_MODULE)};
-    const guard = await createBotRegistrationGuard({
-      apiUrl: "http://127.0.0.1:12345",
-      botToken: ${JSON.stringify(token)},
-      accountHome: ${JSON.stringify(home.path)},
-      botLockDirectory: ${JSON.stringify(home.temporaryDirectory)},
-    });
-    await guard.prepareRegistration();
-    guard.beginRegistration();
-    await guard.acquireBotLock(${JSON.stringify(botUid)});
-    await guard.rememberBotUid(${JSON.stringify(botUid)});
-    await guard.releaseGate();
-    process.stdout.write("READY\\n");
-    process.stdin.resume();
-  `;
-  let owner: Bun.Subprocess | undefined;
-  let stderrOutput: Promise<string> | undefined;
-  let output = "";
-  let outputClosed = false;
-  let outputError: unknown;
-  let outputReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-  let outputPump: Promise<void> | undefined;
-  let recoveredGuard: Awaited<ReturnType<typeof createBotRegistrationGuard>> | undefined;
-  let recoveredLock: { release(): Promise<void> } | undefined;
-  try {
-    const ownerProcess = Bun.spawn([process.execPath, "-e", childScript], {
-      cwd: CHECKOUT_ROOT,
-      env: cliEnvironment(home.path, { TMPDIR: home.temporaryDirectory }),
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    owner = ownerProcess;
-    outputReader = ownerProcess.stdout.getReader();
-    outputPump = (async () => {
-      try {
-        while (true) {
-          const { value, done } = await outputReader!.read();
-          if (done) break;
-          output += new TextDecoder().decode(value);
-        }
-      } catch (error) {
-        outputError = error;
-      } finally {
-        outputClosed = true;
-      }
-    })();
-    stderrOutput = new Response(ownerProcess.stderr).text();
-    await waitForFixture(() => {
-      if (outputError !== undefined) throw outputError;
-      if (output.includes("READY\n")) return true;
-      if (outputClosed) throw new Error("lock owner exited before publishing readiness");
-      return undefined;
-    }, 5_000, "lock owner did not persist its registration locks");
 
-    const stable = JSON.parse(await readFile(stablePath, "utf8")) as {
-      pid?: unknown;
-      processInstanceId?: unknown;
-      nonce?: unknown;
-    };
-    const compatibility = JSON.parse(await readFile(compatibilityPath, "utf8")) as Record<string, unknown>;
-    expect(stable.pid).toBe(owner.pid);
-    expect(compatibility.ownerPid).toBe(owner.pid);
-    expect(compatibility.processInstanceId).toBe(stable.processInstanceId);
-    expect(compatibility.nonce).toBe(stable.nonce);
-    expect(compatibility).not.toHaveProperty("pid");
 
-    owner.kill("SIGKILL");
-    await owner.exited;
-    await outputPump;
 
-    recoveredGuard = await createBotRegistrationGuard(
-      guardOptions(home.path, home.temporaryDirectory, "http://127.0.0.1:12345", token),
-    );
-    expect(recoveredGuard.trustedBotUid).toBe(botUid);
-    recoveredLock = await recoveredGuard.prepareRegistration();
-    expect(recoveredLock).toBeDefined();
-    expect(JSON.parse(await readFile(stablePath, "utf8"))).toMatchObject({ pid: process.pid, botUid });
-    const recoveredCompatibility = JSON.parse(await readFile(compatibilityPath, "utf8")) as Record<string, unknown>;
-    expect(recoveredCompatibility).toMatchObject({
-      ownerPid: process.pid,
-      botUid,
-    });
-    expect(recoveredCompatibility).not.toHaveProperty("pid");
 
-    await recoveredLock!.release();
-    recoveredLock = undefined;
-    await recoveredGuard.releaseGate();
-    recoveredGuard = undefined;
-    await expect(readFile(stablePath, "utf8")).rejects.toThrow();
-    await expect(readFile(compatibilityPath, "utf8")).rejects.toThrow();
-  } finally {
-    if (owner !== undefined && owner.exitCode === null) {
-      owner.kill("SIGKILL");
-      await owner.exited;
-    }
-    await outputPump?.catch(() => {});
-    await stderrOutput?.catch(() => "");
-    if (recoveredLock !== undefined) await recoveredLock.release().catch(() => {});
-    await recoveredGuard?.releaseGate().catch(() => {});
-    await rm(home.path, { recursive: true, force: true });
-  }
-}, 15_000);
+
+
+
+

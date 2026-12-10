@@ -19,7 +19,7 @@ export function createTestRegistrationGuard(): BotRegistrationGuard {
       prepared = true;
       return undefined;
     },
-    beginRegistration() {
+    async beginRegistration() {
       if (!prepared || registrationStarted || released) throw new Error("test registration state is invalid");
       registrationStarted = true;
     },
