@@ -360,6 +360,12 @@ export interface Outbox {
     taskId: string | null,
     stableIdPrefix?: string,
   ): OutboxTextEnqueueReceipt | void;
+  enqueueTrackedText(
+    target: ChatTarget,
+    text: string,
+    taskId: string,
+    stableIdPrefix: string,
+  ): OutboxTextEnqueueReceipt;
   enqueueNotice(
     target: ChatTarget,
     text: string,
@@ -394,6 +400,7 @@ export function createOutboxDelivery(deps: OutboxDeps): Outbox {
   const outboxFlushes = new Map<string, Promise<void>>();
   const outboxActive = new Set<string>();
   const retryTimers = new Map<string, NodeJS.Timeout>();
+  const noticeCheckTimers = new Map<string, NodeJS.Timeout>();
   const streamTimers = new Map<string, NodeJS.Timeout>();
   const streamNotBefore = new Map<string, number>();
   const textAbortControllers = new Map<string, AbortController>();
@@ -669,15 +676,37 @@ export function createOutboxDelivery(deps: OutboxDeps): Outbox {
     return enqueueTextInternal(target, text, taskId, stableIdPrefix, null);
   }
 
+  function enqueueTrackedText(
+    target: ChatTarget,
+    text: string,
+    taskId: string,
+    stableIdPrefix: string,
+  ): OutboxTextEnqueueReceipt {
+    return enqueueTextInternal(target, text, taskId, stableIdPrefix, null);
+  }
   function enqueueNotice(
     target: ChatTarget,
     text: string,
     guard: OutboxNoticeGuard,
     stableIdPrefix?: string,
   ): void {
-    void enqueueTextInternal(target, text, null, stableIdPrefix, guard);
+    enqueueTextInternal(target, text, null, stableIdPrefix, guard);
   }
 
+  function enqueueTextInternal(
+    target: ChatTarget,
+    text: string,
+    taskId: string | null,
+    stableIdPrefix: string,
+    noticeGuard: OutboxNoticeGuard | null,
+  ): OutboxTextEnqueueReceipt;
+  function enqueueTextInternal(
+    target: ChatTarget,
+    text: string,
+    taskId: string | null,
+    stableIdPrefix: string | undefined,
+    noticeGuard: OutboxNoticeGuard | null,
+  ): OutboxTextEnqueueReceipt | undefined;
   function enqueueTextInternal(
     target: ChatTarget,
     text: string,
@@ -761,17 +790,71 @@ export function createOutboxDelivery(deps: OutboxDeps): Outbox {
     return drain;
   }
 
-  function noticeAllowed(item: OutboxRecord, target: ChatTarget): boolean {
-    if (item.noticeGuard === null) return true;
-    try {
-      return deps.noticeAllowed?.(target, item.botUid, item.noticeGuard) === true;
-    } catch {
-      return false;
+  function clearNoticeCheckRetry(id: string): void {
+    clearTimeout(noticeCheckTimers.get(id));
+    noticeCheckTimers.delete(id);
+  }
+
+  function scheduleNoticeCheckRetry(target: ChatTarget, id: string, delay: number): void {
+    if (noticeCheckTimers.has(id) || !deps.started()) return;
+    let timer: NodeJS.Timeout;
+    timer = setTimeout(() => {
+      if (noticeCheckTimers.get(id) !== timer) return;
+      noticeCheckTimers.delete(id);
+      void flushTarget(target).catch(() => {});
+    }, delay);
+    noticeCheckTimers.set(id, timer);
+  }
+
+  function firstPendingOutboxItem(target: ChatTarget): OutboxRecord | undefined {
+    for (const item of deps.store.listPendingOutbox(currentBotUid(), target)) {
+      if (!noticeCheckTimers.has(item.id)) return item;
     }
+    return undefined;
+  }
+
+  function retryDelay(attempts: number): number {
+    const exponential = Math.min(
+      OUTBOX_RETRY_MAX_MS,
+      OUTBOX_RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1),
+    );
+    return Math.round(
+      exponential * (OUTBOX_RETRY_JITTER_MIN + Math.random() * (1 - OUTBOX_RETRY_JITTER_MIN)),
+    );
+  }
+
+  function deferNoticeAfterPermissionReadFailure(
+    item: OutboxRecord,
+    target: ChatTarget,
+    error: unknown,
+  ): void {
+    const reason = failureText(error, "notice authorization could not be checked");
+    const attempts = deps.store.recordOutboxNoticeCheckFailure(item.id, reason);
+    if (attempts === null) return;
+    if (attempts >= MAX_OUTBOX_ATTEMPTS) {
+      clearNoticeCheckRetry(item.id);
+      console.error(
+        `[outbox] 放弃投递 ${item.kind} ${item.id} target=${targetKey(target)} attempts=${attempts}：${reason}`,
+      );
+      deps.store.markOutboxDead(item.id, reason);
+      notifyTextDeliveryChanged(item.id);
+      return;
+    }
+    scheduleNoticeCheckRetry(target, item.id, retryDelay(attempts));
   }
 
   function dropUnauthorizedNotice(item: OutboxRecord, target: ChatTarget): boolean {
-    if (noticeAllowed(item, target)) return false;
+    if (item.noticeGuard === null) return false;
+    try {
+      if (deps.noticeAllowed?.(target, item.botUid, item.noticeGuard) === true) {
+        clearNoticeCheckRetry(item.id);
+        return false;
+      }
+    } catch (error) {
+      deferNoticeAfterPermissionReadFailure(item, target, error);
+      return true;
+    }
+    clearNoticeCheckRetry(item.id);
     deps.store.markOutboxDead(item.id, "notice is no longer current or authorized");
     notifyTextDeliveryChanged(item.id);
     return true;
@@ -785,7 +868,7 @@ export function createOutboxDelivery(deps: OutboxDeps): Outbox {
     let unknownNoticeSent = false;
     try {
       while (deps.started() && deps.botUid()) {
-        const item = deps.store.listPendingOutbox(currentBotUid(), target)[0];
+        const item = firstPendingOutboxItem(target);
         if (!item) return;
         if (
           item.streamMessageId &&
@@ -894,13 +977,7 @@ export function createOutboxDelivery(deps: OutboxDeps): Outbox {
   function scheduleOutboxRetry(target: ChatTarget, attempts: number): void {
     const key = targetKey(target);
     if (retryTimers.has(key) || !deps.started()) return;
-    const exponential = Math.min(
-      OUTBOX_RETRY_MAX_MS,
-      OUTBOX_RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1),
-    );
-    const delay = Math.round(
-      exponential * (OUTBOX_RETRY_JITTER_MIN + Math.random() * (1 - OUTBOX_RETRY_JITTER_MIN)),
-    );
+    const delay = retryDelay(attempts);
     const timer = setTimeout(() => {
       retryTimers.delete(key);
       flushTarget(target);
@@ -1038,6 +1115,8 @@ export function createOutboxDelivery(deps: OutboxDeps): Outbox {
     for (const timer of retryTimers.values()) clearTimeout(timer);
     retryTimers.clear();
     for (const timer of streamTimers.values()) clearTimeout(timer);
+    for (const timer of noticeCheckTimers.values()) clearTimeout(timer);
+    noticeCheckTimers.clear();
     streamTimers.clear();
     streamNotBefore.clear();
   }
@@ -1051,6 +1130,7 @@ export function createOutboxDelivery(deps: OutboxDeps): Outbox {
 
   return {
     enqueueText,
+    enqueueTrackedText,
     enqueueStreamText,
     flush: flushTarget,
     flushAll: flushAllOutbox,

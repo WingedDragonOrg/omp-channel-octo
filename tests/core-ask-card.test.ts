@@ -1395,7 +1395,7 @@ test("a replayed set submission answers nothing twice", async () => {
   }
 });
 
-test("a set frame the deployment refuses falls back to one card per question", async () => {
+test("a refused set card falls back to one-question cards, and a text fallback promises only its visible question", async () => {
   const harness = await startAskHarness(
     [
       {
@@ -1407,9 +1407,10 @@ test("a set frame the deployment refuses falls back to one card per question", a
     ],
     {
       setup: (transport) => {
-        // The deployment can carry single-question cards but not the set frame.
-        transport.cardSendRefusal = ({ card }) =>
-          cardBody(card).filter(({ type }) => type === "Input.Text").length > 1;
+        // The set frame and the second single-question card are refused.
+        transport.cardSendRefusal = (frame) =>
+          cardBody(frame.card).filter(({ type }) => type === "Input.Text").length > 1
+          || (typeof frame.plain === "string" && frame.plain.includes("问题 2/2：When do we ship?"));
       },
     },
   );
@@ -1435,21 +1436,21 @@ test("a set frame the deployment refuses falls back to one card per question", a
       operatorUid: "owner-1",
       inputs: { ask_choices: "2" },
     }));
-    const second = await harness.transport.waitForCardSend(({ messageId }) => messageId !== first.messageId);
-    expect(inputIds(second)).toEqual(["ask_text"]);
-    expect(second.frame.plain).toContain("问题 2/2：When do we ship?");
+    await harness.transport.waitForAck(131);
+    const question = await harness.transport.waitForRemoteText(({ text, target: sentTarget }) =>
+      sentTarget.channelId === target.channelId
+      && sentTarget.channelType === target.channelType
+      && text.includes("问题 2/2：When do we ship?"));
+    expect(question.text).not.toContain("整组答案");
+    expect(question.text).toContain("直接回复即可，内容会作为答案返回。");
+    await waitForQuestionTextDelivery(harness, target);
     await expect(harness.service.status(target)).resolves.toMatchObject({
       pendingQuestionIds: [expect.any(String)],
     });
 
-    harness.transport.pushBotEvent(cardActionEvent(132, {
-      messageId: second.messageId,
-      channelType: 1,
-      channelId: target.channelId,
-      actionId: "ask_submit",
-      operatorUid: "owner-1",
-      inputs: { ask_text: "tonight" },
-    }));
+    await harness.service.submitInbound(
+      inbound({ messageId: "set-fallback-second-text-answer", ...target, text: "tonight" }),
+    );
 
     await waitForStatus(
       harness.service,
@@ -1467,7 +1468,7 @@ test("a set frame the deployment refuses falls back to one card per question", a
   }
 });
 
-test("a set without card support asks in text and one reply answers the rest", async () => {
+test("a set without card support shows every question together and one reply answers the whole set", async () => {
   const harness = await startAskHarness(
     [
       { id: "target", question: "Which deployment target?", options: [{ label: "staging" }] },
@@ -1483,11 +1484,11 @@ test("a set without card support asks in text and one reply answers the rest", a
     await harness.workers.waitForPromptCount(1);
     await waitForStatus(harness.service, target, (status) => status.pendingQuestionIds.length === 2);
 
-    // Only the first question had to be shown: one reply settles the whole set.
     const question = await harness.transport.waitForRemoteText(({ text, target: sentTarget }) =>
       sentTarget.channelId === target.channelId
       && sentTarget.channelType === target.channelType
-      && text.includes("问题 1/2：Which deployment target?"));
+      && text.includes("问题 1/2：Which deployment target?")
+      && text.includes("问题 2/2：When do we ship?"));
     expect(question.text).toContain("直接回复本消息即作为整组答案");
     expect(sentToChat(harness.transport, target)).toHaveLength(1);
     await waitForQuestionTextDelivery(harness, target);
@@ -1512,6 +1513,7 @@ test("a set without card support asks in text and one reply answers the rest", a
     await closeCoreHarness(harness);
   }
 });
+
 
 test("a timed-out question stops the turn and stays pending until the reply wakes the agent", async () => {
   const harness = await startAskTimeoutHarness({

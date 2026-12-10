@@ -255,6 +255,7 @@ export interface HostToolHost {
     args: Record<string, unknown>,
     signal: AbortSignal,
     toolCallId?: string,
+    audience?: "owner",
   ): Promise<string>;
   forkSession(
     task: TaskRecord,
@@ -1917,7 +1918,7 @@ async function runManagementTool(
         store: host.store,
         tryAcquireDestructiveResources: (cwds, currentTask) => host.tryAcquireDestructiveResources(cwds, currentTask),
         askQuestions: (currentTask, questionTarget, questionArgs, questionSignal, questionToolCallId) =>
-          host.askQuestions(currentTask, questionTarget, questionArgs, questionSignal, questionToolCallId),
+          host.askQuestions(currentTask, questionTarget, questionArgs, questionSignal, questionToolCallId, "owner"),
       }, task, groupId, request, signal);
     }
     case "thread-delete-reconcile": {

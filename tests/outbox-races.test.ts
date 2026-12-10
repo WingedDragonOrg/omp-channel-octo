@@ -570,3 +570,244 @@ test("a guarded outbox row recovered after restart is checked against the curren
     await rm(root, { recursive: true, force: true });
   }
 });
+test("a guarded notice retries a transient permission lookup failure and sends once", async () => {
+  const root = await mkdtemp(join(tmpdir(), "oco-outbox-notice-read-retry-"));
+  const store = await openChannelStore(root);
+  const transport = new FakeTransport();
+  const target = { channelType: 2 as const, channelId: "notice-read-retry" };
+  const guard = { kind: "watch-failure" as const, watchId: "watch-read-retry" };
+  let permissionReads = 0;
+  let started = true;
+  const outbox = createOutboxDelivery({
+    store,
+    transport,
+    botUid: () => transport.bot.uid,
+    started: () => started,
+    noticeAllowed: () => {
+      permissionReads += 1;
+      if (permissionReads === 1) throw new Error("permission store temporarily unavailable");
+      return true;
+    },
+  });
+  vi.useFakeTimers();
+  try {
+    outbox.enqueueNotice(target, "Watch recovered.", guard, "watch-read-retry");
+    await outbox.flush(target);
+    expect(transport.sent).toHaveLength(0);
+    expect(store.getOutbox("watch-read-retry")).toMatchObject({
+      state: "pending",
+      attempts: 1,
+      lastError: "permission store temporarily unavailable",
+    });
+
+    vi.advanceTimersByTime(2_000);
+    await outbox.settle();
+    expect(permissionReads).toBe(2);
+    expect(transport.sent.filter((message) => message.text === "Watch recovered.")).toHaveLength(1);
+    expect(transport.sent.find((message) => message.text === "Watch recovered.")?.clientMsgNo)
+      .toBe("watch-read-retry");
+    expect(store.getOutbox("watch-read-retry")?.state).toBe("sent");
+  } finally {
+    started = false;
+    outbox.abortAll();
+    outbox.stopTimers();
+    await outbox.settle();
+    vi.useRealTimers();
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a guarded notice revoked while its permission retry waits is dead without sending", async () => {
+  const root = await mkdtemp(join(tmpdir(), "oco-outbox-notice-read-revoked-"));
+  const store = await openChannelStore(root);
+  const transport = new FakeTransport();
+  const target = { channelType: 2 as const, channelId: "notice-read-revoked" };
+  let permissionReads = 0;
+  let started = true;
+  const outbox = createOutboxDelivery({
+    store,
+    transport,
+    botUid: () => transport.bot.uid,
+    started: () => started,
+    noticeAllowed: () => {
+      permissionReads += 1;
+      if (permissionReads === 1) throw new Error("permission store temporarily unavailable");
+      return false;
+    },
+  });
+  vi.useFakeTimers();
+  try {
+    outbox.enqueueNotice(
+      target,
+      "No longer authorized.",
+      { kind: "watch-failure", watchId: "watch-read-revoked" },
+      "watch-read-revoked",
+    );
+    await outbox.flush(target);
+    expect(store.getOutbox("watch-read-revoked")?.state).toBe("pending");
+    expect(transport.sent).toHaveLength(0);
+
+    vi.advanceTimersByTime(2_000);
+    await outbox.settle();
+    expect(permissionReads).toBe(2);
+    expect(store.getOutbox("watch-read-revoked")).toMatchObject({
+      state: "dead",
+      lastError: "notice is no longer current or authorized",
+    });
+    expect(transport.sent).toHaveLength(0);
+  } finally {
+    started = false;
+    outbox.abortAll();
+    outbox.stopTimers();
+    await outbox.settle();
+    vi.useRealTimers();
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a temporary notice permission read failure defers only that item and exhausts with its real cause", async () => {
+  const root = await mkdtemp(join(tmpdir(), "oco-outbox-notice-read-budget-"));
+  const store = await openChannelStore(root);
+  const transport = new FakeTransport();
+  const target = { channelType: 2 as const, channelId: "notice-read-budget" };
+  const permissionFailure = new Error("permission database is locked");
+  let started = true;
+  const outbox = createOutboxDelivery({
+    store,
+    transport,
+    botUid: () => transport.bot.uid,
+    started: () => started,
+    noticeAllowed: () => {
+      throw permissionFailure;
+    },
+  });
+  vi.useFakeTimers();
+  try {
+    outbox.enqueueNotice(
+      target,
+      "Must not leak.",
+      { kind: "watch-failure", watchId: "watch-read-budget" },
+      "watch-read-budget",
+    );
+    outbox.enqueueText(target, "Independent message.", null);
+
+    await outbox.flush(target);
+    expect(transport.sent.map((message) => message.text)).toEqual(["Independent message."]);
+    expect(store.getOutbox("watch-read-budget")?.state).toBe("pending");
+    expect(store.getOutbox("watch-read-budget")?.lastError).toBe("permission database is locked");
+
+    for (let attempt = 1; attempt < 6; attempt += 1) {
+      vi.advanceTimersByTime(30_000);
+      await outbox.settle();
+    }
+    expect(store.getOutbox("watch-read-budget")).toMatchObject({
+      state: "dead",
+      attempts: 6,
+      lastError: "permission database is locked",
+    });
+    expect(transport.sent.map((message) => message.text)).toEqual(["Independent message."]);
+  } finally {
+    started = false;
+    outbox.abortAll();
+    outbox.stopTimers();
+    await outbox.settle();
+    vi.useRealTimers();
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a guarded notice recovered after restart keeps its stable client message ID", async () => {
+  const root = await mkdtemp(join(tmpdir(), "oco-outbox-notice-read-restart-"));
+  let store = await openChannelStore(root);
+  let storeClosed = false;
+  const transport = new FakeTransport();
+  const target = { channelType: 2 as const, channelId: "notice-read-restart" };
+  const id = "watch-read-restart";
+  let started = true;
+  const first = createOutboxDelivery({
+    store,
+    transport,
+    botUid: () => transport.bot.uid,
+    started: () => started,
+    noticeAllowed: () => {
+      throw new Error("permission database is locked");
+    },
+  });
+  vi.useFakeTimers();
+  try {
+    first.enqueueNotice(
+      target,
+      "Recovered after restart.",
+      { kind: "watch-failure", watchId: "watch-restart" },
+      id,
+    );
+    await first.flush(target);
+    expect(store.getOutbox(id)).toMatchObject({ state: "pending", attempts: 1, clientMsgNo: id });
+
+    started = false;
+    first.abortAll();
+    first.stopTimers();
+    await first.settle();
+    store.close();
+    storeClosed = true;
+
+    store = await openChannelStore(root);
+    storeClosed = false;
+    started = true;
+    const recovered = createOutboxDelivery({
+      store,
+      transport,
+      botUid: () => transport.bot.uid,
+      started: () => started,
+      noticeAllowed: () => true,
+    });
+    await recovered.flush(target);
+    expect(transport.sent.filter((message) => message.text === "Recovered after restart."))
+      .toHaveLength(1);
+    expect(transport.sent.find((message) => message.text === "Recovered after restart.")?.clientMsgNo)
+      .toBe(id);
+    expect(store.getOutbox(id)?.state).toBe("sent");
+    recovered.abortAll();
+    recovered.stopTimers();
+    await recovered.settle();
+  } finally {
+    started = false;
+    if (!storeClosed) store.close();
+    vi.useRealTimers();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("tracked text enqueue always returns a stable delivery receipt", async () => {
+  const root = await mkdtemp(join(tmpdir(), "oco-outbox-tracked-text-"));
+  const store = await openChannelStore(root);
+  const transport = new FakeTransport();
+  const target = { channelType: 1 as const, channelId: "tracked-text" };
+  let started = true;
+  const outbox = createOutboxDelivery({
+    store,
+    transport,
+    botUid: () => transport.bot.uid,
+    started: () => started,
+  });
+  try {
+    const receipt = outbox.enqueueTrackedText(target, "Tracked result.", "task-tracked", "result:task-tracked");
+    expect(receipt.ids).toEqual(["result:task-tracked"]);
+    expect(store.getOutbox("result:task-tracked")).toMatchObject({
+      taskId: "task-tracked",
+      clientMsgNo: "result:task-tracked",
+      text: "Tracked result.",
+    });
+    await expect(receipt.wait(new AbortController().signal)).resolves.toBe("sent");
+  } finally {
+    started = false;
+    outbox.abortAll();
+    outbox.stopTimers();
+    await outbox.settle();
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

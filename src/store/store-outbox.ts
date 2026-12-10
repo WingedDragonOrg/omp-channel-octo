@@ -432,6 +432,17 @@ export function markOutboxFailure(db: Database, id: string, errorText: string): 
     [errorText, id],
   );
 }
+export function recordOutboxNoticeCheckFailure(db: Database, id: string, errorText: string): number | null {
+  const row = query(db,
+    `UPDATE outbox
+     SET attempts = attempts + 1, last_error = ?
+     WHERE id = ? AND notice_kind IS NOT NULL AND state IN ('pending', 'unknown')
+     RETURNING attempts`,
+    [errorText, id],
+  )[0];
+  return row ? asNumber(row.attempts) : null;
+}
+
 
 export function markOutboxDead(db: Database, id: string, errorText: string): void {
   run(db,

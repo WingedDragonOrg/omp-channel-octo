@@ -807,7 +807,7 @@ class CoreService implements ChannelService {
       transport: options.transport,
       scheduler: this.scheduler,
       askQuestions: (task, target, args, signal, toolCallId) =>
-        this.questions.askQuestions(task, target, args, signal, toolCallId),
+        this.questions.askQuestions(task, target, args, signal, toolCallId, "owner"),
       botUid: () => this.bot?.uid,
       stateDir: options.config.stateDir,
       shutdownSignal: this.shutdownController.signal,
@@ -898,6 +898,8 @@ class CoreService implements ChannelService {
       stopping: () => this.stopping,
       enqueueText: (target, text, taskId, stableIdPrefix) =>
         this.outbox.enqueueText(target, text, taskId, stableIdPrefix),
+      enqueueTrackedText: (target, text, taskId, prefix) =>
+        this.outbox.enqueueTrackedText(target, text, taskId, prefix),
       persistWakeTurn: (message, text, sourceId) => this.persistQuestionWakeTurn(message, text, sourceId),
       publishWakeTurn: taskId => this.publishQuestionWakeTurn(taskId),
       persistNotice: (message, text, sourceId) => this.persistQuestionNotice(message, text, sourceId),
@@ -1164,7 +1166,7 @@ class CoreService implements ChannelService {
       prelock = await registration.prepareRegistration();
       if (prelock !== undefined) this.lock = prelock;
       if (this.stopping) throw new Error("channel 正在停止");
-      registration.beginRegistration();
+      await registration.beginRegistration();
       registrationRequestStarted = true;
       identity = await this.options.transport.initialize();
     } catch (error) {
@@ -7360,7 +7362,7 @@ class CoreService implements ChannelService {
   private async notifyLoopFault(binding: LoopBinding, text: string): Promise<void> {
     const target: ChatTarget = { channelType: 2, channelId: binding.groupId };
     const guard = { kind: "loop", workspaceId: binding.workspaceId, bindingVersion: binding.version } as const;
-    if (this.isNoticeAllowed(target, binding.botUid, guard)) this.outbox.enqueueNotice(target, text, guard);
+    if (!this.stopping && this.bot?.uid === binding.botUid) this.outbox.enqueueNotice(target, text, guard);
   }
 
   private async notifyWatchFailure(record: WatchRecord, text: string): Promise<void> {
@@ -13041,7 +13043,7 @@ class CoreService implements ChannelService {
       releaseThreadWorkspaceOperationBlock: operationId =>
         this.releaseThreadWorkspaceOperationBlock(operationId),
       askQuestions: (task, target, args, signal, toolCallId) =>
-        this.questions.askQuestions(task, target, args, signal, toolCallId),
+        this.questions.askQuestions(task, target, args, signal, toolCallId, "owner"),
     };
   }
 
@@ -13695,8 +13697,8 @@ class CoreService implements ChannelService {
       sendThreadCreatorInput: (task, text, toolCallId, signal) =>
         this.sendThreadCreatorInput(task, text, toolCallId, signal),
 
-      askQuestions: (task, target, args, signal, toolCallId) =>
-        this.questions.askQuestions(task, target, args, signal, toolCallId),
+      askQuestions: (task, target, args, signal, toolCallId, audience) =>
+        this.questions.askQuestions(task, target, args, signal, toolCallId, audience),
       forkSession: (task, args, signal, toolCallId) =>
         this.trackForkOperation(this.threadForks.tool(task, args, signal, toolCallId), true),
       channelStatus: () => ({

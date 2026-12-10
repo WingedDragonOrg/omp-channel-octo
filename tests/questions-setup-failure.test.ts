@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createQuestionDesk, type QuestionDeskDeps } from "../src/questions.ts";
 import { openChannelStore } from "../src/store/index.ts";
-import type { TaskRecord } from "../src/store/store-records.ts";
+import { splitUtf8, stableTextOutboxIds, type OutboxTextEnqueueReceipt } from "../src/outbox.ts";
+import type { OutboxInsert, TaskRecord } from "../src/store/store-records.ts";
 import { FakeTransport, inbound } from "./fixtures/core-fakes.ts";
 
 const ASK_TIMEOUT_MS = 1_000;
@@ -42,6 +43,47 @@ test("a set ask failing on the second question leaves no orphan, no leaked stop 
     botUid: () => transport.bot.uid,
     stopping: () => false,
     enqueueText: () => {},
+    enqueueTrackedText: (destination, text, taskId, stableIdPrefix) => {
+      const chunks = splitUtf8(text);
+      const ids = stableTextOutboxIds(stableIdPrefix, text);
+      for (const [index, id] of ids.entries()) {
+        const chunk = chunks[index]!;
+        const existing = store.getOutbox(id);
+        if (existing === null) {
+          const outbox: OutboxInsert = {
+            id,
+            botUid: transport.bot.uid,
+            ...destination,
+            taskId,
+            kind: "text",
+            text: chunk,
+            path: null,
+            fileKind: null,
+            clientMsgNo: id,
+          };
+          store.enqueueOutbox(outbox);
+        } else if (
+          existing.botUid !== transport.bot.uid
+          || existing.channelType !== destination.channelType
+          || existing.channelId !== destination.channelId
+          || existing.taskId !== taskId
+          || existing.kind !== "text"
+          || existing.text !== chunk
+          || existing.clientMsgNo !== id
+        ) {
+          throw new Error("stable question text identity conflicts with different content");
+        }
+        if (store.getOutbox(id)?.state === "pending") store.markOutboxSent(id);
+      }
+      const receipt: OutboxTextEnqueueReceipt = {
+        ids,
+        wait: async (signal) => {
+          if (signal.aborted) throw signal.reason ?? new Error("question text wait aborted");
+          return ids.every((id) => store.getOutbox(id)?.state === "sent") ? "sent" : "dead";
+        },
+      };
+      return receipt;
+    },
     persistWakeTurn: (_message, _text, sourceId) => sourceId,
     publishWakeTurn: () => {},
     persistNotice: (_message, _text, sourceId) => sourceId,

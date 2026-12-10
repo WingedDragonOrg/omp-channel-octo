@@ -1015,7 +1015,7 @@ export class OctoTransport implements ChannelTransport {
       {
         method: "POST",
         headers: { ...authHeaders(this.botToken), "Content-Type": "application/json" },
-        body: "{}",
+        body: JSON.stringify({ agent_platform: "Oh My Pi" }),
       },
       "bot register",
       undefined,

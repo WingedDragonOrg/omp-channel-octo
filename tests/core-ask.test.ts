@@ -7,6 +7,7 @@ import { openChannelStore, type ChannelStore } from "../src/store/index";
 import {
   closeCoreHarness,
   createCoreHarness,
+  FakeTransport,
   inbound,
   readText,
   submitAndWaitForIngressHandoff,
@@ -23,7 +24,8 @@ function onlyPendingQuestionId(status: ChannelStatus): string {
 async function waitForQuestionTextSent(stateDir: string, questionId: string): Promise<void> {
   const store = await openChannelStore(stateDir);
   try {
-    for (let attempt = 0; attempt < 200; attempt += 1) {
+    const deadline = process.hrtime.bigint() + 10_000_000_000n;
+    while (process.hrtime.bigint() < deadline) {
       const question = store.getQuestion(questionId);
       const payload = question === null ? null : JSON.parse(question.payload) as Record<string, unknown>;
       const ids = payload?.textOutboxIds;
@@ -32,7 +34,7 @@ async function waitForQuestionTextSent(stateDir: string, questionId: string): Pr
         && ids.length > 0
         && ids.every((id) => typeof id === "string" && store.getOutbox(id)?.state === "sent")
       ) return;
-      await Promise.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
     throw new Error("ask text outbox never reached sent");
   } finally {
@@ -81,6 +83,7 @@ test("a plain reply answers the pending question with its option index", async (
       (status) => status.pendingQuestionIds.length === 1,
     );
     const questionId = onlyPendingQuestionId(pending);
+    await waitForQuestionTextSent(harness.stateDir, questionId);
 
     const question = harness.transport.sent
       .filter(({ target: sentTarget }) => sentTarget.channelId === target.channelId)
@@ -105,6 +108,111 @@ test("a plain reply answers the pending question with its option index", async (
     });
     expect(harness.workers.prompts).toHaveLength(1);
   } finally {
+    await closeCoreHarness(harness);
+  }
+});
+test("a pure-text question set is not routable until every stable segment is delivered", async () => {
+  const transport = new FakeTransport();
+  transport.cardSupported = false;
+  const secondSegmentStarted = Promise.withResolvers<void>();
+  const releaseSecondSegment = Promise.withResolvers<void>();
+  const sendText = transport.sendText.bind(transport);
+  transport.sendText = async (target, text, clientMsgNo, signal) => {
+    if (/^ask-text:[^:]+:1$/.test(clientMsgNo)) {
+      secondSegmentStarted.resolve();
+      await releaseSecondSegment.promise;
+    }
+    return await sendText(target, text, clientMsgNo, signal);
+  };
+  const harness = await createCoreHarness({
+    transport,
+    prompt: async ({ append, promptContext, text }) => {
+      if (text !== "ask the full set") return;
+      const ask = promptContext?.tools?.find(({ name }) => name === "ask");
+      if (!ask) throw new Error("ask host tool missing");
+      const result = await ask.execute({
+        questions: [
+          {
+            id: "large",
+            question: "L".repeat(3_500),
+            options: [{ label: "yes" }, { label: "no" }],
+          },
+          { id: "second", question: "What is the follow-up?" },
+        ],
+      }, new AbortController().signal);
+      await append("answer.log", result);
+    },
+  });
+  const target = { channelId: "dm-ask-set-segments", channelType: 1 as const };
+  try {
+    const setupStore = await openChannelStore(harness.stateDir);
+    try {
+      setupStore.setChatMode(harness.bot.uid, target, "queue");
+    } finally {
+      setupStore.close();
+    }
+    await submitAndWaitForIngressHandoff(
+      harness,
+      inbound({ messageId: "ask-set-segments-start", ...target, text: "ask the full set" }),
+    );
+    await harness.workers.waitForPromptCount(1);
+    const pending = await waitForStatus(
+      harness.service,
+      target,
+      (status) => status.pendingQuestionIds.length === 2,
+    );
+    await secondSegmentStarted.promise;
+    const questionIds = [...pending.pendingQuestionIds];
+    await submitAndWaitForIngressHandoff(
+      harness,
+      inbound({ messageId: "ask-set-segments-too-early", ...target, text: "2" }),
+    );
+    const queued = await waitForStatus(
+      harness.service,
+      target,
+      (status) => status.queued === 1 && status.pendingQuestionIds.length === 2,
+    );
+    expect(queued.queued).toBe(1);
+
+    releaseSecondSegment.resolve();
+    await waitForQuestionTextSent(harness.stateDir, questionIds[0]!);
+    const store = await openChannelStore(harness.stateDir);
+    try {
+      const first = store.getQuestion(questionIds[0]!);
+      const second = store.getQuestion(questionIds[1]!);
+      if (first === null || second === null) throw new Error("question set row disappeared");
+      const firstPayload = JSON.parse(first.payload) as { textOutboxIds?: unknown };
+      const secondPayload = JSON.parse(second.payload) as { textOutboxIds?: unknown };
+      const ids = Array.isArray(firstPayload.textOutboxIds) ? firstPayload.textOutboxIds : [];
+      expect(ids.length).toBeGreaterThan(1);
+      expect(secondPayload.textOutboxIds).toEqual(ids);
+      const sentIds = ids.filter((id): id is string => typeof id === "string");
+      expect(sentIds).toHaveLength(ids.length);
+      expect(sentIds.every(id => store.getOutbox(id)?.state === "sent")).toBe(true);
+      expect(harness.transport.visibleText(target)).toContain("问题 2/2：What is the follow-up?");
+    } finally {
+      store.close();
+    }
+
+    await submitAndWaitForIngressHandoff(
+      harness,
+      inbound({ messageId: "ask-set-segments-answer", ...target, text: "ship tonight" }),
+    );
+    await harness.workers.waitForPromptCount(2);
+    await waitForStatus(
+      harness.service,
+      target,
+      (status) => status.state === "completed" && status.pendingQuestionIds.length === 0 && status.queued === 0,
+    );
+    expect(harness.workers.prompts.map(({ text }) => text)).toEqual(["ask the full set", "2"]);
+    expect(JSON.parse(await readText(join(harness.root, "tmp", "answer.log")))).toMatchObject({
+      answers: [
+        { id: "large", answer: "ship tonight" },
+        { id: "second", answer: "ship tonight" },
+      ],
+    });
+  } finally {
+    releaseSecondSegment.resolve();
     await closeCoreHarness(harness);
   }
 });
@@ -405,6 +513,7 @@ test("a free-form reply is returned as the free-form answer instead of starting 
       (status) => status.pendingQuestionIds.length === 1,
     );
     const questionId = onlyPendingQuestionId(pending);
+    await waitForQuestionTextSent(harness.stateDir, questionId);
 
     await submitAndWaitForIngressHandoff(
       harness,
@@ -451,6 +560,7 @@ test("an out-of-range option reply leaves the question pending and starts no tas
       (status) => status.pendingQuestionIds.length === 1,
     );
     const questionId = onlyPendingQuestionId(pending);
+    await waitForQuestionTextSent(harness.stateDir, questionId);
 
     await submitAndWaitForIngressHandoff(
       harness,

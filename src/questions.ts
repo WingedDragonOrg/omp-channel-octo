@@ -145,6 +145,21 @@ function parseQuestionPayload(question: QuestionRecord): Record<string, unknown>
   }
 }
 
+/** Only the host's explicit marker reserves an approval question for the persisted owner. */
+function isOwnerAudienceQuestion(question: QuestionRecord): boolean {
+  return parseQuestionPayload(question)?.audience === "owner";
+}
+
+function canAnswerOwnerAudience(
+  store: Pick<ChannelStore, "getOwnerId">,
+  question: QuestionRecord,
+  answeredBy: string | null,
+): boolean {
+  if (!isOwnerAudienceQuestion(question)) return true;
+  const ownerId = store.getOwnerId(question.botUid)?.trim() ?? "";
+  return ownerId.length > 0 && answeredBy?.trim() === ownerId;
+}
+
 /** Exact two-choice question contract shared by owner-approval prompts and their stored receipt checks. */
 export interface OwnerApprovalQuestionSpec {
   readonly id: string;
@@ -293,7 +308,11 @@ function payloadSourceId(payload: Record<string, unknown> | null): string | null
  * 认领遗留行只认身份完全相同的提问，因此续跑里重新发起的同一轮调用能认回原行，而同一任务里之后
  * 另问的第 N 个问题不会误认到它。
  */
-function questionIdentity(payload: Record<string, unknown>, sourceId: string | null): string {
+function questionIdentity(
+  payload: Record<string, unknown>,
+  sourceId: string | null,
+  includeAudience = true,
+): string {
   const ask = askQuestionFromPayload(payload);
   const position = questionPosition(payload);
   return JSON.stringify([
@@ -305,6 +324,7 @@ function questionIdentity(payload: Record<string, unknown>, sourceId: string | n
     typeof payload.defaultValue === "string" ? payload.defaultValue : null,
     payload.allowEmpty === undefined ? null : payload.allowEmpty,
     payload.allowFreeText === undefined ? null : payload.allowFreeText,
+    includeAudience && payload.audience === "owner" ? "owner" : null,
   ]);
 }
 
@@ -323,6 +343,13 @@ export interface QuestionDeskDeps {
     taskId: string | null,
     stableIdPrefix?: string,
   ): OutboxTextEnqueueReceipt | void;
+  /** A durable, tracked send used only for question prompts; notices continue through enqueueText. */
+  enqueueTrackedText(
+    target: ChatTarget,
+    text: string,
+    taskId: string,
+    stableIdPrefix: string,
+  ): OutboxTextEnqueueReceipt;
   /** Atomically persists an ask continuation as a durable task; never performs worker/RPC work. */
   persistWakeTurn(message: InboundMessage, text: string, sourceId: string): string;
   /** Signals a task already committed by persistWakeTurn; post-commit only. */
@@ -382,7 +409,7 @@ export interface PreparedTextQuestionConsumption {
 
 export interface QuestionDesk {
   /** 同步冻结受理当刻的精确问题集合，含明确的 none。 */
-  captureTextRoute(target: ChatTarget): TextQuestionRouteSnapshot;
+  captureTextRoute(message: InboundMessage): TextQuestionRouteSnapshot;
   /**
    * Prepares one exact-qid answer handoff. `persist` performs only synchronous question CAS and may
    * run inside the ingress transaction; callers MUST invoke `publishAfterCommit` only after that
@@ -407,6 +434,7 @@ export interface QuestionDesk {
     args: Record<string, unknown>,
     signal: AbortSignal,
     toolCallId?: string,
+    audience?: "owner",
   ): Promise<string>;
   /** Bot 事件队列的一次卡片点击；`retry` 表示保留游标重读。 */
   answerFromCard(action: BotCardAction): Promise<BotEventOutcome>;
@@ -495,30 +523,27 @@ export function createQuestionDesk(deps: QuestionDeskDeps): QuestionDesk {
     }
   }
 
-  function captureTextRoute(target: ChatTarget): TextQuestionRouteSnapshot {
+  function captureTextRoute(message: InboundMessage): TextQuestionRouteSnapshot {
     const botUid = currentBotUid();
+    const target: ChatTarget = { channelType: message.channelType, channelId: message.channelId };
     const questions = deps.store.listPendingQuestions(botUid, target);
     const routedIds = new Set<string>();
-    const deliveredTextGroups = new Map<string, Set<string>>();
     const questionsWithoutText: Array<{
       question: QuestionRecord;
-      askGroup: string | null;
       taskCanStillDeliver: boolean;
     }> = [];
     for (const question of questions) {
+      if (!canAnswerOwnerAudience(deps.store, question, message.senderId)) continue;
       if (question.cardMessageId !== null) {
         routedIds.add(question.id);
         continue;
       }
       const payload = parseQuestionPayload(question);
-      const askGroup = typeof payload?.askGroup === "string" && payload.askGroup.length > 0
-        ? payload.askGroup
-        : null;
       const ids = payload === null ? null : questionTextOutboxIds(payload);
       const task = deps.store.getTask(question.taskId);
       const taskCanStillDeliver = task !== null && (task.state === "queued" || task.state === "running");
       if (ids === null) {
-        questionsWithoutText.push({ question, askGroup, taskCanStillDeliver });
+        questionsWithoutText.push({ question, taskCanStillDeliver });
         continue;
       }
       const rows = ids.map((id) => deps.store.getOutbox(id));
@@ -554,11 +579,6 @@ export function createQuestionDesk(deps: QuestionDeskDeps): QuestionDesk {
         && questionTextHash(rows.map((row) => row?.text ?? "").join("")) === expectedHash
       ) {
         routedIds.add(question.id);
-        if (askGroup !== null) {
-          const groups = deliveredTextGroups.get(question.taskId) ?? new Set<string>();
-          groups.add(askGroup);
-          deliveredTextGroups.set(question.taskId, groups);
-        }
       } else if (allSent && !taskCanStillDeliver) {
         failQuestionTextDelivery(
           [question.id],
@@ -569,11 +589,8 @@ export function createQuestionDesk(deps: QuestionDeskDeps): QuestionDesk {
         );
       }
     }
-    for (const { question, askGroup, taskCanStillDeliver } of questionsWithoutText) {
-      if (askGroup !== null && deliveredTextGroups.get(question.taskId)?.has(askGroup)) {
-        // The first confirmed text prompt for an ask call answers its still-pending siblings too.
-        routedIds.add(question.id);
-      } else if (!taskCanStillDeliver) {
+    for (const { question, taskCanStillDeliver } of questionsWithoutText) {
+      if (!taskCanStillDeliver) {
         failQuestionTextDelivery(
           [question.id],
           target,
@@ -623,6 +640,40 @@ export function createQuestionDesk(deps: QuestionDeskDeps): QuestionDesk {
     if (written !== updates.length) throw new Error("question text identity could not be persisted completely");
     return { prefix, ids };
   }
+  function recoveredQuestionText(
+    spec: AskSpec,
+    target: ChatTarget,
+  ): { ids: string[]; text: string; confirmed: boolean } | null {
+    if (!spec.reused) return null;
+    const question = deps.store.getQuestion(spec.id);
+    const ids = questionTextOutboxIds(spec.payload);
+    if (
+      question === null
+      || ids === null
+      || question.channelType !== target.channelType
+      || question.channelId !== target.channelId
+    ) return null;
+    const botUid = currentBotUid();
+    const rows = ids.map((id) => deps.store.getOutbox(id));
+    if (rows.some((row) =>
+      row === null
+      || row.botUid !== botUid
+      || row.channelType !== target.channelType
+      || row.channelId !== target.channelId
+      || row.taskId !== question.taskId
+      || row.kind !== "text"
+      || row.clientMsgNo !== row.id
+      || typeof row.text !== "string"
+    )) return null;
+    const text = rows.map((row) => row!.text!).join("");
+    const expectedHash = spec.payload.textOutboxHash;
+    if (typeof expectedHash === "string" && questionTextHash(text) !== expectedHash) return null;
+    return {
+      ids,
+      text,
+      confirmed: typeof expectedHash === "string" && rows.every((row) => row?.state === "sent"),
+    };
+  }
 
   async function enqueueQuestionText(
     specs: readonly AskSpec[],
@@ -641,17 +692,13 @@ export function createQuestionDesk(deps: QuestionDeskDeps): QuestionDesk {
       failQuestionTextDelivery(questionIds, target, taskId, prefix);
       throw new Error(`question text identity could not be persisted: ${safeErrorMessage(error, "unknown failure")}`);
     }
-    let receipt: OutboxTextEnqueueReceipt | void;
+    let receipt: OutboxTextEnqueueReceipt;
     try {
-      receipt = deps.enqueueText(target, text, taskId, prefix);
+      receipt = deps.enqueueTrackedText(target, text, taskId, prefix);
     } catch (error) {
       if (signal.aborted || deps.stopping()) throw error;
       failQuestionTextDelivery(questionIds, target, taskId, prefix);
       throw new Error(`question text delivery could not be confirmed: ${safeErrorMessage(error, "unknown outcome")}`);
-    }
-    if (receipt === undefined) {
-      failQuestionTextDelivery(questionIds, target, taskId, prefix);
-      throw new Error("question text delivery tracking is unavailable");
     }
     let state: "sent" | "dead";
     try {
@@ -731,10 +778,11 @@ export function createQuestionDesk(deps: QuestionDeskDeps): QuestionDesk {
             row !== null &&
             row.botUid === botUid &&
             row.channelType === message.channelType &&
-            row.channelId === message.channelId);
+            row.channelId === message.channelId &&
+            canAnswerOwnerAudience(deps.store, row, message.senderId));
         answeredBy = message.senderId.trim();
         const pending = rows.filter(({ state }) => state === "pending");
-        const isFrozenSet = snapshot.questionIds.length > 1;
+        const isFrozenSet = rows.length > 1;
         const pendingAnswers: Array<{ id: string; answer: string; answeredBy: string }> = [];
         for (const question of pending) {
           try {
@@ -978,6 +1026,7 @@ async function askQuestions(
   args: Record<string, unknown>,
   signal: AbortSignal,
   toolCallId?: string,
+  audience?: "owner",
 ): Promise<string> {
   if (!Array.isArray(args.questions) || args.questions.length === 0) {
     throw new Error("questions must be a non-empty array");
@@ -990,7 +1039,7 @@ async function askQuestions(
     toolCallId: toolCallId ?? null,
   };
   const specs = questions.map((value, index) =>
-    askSpec(task, value, questions.length > 1 ? index + 1 : null, questions.length, call));
+    askSpec(task, value, questions.length > 1 ? index + 1 : null, questions.length, call, audience));
   claimRecoveredQuestions(task.id, specs, call);
   try {
     const answers = specs.length === 1
@@ -1113,14 +1162,26 @@ function takeOver(
   call: AskCall,
   adopt: boolean,
 ): void {
-  if (adopt) {
+  const persistOwnerAudience = specs.some((spec, index) => {
+    if (spec.payload.audience !== "owner") return false;
+    const saved = deps.store.getQuestion(claimed[index]!.questionId);
+    const payload = saved === null ? null : parseQuestionPayload(saved);
+    return payload?.audience !== "owner";
+  });
+  if (adopt || persistOwnerAudience) {
     // 先把身份写进每一行：Store 按行写、全成或全不成；写不进去就整轮失败。
     const updates = specs.map((spec, index) => {
       const id = claimed[index]!.questionId;
       const saved = deps.store.getQuestion(id);
       const savedPayload = saved === null ? null : parseQuestionPayload(saved);
       const savedIds = savedPayload === null ? null : questionTextOutboxIds(savedPayload);
-      const payload: Record<string, unknown> = { ...spec.payload, id };
+      const payload: Record<string, unknown> = adopt || savedPayload === null
+        ? { ...spec.payload, id }
+        : {
+          ...savedPayload,
+          id,
+          ...(spec.payload.audience === "owner" ? { audience: "owner" } : {}),
+        };
       if (savedPayload !== null && savedIds !== null) {
         payload.textOutboxIds = savedIds;
         if (typeof savedPayload.textOutboxHash === "string") {
@@ -1133,8 +1194,10 @@ function takeOver(
     if (written !== updates.length) {
       throw new Error(`调用身份写回不完整：${written}/${updates.length}`);
     }
-    group.callKey = call.key;
-    group.toolCallId = call.toolCallId;
+    if (adopt) {
+      group.callKey = call.key;
+      group.toolCallId = call.toolCallId;
+    }
   }
   specs.forEach((spec, index) => {
     spec.id = claimed[index]!.questionId;
@@ -1150,7 +1213,10 @@ function takeOver(
     }
     spec.reused = true;
   });
-  for (const entry of claimed) entry.claimed = true;
+  for (const [index, entry] of claimed.entries()) {
+    entry.identity = questionIdentity(specs[index]!.payload, specs[index]!.sourceId);
+    entry.claimed = true;
+  }
 }
 
 /**
@@ -1166,10 +1232,21 @@ function matchGroup(
   const picked: RecoveredQuestion[] = [];
   for (const spec of specs) {
     const identity = questionIdentity(spec.payload, spec.sourceId);
-    const entry = group.entries.find((candidate) =>
-      candidate.identity === identity
-      && !picked.includes(candidate)
-      && (replay || !candidate.claimed));
+    const entry = group.entries.find((candidate) => {
+      if (picked.includes(candidate) || (!replay && candidate.claimed)) return false;
+      if (candidate.identity === identity) return true;
+      if (
+        spec.payload.audience !== "owner"
+        || group.toolCallId === null
+        || group.toolCallId !== spec.payload.toolCallId
+      ) return false;
+      const saved = deps.store.getQuestion(candidate.questionId);
+      const savedPayload = saved === null ? null : parseQuestionPayload(saved);
+      if (savedPayload === null || savedPayload.audience !== undefined) return false;
+      const oldIdentity = questionIdentity(savedPayload, payloadSourceId(savedPayload), false);
+      return candidate.identity === oldIdentity
+        && oldIdentity === questionIdentity(spec.payload, spec.sourceId, false);
+    });
     if (entry === undefined) return undefined;
     picked.push(entry);
   }
@@ -1187,6 +1264,7 @@ function askSpec(
   cardIndex: number | null,
   cardSize: number,
   call: AskCall,
+  audience?: "owner",
 ): AskSpec {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("invalid question");
@@ -1243,6 +1321,7 @@ function askSpec(
     ...(question.allowFreeText === undefined ? {} : { allowFreeText: question.allowFreeText }),
     recommended: question.recommended,
     askGroup: call.key,
+    ...(audience === "owner" ? { audience } : {}),
   };
   // 工具调用 id 是跨进程仍有效的调用身份：同一个 id 的重执行按幂等重放处理。
   if (call.toolCallId !== null) payload.toolCallId = call.toolCallId;
@@ -1312,7 +1391,7 @@ async function askSingleQuestion(
     throwIfAborted(signal);
     // 认领到的行已经带着卡片的话，问题早就发出去了：不重发，只等答案。
     if (restored === null || restored.cardMessageId === null) {
-      await deliverQuestion(payload, target, id, task.id, signal);
+      await deliverQuestion(spec, target, task.id, signal);
     }
     throwIfAborted(signal);
     const answer = await completion.promise;
@@ -1332,9 +1411,8 @@ async function askSingleQuestion(
 /**
  * Asks a whole set on one card: every question is created and waits at once, one submission
  * answers the questions it filled, and the result is produced once every question is settled.
- * A deployment that cannot carry the set frame — no interactive profile, a frame its limits
- * refuse, a failed send — falls back to asking the questions one at a time, so no answer is
- * ever lost to a card that could not be rendered.
+ * If the set frame is refused, the caller uses individual cards when available and otherwise
+ * sends the complete set as tracked text before accepting a text answer.
  */
 async function askQuestionSet(
   task: TaskRecord,
@@ -1344,6 +1422,13 @@ async function askQuestionSet(
 ): Promise<Array<{ id: string; questionId: string; answer: string; answeredBy: string | null }>> {
   const completions = specs.map(() => Promise.withResolvers<QuestionAnswer>());
   const cleanups: Array<() => void> = [];
+  const collectAnswers = async () => {
+    const settled = await Promise.all(completions.map(({ promise }) => promise));
+    return specs.map(({ id, sourceId }, index) => {
+      const answer = settled[index] ?? { answer: "", answeredBy: null };
+      return { id: sourceId ?? id, questionId: id, answer: answer.answer, answeredBy: answer.answeredBy };
+    });
+  };
   /** 整组共用一次停回合：任一题到点即整组停止等待，全部行保持 pending、卡片不改写。 */
   let stopped = false;
   try {
@@ -1393,26 +1478,50 @@ async function askQuestionSet(
       questionTimers.set(spec.id, timer);
     });
     throwIfAborted(signal);
+    const recoveredTexts = specs.map((spec) => recoveredQuestionText(spec, target));
+    const firstRecoveredText = recoveredTexts[0]!;
+    const priorSetText = firstRecoveredText !== null && specs.every((_, index) => {
+      const recovered = recoveredTexts[index] ?? null;
+      return recovered !== null
+        && JSON.stringify(recovered.ids) === JSON.stringify(firstRecoveredText.ids)
+        && recovered.text === firstRecoveredText.text;
+    }) ? firstRecoveredText : null;
     const hasPriorTextDelivery = specs.some(
       ({ reused, payload }) => reused && questionTextOutboxIds(payload) !== null,
     );
+    const hasRestoredIndividualCard = specs.some(({ id, reused }) => {
+      const question = reused ? deps.store.getQuestion(id) : null;
+      return question !== null && question.cardMessageId !== null;
+    });
     const messageId = restoredSetCard(specs)
-      ?? (hasPriorTextDelivery ? null : await deliverQuestionSet(specs, target, signal));
+      ?? (hasPriorTextDelivery || hasRestoredIndividualCard
+        ? null
+        : await deliverQuestionSet(specs, target, signal));
     throwIfAborted(signal);
     if (messageId !== null) {
-      const settled = await Promise.all(completions.map(({ promise }) => promise));
-      return specs.map(({ id, sourceId }, index) => {
-        const answer = settled[index] ?? { answer: "", answeredBy: null };
-        return { id: sourceId ?? id, questionId: id, answer: answer.answer, answeredBy: answer.answeredBy };
-      });
+      const answers = await collectAnswers();
+      return answers;
+    }
+
+    const pending = specs.filter(({ id }) => deps.store.getQuestion(id)?.state === "pending");
+    if (priorSetText !== null && pending.length > 0) {
+      if (!priorSetText.confirmed) {
+        await enqueueQuestionText(
+          pending,
+          target,
+          priorSetText.text,
+          task.id,
+          signal,
+        );
+      }
+      const answers = await collectAnswers();
+      return answers;
     }
     // Editor values and empty-answer options must be visible together; a plain reply settles the whole set.
-    // Ordinary questions keep the existing one-at-a-time text fallback below.
     const editorQuestionSet = specs.some(({ payload }) =>
       typeof payload.defaultValue === "string" || payload.allowEmpty === true
     );
     if (editorQuestionSet) {
-      const pending = specs.filter(({ id }) => deps.store.getQuestion(id)?.state === "pending");
       if (pending.length > 0) {
         await enqueueQuestionText(
           pending,
@@ -1422,16 +1531,36 @@ async function askQuestionSet(
           signal,
         );
       }
-      const settled = await Promise.all(completions.map(({ promise }) => promise));
-      return specs.map(({ id, sourceId }, index) => {
-        const answer = settled[index] ?? { answer: "", answeredBy: null };
-        return { id: sourceId ?? id, questionId: id, answer: answer.answer, answeredBy: answer.answeredBy };
-      });
+      const answers = await collectAnswers();
+      return answers;
     }
+
+    let firstCardQuestionId: string | null = null;
+    if (!hasPriorTextDelivery && pending.length > 0) {
+      const first = pending[0]!;
+      const previousCard = deps.store.getQuestion(first.id)?.cardMessageId ?? null;
+      const sent = previousCard !== null || await deliverQuestionCard(first.payload, target, first.id, signal);
+      if (!sent) {
+        await enqueueQuestionText(
+          pending,
+          target,
+          formatQuestionSet(pending.map(({ payload }) => payload)),
+          task.id,
+          signal,
+        );
+        const answers = await collectAnswers();
+        return answers;
+      }
+      firstCardQuestionId = first.id;
+    }
+
     const answers: Array<{ id: string; questionId: string; answer: string; answeredBy: string | null }> = [];
     for (const [index, spec] of specs.entries()) {
-      if (deps.store.getQuestion(spec.id)?.state === "pending") {
-        await deliverQuestion(spec.payload, target, spec.id, task.id, signal, !hasPriorTextDelivery);
+      if (
+        deps.store.getQuestion(spec.id)?.state === "pending"
+        && spec.id !== firstCardQuestionId
+      ) {
+        await deliverQuestion(spec, target, task.id, signal, !hasPriorTextDelivery);
       }
       const answer = await completions[index]!.promise;
       answers.push({ id: spec.sourceId ?? spec.id, questionId: spec.id, answer: answer.answer, answeredBy: answer.answeredBy });
@@ -1453,8 +1582,8 @@ async function askQuestionSet(
 
 /**
  * Sends the one card carrying a whole set. `null` means the deployment could not take it — no
- * interactive profile, a frame its limits refuse, or a failed send — and the caller asks the
- * questions one at a time instead.
+ * interactive profile, a frame its limits refuse, or a failed send — so the caller selects a
+ * one-question card sequence or the complete tracked-text set fallback.
  */
 async function deliverQuestionSet(
   specs: readonly AskSpec[],
@@ -1504,17 +1633,13 @@ async function deliverQuestionSet(
 
 function formatQuestion(question: Record<string, unknown>): string {
   const entries = Array.isArray(question.options) ? question.options : [];
-  // A question of a set is answered by the same rule as the whole set, even when its card was
-  // refused and it ends up asked on its own: one text reply settles every open question.
-  const rule = questionPosition(question) !== null
-    ? "直接回复本消息即作为整组答案（一次回答全部问题）。"
-    : question.allowFreeText === false
-      ? "直接回复有效选项编号作为答案。"
-      : entries.length === 0
-        ? "直接回复即可，内容会作为答案返回。"
-        : question.multi === true
-          ? "直接回复编号（如 1,3）作为答案，或自填答案。"
-          : "直接回复选项编号作为答案，或自填答案。";
+  const rule = question.allowFreeText === false
+    ? "直接回复有效选项编号作为答案。"
+    : entries.length === 0
+      ? "直接回复即可，内容会作为答案返回。"
+      : question.multi === true
+        ? "直接回复编号（如 1,3）作为答案，或自填答案。"
+        : "直接回复选项编号作为答案，或自填答案。";
   return `${questionPrompt(question)}${rule}`;
 }
 
@@ -1652,51 +1777,66 @@ function rejectForTask(taskId: string, error: Error): void {
  * otherwise the plain text the channel has always sent. Both carry the same question text, so a
  * client that cannot render the card shows the question instead of nothing.
  */
-async function deliverQuestion(
+async function deliverQuestionCard(
   payload: Record<string, unknown>,
   target: ChatTarget,
   questionId: string,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const ask = askQuestionFromPayload(payload);
+  if (ask === null) return false;
+  sendingQuestions.add(questionId);
+  try {
+    const receipt = await deps.transport.sendCard(
+      target,
+      buildAskCard(ask, { kind: "pending", generation: 1 }, formatQuestion(payload)),
+      randomUUID(),
+      AbortSignal.any([signal, AbortSignal.timeout(ASK_CARD_SEND_TIMEOUT_MS)]),
+    );
+    if (receipt?.messageId === undefined) return false;
+    deps.store.setQuestionCard(questionId, receipt.messageId);
+    const question = deps.store.getQuestion(questionId);
+    if (question?.state === "answered") {
+      rewriteAskCard(question, {
+        kind: "answered", answer: question.answer ?? "", answeredBy: question.answeredBy,
+      });
+    } else if (question && question.state !== "pending") {
+      rewriteAskCard(question, { kind: "inactive", note: "任务已取消：该问题不再接受回答。" });
+    }
+    return true;
+  } catch (error) {
+    if (signal.aborted) throw error;
+    console.error(`[ask-card] send failed target=${targetKey(target)}：${safeErrorMessage(error, "send failed")}`);
+    return false;
+  } finally {
+    sendingQuestions.delete(questionId);
+  }
+}
+
+async function deliverQuestion(
+  spec: AskSpec,
+  target: ChatTarget,
   taskId: string,
   signal: AbortSignal,
   allowCard = true,
 ): Promise<void> {
-  const ask = askQuestionFromPayload(payload);
-  if (ask !== null && allowCard && questionTextOutboxIds(payload) === null) {
-    sendingQuestions.add(questionId);
-    try {
-      const receipt = await deps.transport.sendCard(
-        target,
-        buildAskCard(ask, { kind: "pending", generation: 1 }, formatQuestion(payload)),
-        randomUUID(),
-        AbortSignal.any([signal, AbortSignal.timeout(ASK_CARD_SEND_TIMEOUT_MS)]),
-      );
-      if (receipt?.messageId !== undefined) {
-        deps.store.setQuestionCard(questionId, receipt.messageId);
-        const question = deps.store.getQuestion(questionId);
-        if (question?.state === "answered") {
-          rewriteAskCard(question, {
-            kind: "answered", answer: question.answer ?? "", answeredBy: question.answeredBy,
-          });
-        } else if (question && question.state !== "pending") {
-          rewriteAskCard(question, { kind: "inactive", note: "任务已取消：该问题不再接受回答。" });
-        }
-        return;
-      }
-    } catch (error) {
-      if (signal.aborted) throw error;
-      console.error(`[ask-card] send failed target=${targetKey(target)}：${safeErrorMessage(error, "send failed")}`);
-    } finally {
-      sendingQuestions.delete(questionId);
+  const { id: questionId, payload } = spec;
+  const question = deps.store.getQuestion(questionId);
+  if (question === null || question.state !== "pending" || question.cardMessageId !== null) return;
+  const recoveredText = recoveredQuestionText(spec, target);
+  if (recoveredText !== null) {
+    if (!recoveredText.confirmed) {
+      await enqueueQuestionText([spec], target, recoveredText.text, taskId, signal);
     }
+    return;
   }
+  if (
+    allowCard
+    && questionTextOutboxIds(payload) === null
+    && await deliverQuestionCard(payload, target, questionId, signal)
+  ) return;
   if (deps.store.getQuestion(questionId)?.state === "pending") {
-    await enqueueQuestionText(
-      [{ id: questionId, sourceId: null, payload, reused: true }],
-      target,
-      formatQuestion(payload),
-      taskId,
-      signal,
-    );
+    await enqueueQuestionText([spec], target, formatQuestion(payload), taskId, signal);
   }
 }
 
@@ -1708,6 +1848,7 @@ async function deliverQuestion(
 function applyQuestionAnswer(question: QuestionRecord, answer: string, answeredBy: string | null): boolean {
   const botUid = deps.botUid();
   if (!botUid) return false;
+  if (!canAnswerOwnerAudience(deps.store, question, answeredBy)) return false;
   if (!deps.store.answerQuestion(question.id, botUid, question, answer, answeredBy)) return false;
   const waiting = releaseQuestion(question.id, { answer, answeredBy });
   forgetAskGeneration(question.cardMessageId);
@@ -1986,6 +2127,9 @@ async function answerFromCard(action: BotCardAction): Promise<BotEventOutcome> {
       .some((question) => sendingQuestions.has(question.id));
     return awaitingReceipt ? "retry" : "ignored";
   }
+  if (rows.some((question) => !canAnswerOwnerAudience(deps.store, question, operator))) {
+    return "ignored";
+  }
   const eventId = cardEventId(action);
   if (eventId !== null) {
     const durableOutcome = answerQuestionCardEvent(action, eventId, botUid, target, rows, operator);
@@ -2016,6 +2160,7 @@ function landLateAnswers(
 ): Array<{ question: QuestionRecord; answer: string; answeredBy: string }> {
   const landed: Array<{ question: QuestionRecord; answer: string; answeredBy: string }> = [];
   for (const entry of entries) {
+    if (!canAnswerOwnerAudience(deps.store, entry.question, entry.answeredBy)) continue;
     if (deps.store.answerClosedQuestion(entry.question.id, currentBotUid(), entry.question, entry.answer, entry.answeredBy)) {
       landed.push(entry);
     }
@@ -2121,6 +2266,9 @@ function answerSetCardClick(
   action: BotCardAction,
   answeredBy: string,
 ): BotEventOutcome {
+  if (rows.some((question) => !canAnswerOwnerAudience(deps.store, question, answeredBy))) {
+    return "ignored";
+  }
   const pending = rows.filter(({ state }) => state === "pending");
   const closed = rows.filter(({ state }) => state !== "pending" && state !== "answered");
   if (pending.length === 0 && closed.length === 0) return "handled";
@@ -2252,6 +2400,7 @@ function cardEventPlan(
   action: BotCardAction,
   answeredBy: string,
 ): CardEventPlan | null {
+  if (rows.some((question) => !canAnswerOwnerAudience(deps.store, question, answeredBy))) return null;
   if (rows.length === 1) {
     const question = rows[0]!;
     if (question.state === "pending") {
@@ -2359,6 +2508,7 @@ function persistCardEventPlan(
   plan: CardEventPlan,
 ): CardEventEffects {
   const effects: CardEventEffects = { wakeTaskIds: [], questionIds: [], liveAnswers: [] };
+  if (rows.some((question) => !canAnswerOwnerAudience(deps.store, question, message.senderId))) return effects;
   let lateLanded: CardEventAnswer[] = [];
   if (plan.kind === "single") {
     if (plan.late) {

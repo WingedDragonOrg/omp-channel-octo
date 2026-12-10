@@ -1,5 +1,4 @@
 import { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
 import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -13,256 +12,24 @@ import {
   type ConfigCardActionSnapshot,
   type ConfigMenuDeps,
 } from "../src/commands/command-cards.ts";
-import type {
-  BotCardAction,
-  BotEvent,
-  BotEventFetch,
-  CardFrame,
-  ChatTarget,
-  InboundMessage,
-} from "../src/contracts.ts";
+import type { BotCardAction, BotEvent, BotEventFetch, CardFrame, ChatTarget } from "../src/contracts.ts";
 import { recvIngressSourceId } from "../src/inbound/ingress-types.ts";
-import {
-  createQuestionDesk,
-  type QuestionDesk,
-  type QuestionDeskDeps,
-  type TextQuestionConsumeOutcome,
-  type TextQuestionRouteSnapshot,
-} from "../src/questions.ts";
-import { openChannelStore, type ChannelStore } from "../src/store/index.ts";
-import type { InboundClaim, TaskRecord } from "../src/store/store-records.ts";
+import { openChannelStore } from "../src/store/index.ts";
 import { FakeTransport, inbound } from "./fixtures/core-fakes.ts";
+import {
+  BOT_UID,
+  OWNER_UID,
+  TARGET,
+  durableQuestionDesk,
+  flushMicrotasks,
+  ownerMessage,
+  persistQuestionAnswer,
+  questionDesk,
+  seedQuestion,
+  seedTask,
+  withStore,
+} from "./fixtures/question-desk.ts";
 
-const BOT_UID = "nonblocking-domain-bot";
-const OWNER_UID = "owner-1";
-const TARGET: ChatTarget = { channelType: 1, channelId: "question-owner" };
-
-async function flushMicrotasks(): Promise<void> {
-  for (let index = 0; index < 20; index += 1) await Promise.resolve();
-}
-
-
-
-async function withStore(
-  name: string,
-  run: (store: ChannelStore, root: string) => Promise<void>,
-): Promise<void> {
-  const root = await mkdtemp(join(tmpdir(), `${name}-`));
-  const store = await openChannelStore(root);
-  store.setBotUid(BOT_UID);
-  store.setOwnerId(BOT_UID, OWNER_UID);
-  store.ensureBinding({
-    botUid: BOT_UID,
-    ...TARGET,
-    sessionId: "session-1",
-    sessionFile: null,
-    cwd: root,
-  });
-  try {
-    await run(store, root);
-  } finally {
-    store.close();
-    await rm(root, { recursive: true, force: true });
-  }
-}
-
-function seedTask(store: ChannelStore, id: string): TaskRecord {
-  const task: TaskRecord = {
-    id,
-    botUid: BOT_UID,
-    ...TARGET,
-    messageId: `message-${id}`,
-    senderId: OWNER_UID,
-    text: `task-${id}`,
-    sessionId: "session-1",
-    cwd: "/tmp",
-    state: "queued",
-    resultText: null,
-    errorText: null,
-    messageSeq: 0,
-    historyEligible: true,
-    relaySuppressed: false,
-  };
-  const claim: InboundClaim = {
-    botUid: BOT_UID,
-    target: TARGET,
-    messageId: task.messageId,
-    senderId: task.senderId,
-    text: task.text,
-    supported: true,
-    kind: "task",
-  };
-  expect(store.acceptTask(claim, task)).toBe(true);
-  return task;
-}
-
-function seedQuestion(
-  store: ChannelStore,
-  id: string,
-  task: TaskRecord,
-  options: readonly string[] = [],
-): void {
-  const question = `question-${id}`;
-  const optionRows = options.map((label) => ({ label }));
-  const optionText = optionRows.map(({ label }, index) => `${index + 1}. ${label}`).join("\n");
-  const text = `问题：${question}\n${optionText.length === 0 ? "" : `${optionText}\n`}${
-    optionText.length === 0
-      ? "直接回复即可，内容会作为答案返回。"
-      : "直接回复选项编号作为答案，或自填答案。"
-  }`;
-  const outboxId = `ask-text:${id}`;
-  store.createQuestion({
-    id,
-    taskId: task.id,
-    botUid: BOT_UID,
-    ...TARGET,
-    payload: JSON.stringify({
-      sourceId: id,
-      question,
-      options: optionRows,
-      multi: false,
-      textOutboxIds: [outboxId],
-      textOutboxHash: createHash("sha256").update(text).digest("hex"),
-    }),
-  });
-  store.enqueueOutbox({
-    id: outboxId,
-    botUid: BOT_UID,
-    ...TARGET,
-    taskId: task.id,
-    kind: "text",
-    text,
-    path: null,
-    fileKind: null,
-    clientMsgNo: outboxId,
-  });
-  store.markOutboxSent(outboxId);
-}
-
-function questionDesk(
-  store: ChannelStore,
-  transport: FakeTransport = new FakeTransport({ bot: { uid: BOT_UID, name: "Fixture" } }),
-  operations: Promise<void>[] = [],
-): { desk: QuestionDesk; texts: string[]; wakeTexts: string[] } {
-  const texts: string[] = [];
-  const wakeTexts: string[] = [];
-  const pendingNotices = new Map<string, string>();
-  const deps: QuestionDeskDeps = {
-    store,
-    transport,
-    botUid: () => BOT_UID,
-    stopping: () => false,
-    enqueueText: (_target, text) => { texts.push(text); },
-    persistWakeTurn: (_message, text, sourceId) => {
-      wakeTexts.push(text);
-      return sourceId;
-    },
-    publishWakeTurn: () => {},
-    persistNotice: (_message, text, sourceId) => {
-      pendingNotices.set(sourceId, text);
-      return sourceId;
-    },
-    publishNotice: () => {
-      texts.push(...pendingNotices.values());
-      pendingNotices.clear();
-    },
-    operationSet: (operation) => { operations.push(operation); },
-    askTimeoutMs: () => 60_000,
-    displayNames: async (uids) => new Map(uids.map((uid) => [uid, uid])),
-    stopTurnForQuestion: () => {},
-    wakeTurn: () => {},
-    memberAnswerAllowed: () => false,
-  };
-  return { desk: createQuestionDesk(deps), texts, wakeTexts };
-}
-
-function durableQuestionDesk(
-  store: ChannelStore,
-  transport: FakeTransport,
-): {
-  desk: QuestionDesk;
-  wakeTaskIds: string[];
-  publishedWakeTaskIds: string[];
-  texts: string[];
-  operations: Promise<void>[];
-} {
-  const wakeTaskIds: string[] = [];
-  const publishedWakeTaskIds: string[] = [];
-  const texts: string[] = [];
-  const operations: Promise<void>[] = [];
-  const desk = createQuestionDesk({
-    store,
-    transport,
-    botUid: () => BOT_UID,
-    stopping: () => false,
-    enqueueText: (_target, text) => { texts.push(text); },
-    persistWakeTurn: (message, text, sourceId) => {
-      const taskId = `ask-wake:${sourceId}`;
-      const messageId = `answer:${taskId}`;
-      const senderId = store.getOwnerId(BOT_UID)?.trim() || BOT_UID;
-      const binding = store.getBinding(BOT_UID, message);
-      if (binding === null) throw new Error("question wake has no durable session binding");
-      const task: TaskRecord = {
-        id: taskId,
-        botUid: BOT_UID,
-        channelType: message.channelType,
-        channelId: message.channelId,
-        messageId,
-        senderId,
-        text,
-        sessionId: binding.sessionId,
-        cwd: binding.cwd,
-        state: "queued",
-        resultText: null,
-        errorText: null,
-        messageSeq: message.messageSeq,
-        historyEligible: true,
-        relaySuppressed: false,
-      };
-      const claim: InboundClaim = {
-        botUid: BOT_UID,
-        target: message,
-        messageId,
-        senderId,
-        text,
-        supported: true,
-        kind: "task",
-      };
-      const existing = store.getTask(taskId);
-      if (existing === null && !store.acceptTask(claim, task)) {
-        throw new Error("question wake task could not be durably accepted");
-      }
-      const persisted = store.getTask(taskId);
-      if (persisted === null || persisted.text !== text || persisted.messageId !== messageId) {
-        throw new Error("stable question wake identity conflicts with a different task");
-      }
-      wakeTaskIds.push(taskId);
-      return taskId;
-    },
-    publishWakeTurn: (taskId) => { publishedWakeTaskIds.push(taskId); },
-    persistNotice: (_message, _text, sourceId) => sourceId,
-    publishNotice: () => {},
-    operationSet: (operation) => { operations.push(operation); },
-    askTimeoutMs: () => 60_000,
-    displayNames: async (uids) => new Map(uids.map((uid) => [uid, uid])),
-    stopTurnForQuestion: () => {},
-    wakeTurn: () => {},
-    memberAnswerAllowed: () => false,
-  });
-  return { desk, wakeTaskIds, publishedWakeTaskIds, texts, operations };
-}
-
-function persistQuestionAnswer(
-  desk: QuestionDesk,
-  message: InboundMessage,
-  text: string,
-  snapshot: Extract<TextQuestionRouteSnapshot, { kind: "questions" }>,
-  invalidation?: "session-switched",
-): TextQuestionConsumeOutcome {
-  const prepared = desk.prepareTextSnapshot(message, text, snapshot, invalidation);
-  if (!prepared.persist()) throw new Error("question answer persistence refused");
-  return prepared.publishAfterCommit();
-}
 
 // Catches re-querying "the current question" after admission: the old text must stay bound to Q1.
 test("a frozen text answer cannot answer Q2 after Q1 closes", async () => {
@@ -270,7 +37,7 @@ test("a frozen text answer cannot answer Q2 after Q1 closes", async () => {
     const q1Task = seedTask(store, "task-q1");
     seedQuestion(store, "q1", q1Task, ["one", "two"]);
     const { desk } = questionDesk(store);
-    const snapshot = desk.captureTextRoute(TARGET);
+    const snapshot = desk.captureTextRoute(ownerMessage());
     expect(snapshot).toEqual({ kind: "questions", questionIds: ["q1"] });
 
     expect(store.answerQuestion("q1", BOT_UID, TARGET, "2", OWNER_UID)).toBe(true);
@@ -296,7 +63,7 @@ test("text interpretation keeps the frozen multi-question shape after another qu
     seedQuestion(store, "frozen-a", task, ["one", "two"]);
     seedQuestion(store, "frozen-b", task);
     const { desk } = questionDesk(store);
-    const snapshot = desk.captureTextRoute(TARGET);
+    const snapshot = desk.captureTextRoute(ownerMessage());
     if (snapshot.kind !== "questions") throw new Error("question set snapshot missing");
     expect(snapshot.questionIds).toEqual(["frozen-a", "frozen-b"]);
     expect(store.answerQuestion("frozen-b", BOT_UID, TARGET, "other answer", OWNER_UID)).toBe(true);
@@ -319,7 +86,7 @@ test("a question answered elsewhere during preparation reports the frozen text a
     const task = seedTask(store, "task-answer-race");
     seedQuestion(store, "answer-race-q", task);
     const { desk, texts } = questionDesk(store);
-    const snapshot = desk.captureTextRoute(TARGET);
+    const snapshot = desk.captureTextRoute(ownerMessage());
     if (snapshot.kind !== "questions") throw new Error("question snapshot missing");
     expect(store.answerQuestion("answer-race-q", BOT_UID, TARGET, "card answer", OWNER_UID)).toBe(true);
 
@@ -348,7 +115,7 @@ test("the same prepared answer retries its CAS after the enclosing handoff rolls
       senderId: OWNER_UID,
       text: "retry answer",
     });
-    const snapshot = desk.captureTextRoute(TARGET);
+    const snapshot = desk.captureTextRoute(ownerMessage());
     if (snapshot.kind !== "questions") throw new Error("question snapshot missing");
     const accepted = store.acceptIngressJob({
       botUid: BOT_UID,
@@ -392,7 +159,7 @@ test("a late frozen question is rejected after the persisted session switch", as
     const task = seedTask(store, "task-session-switch");
     seedQuestion(store, "old-session-q", task);
     const { desk, texts } = questionDesk(store);
-    const snapshot = desk.captureTextRoute(TARGET);
+    const snapshot = desk.captureTextRoute(ownerMessage());
     if (snapshot.kind !== "questions") throw new Error("question snapshot missing");
     expect(store.cancelQuestion("old-session-q", "ended")).toBe(true);
     const switchedAt = Date.now() + 1;
@@ -424,7 +191,7 @@ test("a frozen question set answers only its exact qids", async () => {
     seedQuestion(store, "set-a", task);
     seedQuestion(store, "set-b", task);
     const { desk } = questionDesk(store);
-    const snapshot = desk.captureTextRoute(TARGET);
+    const snapshot = desk.captureTextRoute(ownerMessage());
     if (snapshot.kind !== "questions") throw new Error("question set snapshot missing");
 
     expect(persistQuestionAnswer(
@@ -453,7 +220,7 @@ test("rolled-back ask handoff keeps the question pending and publishes nothing",
       senderId: OWNER_UID,
       text: "durable answer",
     });
-    const snapshot = desk.captureTextRoute(TARGET);
+    const snapshot = desk.captureTextRoute(ownerMessage());
     if (snapshot.kind !== "questions") throw new Error("question snapshot missing");
     const accepted = store.acceptIngressJob({
       botUid: BOT_UID,
@@ -502,7 +269,7 @@ test("a cancelled frozen question consumes late text without changing its closed
     const task = seedTask(store, "task-cancelled");
     seedQuestion(store, "cancelled-q", task);
     const { desk, texts } = questionDesk(store);
-    const snapshot = desk.captureTextRoute(TARGET);
+    const snapshot = desk.captureTextRoute(ownerMessage());
     if (snapshot.kind !== "questions") throw new Error("question snapshot missing");
     expect(store.cancelQuestion("cancelled-q", "cancelled")).toBe(true);
 
@@ -523,7 +290,7 @@ test("an ended frozen question accepts one late answer by exact qid CAS", async 
     const task = seedTask(store, "task-ended");
     seedQuestion(store, "ended-q", task);
     const { desk } = questionDesk(store);
-    const snapshot = desk.captureTextRoute(TARGET);
+    const snapshot = desk.captureTextRoute(ownerMessage());
     if (snapshot.kind !== "questions") throw new Error("question snapshot missing");
     expect(store.cancelQuestion("ended-q", "ended")).toBe(true);
 
@@ -547,7 +314,7 @@ test("session invalidation consumes a frozen answer without changing the questio
     const task = seedTask(store, "task-switch");
     seedQuestion(store, "before-switch", task);
     const { desk } = questionDesk(store);
-    const snapshot = desk.captureTextRoute(TARGET);
+    const snapshot = desk.captureTextRoute(ownerMessage());
     if (snapshot.kind !== "questions") throw new Error("question snapshot missing");
 
     expect(persistQuestionAnswer(

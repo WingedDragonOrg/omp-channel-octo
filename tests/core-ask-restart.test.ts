@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { BotCardAction, ChatTarget, InboundMessage } from "../src/contracts";
 import { createQuestionDesk, type QuestionDesk } from "../src/questions";
 import { openChannelStore, type ChannelStore } from "../src/store";
 import type { InboundClaim, OutboxInsert, TaskRecord } from "../src/store/store-records.ts";
+import { splitUtf8, stableTextOutboxIds, type OutboxTextEnqueueReceipt } from "../src/outbox.ts";
 import {
   FakeTransport,
   type CoreHarness,
@@ -53,11 +55,21 @@ async function interruptAsk(
   options: {
     /** OMP 给这次工具调用的身份：宿主把它透传给 `ask`，retry 重执行时同一个 id。 */
     toolCallId?: string;
+    /** 只拒绝首次整组卡：用于模拟旧部署回退到逐题卡片的中断。 */
+    refuseSetCard?: boolean;
     beforeStop?: (harness: CoreHarness) => Promise<void>;
   } = {},
 ): Promise<InterruptedAsk> {
   const transport = new FakeTransport({ bot: { uid: BOT_UID, name: "Fixture Bot" } });
   transport.cardSupported = true;
+  if (options.refuseSetCard) {
+    let refused = false;
+    transport.cardSendRefusal = () => {
+      if (refused) return false;
+      refused = true;
+      return true;
+    };
+  }
   const harness = await createCoreHarness({
     transport,
     ask: { timeoutMs: 600_000 },
@@ -103,6 +115,55 @@ interface DeskRecord {
   readonly stopIntents: Array<{ taskId: string; ids: readonly string[] }>;
 }
 
+function enqueueQuestionText(
+  store: ChannelStore,
+  record: DeskRecord,
+  target: ChatTarget,
+  text: string,
+  taskId: string,
+  stableIdPrefix: string,
+): OutboxTextEnqueueReceipt {
+  const chunks = splitUtf8(text);
+  const ids = stableTextOutboxIds(stableIdPrefix, text);
+  for (const [index, id] of ids.entries()) {
+    const chunk = chunks[index]!;
+    const existing = store.getOutbox(id);
+    if (existing === null) {
+      const outbox: OutboxInsert = {
+        id,
+        botUid: BOT_UID,
+        ...target,
+        taskId,
+        kind: "text",
+        text: chunk,
+        path: null,
+        fileKind: null,
+        clientMsgNo: id,
+      };
+      store.enqueueOutbox(outbox);
+    } else if (
+      existing.botUid !== BOT_UID
+      || existing.channelType !== target.channelType
+      || existing.channelId !== target.channelId
+      || existing.taskId !== taskId
+      || existing.kind !== "text"
+      || existing.text !== chunk
+      || existing.clientMsgNo !== id
+    ) {
+      throw new Error("stable question text identity conflicts with different content");
+    }
+    if (store.getOutbox(id)?.state === "pending") store.markOutboxSent(id);
+  }
+  record.texts.push({ target, text, taskId });
+  return {
+    ids,
+    wait: async (signal) => {
+      if (signal.aborted) throw signal.reason ?? new Error("question text wait aborted");
+      return ids.every((id) => store.getOutbox(id)?.state === "sent") ? "sent" : "dead";
+    },
+  };
+}
+
 /** 第二段进程的问答子系统：真 store、真卡片构造，服务侧端口换成记录器。 */
 function resumeDesk(
   store: ChannelStore,
@@ -111,6 +172,7 @@ function resumeDesk(
     timeoutMs?: number;
     transport?: FakeTransport;
     memberAnswerAllowed?: () => boolean;
+    onTrackedText?: (text: string) => void;
   } = {},
 ) {
   const transport = options.transport ?? new FakeTransport({ bot: { uid: BOT_UID, name: "Fixture Bot" } });
@@ -123,6 +185,11 @@ function resumeDesk(
     stopping: () => options.stopping ?? false,
     enqueueText: (target, text, taskId) => {
       record.texts.push({ target, text, taskId });
+    },
+    enqueueTrackedText: (target, text, taskId, stableIdPrefix) => {
+      const receipt = enqueueQuestionText(store, record, target, text, taskId, stableIdPrefix);
+      options.onTrackedText?.(text);
+      return receipt;
     },
     persistWakeTurn: (message, text, sourceId) => {
       const taskId = `ask-wake:${sourceId}`;
@@ -344,6 +411,189 @@ test("停机不吊销待答问题：同一原生 toolCallId 跨进程认领原�
     const edit = await transport.waitForCardEdit(({ messageId }) => messageId === interrupted.cardMessageId);
     expect(edit.cardSeq).toBeGreaterThan(1);
     expect(transport.sentCards).toHaveLength(0);
+  });
+});
+
+test("an exact trusted owner replay upgrades a legacy approval row without treating model fields as authority", async () => {
+  const toolCallId = "call-legacy-owner-audience";
+  const modelQuestion = [{ ...SINGLE[0]!, audience: "owner" }];
+  const interrupted = await interruptAsk(modelQuestion, { toolCallId });
+  await withStore(interrupted, async (store) => {
+    const task = latestTask(store);
+    const row = store.getQuestion(interrupted.questionIds[0]!);
+    if (row === null) throw new Error("legacy approval question row missing");
+    expect(JSON.parse(row.payload)).not.toHaveProperty("audience");
+
+    const { desk } = resumeDesk(store);
+    desk.beginRecovery(task.id);
+    const call = desk.askQuestions(
+      task,
+      TARGET,
+      args(SINGLE),
+      new AbortController().signal,
+      toolCallId,
+      "owner",
+    );
+    expect(JSON.parse(store.getQuestion(row.id)!.payload)).toMatchObject({ audience: "owner" });
+
+    const member = inbound({
+      ...TARGET,
+      messageId: "member-legacy-approval-text",
+      senderId: "member-2",
+      text: "1",
+    });
+    expect(desk.captureTextRoute(member)).toEqual({ kind: "none" });
+    const owner = inbound({
+      ...TARGET,
+      messageId: "owner-legacy-approval-text",
+      senderId: OWNER,
+      text: "2",
+    });
+    const snapshot = desk.captureTextRoute(owner);
+    expect(snapshot).toEqual({ kind: "questions", questionIds: [row.id] });
+    if (snapshot.kind !== "questions") throw new Error("owner approval question snapshot missing");
+    const prepared = desk.prepareTextSnapshot(owner, "2", snapshot);
+    expect(prepared.persist()).toBe(true);
+    expect(prepared.publishAfterCommit()).toBe("answered");
+    expect(answers(await call)).toEqual([
+      { id: "deployment-target", questionId: row.id, answer: "2", answeredBy: OWNER },
+    ]);
+  });
+});
+
+test("a legacy per-question text receipt is reused after restart, then only the remaining question is shown", async () => {
+  const toolCallId = "call-legacy-per-question-text";
+  const interrupted = await interruptAsk(SINGLE, { toolCallId: "seed-only-for-task" });
+  await withStore(interrupted, async (store) => {
+    const task = latestTask(store);
+    const oldQuestion = store.getQuestion(interrupted.questionIds[0]!);
+    if (oldQuestion === null) throw new Error("seed question row missing");
+    expect(store.cancelQuestion(oldQuestion.id, "ended")).toBe(true);
+
+    const legacyText = [
+      "问题 1/2：Which deployment target?",
+      "1. staging\n2. production",
+      "直接回复本消息即作为整组答案（一次回答全部问题）；也可以点击卡片一次提交。",
+    ].join("\n");
+    const seedRecord: DeskRecord = {
+      texts: [],
+      wakes: [],
+      persistedNotices: [],
+      notices: [],
+      stops: [],
+      stopIntents: [],
+    };
+    const receipt = enqueueQuestionText(
+      store,
+      seedRecord,
+      TARGET,
+      legacyText,
+      task.id,
+      "ask-text:legacy-first-question",
+    );
+    const firstId = `${task.id}:legacy-first`;
+    const secondId = `${task.id}:legacy-second`;
+    const questionPayload = (id: string, question: Record<string, unknown>, index: number) => ({
+      id,
+      sourceId: question.id,
+      question: question.question,
+      ...(question.options === undefined ? {} : { options: question.options }),
+      multi: question.multi === true,
+      askGroup: toolCallId,
+      toolCallId,
+      cardIndex: index,
+      cardSize: SET.length,
+    });
+    const firstPayload = {
+      ...questionPayload(firstId, SET[0]!, 1),
+      textOutboxIds: receipt.ids,
+      textOutboxHash: createHash("sha256").update(legacyText).digest("hex"),
+    };
+    store.createQuestion({
+      id: firstId,
+      taskId: task.id,
+      botUid: BOT_UID,
+      ...TARGET,
+      payload: JSON.stringify(firstPayload),
+    });
+    store.createQuestion({
+      id: secondId,
+      taskId: task.id,
+      botUid: BOT_UID,
+      ...TARGET,
+      payload: JSON.stringify(questionPayload(secondId, SET[1]!, 2)),
+    });
+
+    const secondTextQueued = Promise.withResolvers<void>();
+    const { desk, transport, record } = resumeDesk(store, {
+      onTrackedText: (text) => {
+        if (text.includes("When do we ship?")) secondTextQueued.resolve();
+      },
+    });
+    desk.beginRecovery(task.id);
+    const call = desk.askQuestions(task, TARGET, args(SET), new AbortController().signal, toolCallId);
+    expect(record.texts).toEqual([]);
+    expect(transport.sentCards).toHaveLength(0);
+
+    const firstReply = inbound({
+      messageId: "legacy-first-question-answer",
+      ...TARGET,
+      senderId: OWNER,
+      text: "1",
+    });
+    expect(desk.captureTextRoute(firstReply)).toEqual({ kind: "questions", questionIds: [firstId] });
+    expect(await consumeCurrentText(desk, firstReply, "1")).toBe(true);
+    await secondTextQueued.promise;
+    expect(record.texts).toHaveLength(1);
+    expect(record.texts[0]!.text).toContain("When do we ship?");
+    expect(record.texts[0]!.text).not.toContain("Which deployment target?");
+    expect(record.texts[0]!.text).not.toContain("整组答案");
+
+    const secondReply = inbound({
+      messageId: "legacy-second-question-answer",
+      ...TARGET,
+      senderId: OWNER,
+      text: "tonight",
+    });
+    expect(desk.captureTextRoute(secondReply)).toEqual({ kind: "questions", questionIds: [secondId] });
+    expect(await consumeCurrentText(desk, secondReply, "tonight")).toBe(true);
+    expect(answers(await call)).toEqual([
+      { id: "target", questionId: firstId, answer: "1", answeredBy: OWNER },
+      { id: "window", questionId: secondId, answer: "tonight", answeredBy: OWNER },
+    ]);
+  });
+});
+
+test("a bound single-question card is not resent while the recovered set continues with its remaining question", async () => {
+  const toolCallId = "call-single-card-recovery";
+  const interrupted = await interruptAsk(SET, { toolCallId, refuseSetCard: true });
+  expect(interrupted.transport.sentCards).toHaveLength(1);
+  await withStore(interrupted, async (store) => {
+    const task = latestTask(store);
+    const firstId = interrupted.questionIds[0]!;
+    const secondId = interrupted.questionIds[1]!;
+    expect(store.getQuestion(firstId!)?.cardMessageId).toBe(interrupted.cardMessageId);
+    expect(store.getQuestion(secondId!)?.cardMessageId).toBeNull();
+
+    const { desk, transport, record } = resumeDesk(store);
+    transport.cardMessageIdPrefix = "recovery-card";
+    desk.beginRecovery(task.id);
+    const call = desk.askQuestions(task, TARGET, args(SET), new AbortController().signal, toolCallId);
+    expect(transport.sentCards).toHaveLength(0);
+    expect(record.texts).toEqual([]);
+
+    expect(await desk.answerFromCard(click(interrupted.cardMessageId, "ask_opt_1"))).toBe("handled");
+    const remaining = await transport.waitForCardSend(() => true);
+    expect(transport.sentCards).toHaveLength(1);
+    expect(remaining.messageId).not.toBe(interrupted.cardMessageId);
+    expect(store.getQuestion(firstId!)?.cardMessageId).toBe(interrupted.cardMessageId);
+    expect(store.getQuestion(secondId!)?.cardMessageId).toBe(remaining.messageId);
+    expect(await desk.answerFromCard(click(remaining.messageId, "ask_submit", { ask_text: "tonight" })))
+      .toBe("handled");
+    expect(answers(await call)).toEqual([
+      { id: "target", questionId: firstId, answer: "1", answeredBy: OWNER },
+      { id: "window", questionId: secondId, answer: "tonight", answeredBy: OWNER },
+    ]);
   });
 });
 test("editor defaults and explicit empty answers survive restart recovery", async () => {

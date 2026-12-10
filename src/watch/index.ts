@@ -388,14 +388,8 @@ export class WatchCoordinator {
           record.stopReason !== "three-consecutive-failures" ||
           !this.options.store.isCurrentWatchFailureNotice(botUid, record.target, record.id)
         ) continue;
-        let permitted = false;
         try {
-          permitted = this.options.permitted(record.target);
-        } catch {
-          permitted = false;
-        }
-        if (!permitted) continue;
-        try {
+          if (!this.options.permitted(record.target)) continue;
           await this.options.notifyFailure(record, formatFailureNotice(record));
         } catch {
           this.failureNoticeRetryAt = this.now() + FAILURE_NOTICE_RETRY_MS;

@@ -1206,8 +1206,8 @@ export interface BotRegistrationGuard {
   readonly trustedBotUid: string | undefined;
   /** Prelock a trusted UID, or prove that no Bot lock exists before an unknown-identity bootstrap. */
   prepareRegistration(): Promise<BotRegistrationLock | undefined>;
-  /** Must be called immediately before initialize; an error after this point is an unknown outcome. */
-  beginRegistration(): void;
+  /** Durably records dispatch intent before initialize; an unconfirmed request must not be replayed. */
+  beginRegistration(): Promise<void>;
   /** Strictly acquire the returned UID; trusted UID mismatch is refused without touching its lock. */
   acquireBotLock(botUid: string): Promise<BotRegistrationLock>;
   /** Atomically persists only a UID returned by the current registration call. */

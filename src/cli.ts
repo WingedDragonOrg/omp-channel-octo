@@ -209,7 +209,7 @@ async function runCheck(
   let checkDirectory: string | undefined;
   try {
     botLock = await registrationGuard.prepareRegistration();
-    registrationGuard.beginRegistration();
+    await registrationGuard.beginRegistration();
     registrationAttempted = true;
     const identity = await transport.initialize();
     botLock = await registrationGuard.acquireBotLock(identity.uid);

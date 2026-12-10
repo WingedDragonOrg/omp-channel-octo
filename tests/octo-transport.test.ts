@@ -189,6 +189,7 @@ describe("Octo registration and WuKongIM transport", () => {
     expect(fixture.registerRequests[0]).toMatchObject({
       path: "/v1/bot/register",
       authorization: `Bearer ${fixture.botToken}`,
+      body: { agent_platform: "Oh My Pi" },
     });
 
     const received: Array<Record<string, unknown>> = [];
