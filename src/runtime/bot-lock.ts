@@ -146,7 +146,11 @@ async function assertDeadOwner(pid: number): Promise<void> {
   } catch (error) {
     throw new Error("Bot 独占锁 PID/进程身份无法确认，拒绝回收", { cause: error });
   }
-  if (alive) throw new Error(`Bot 独占锁持有者仍存活（PID ${pid}），拒绝回收`);
+  if (alive) {
+    throw new Error(
+      `同一 Bot 已有 channel 实例运行（PID ${pid}）：一个 Bot 同时只服务一个实例，请先停止该实例再启动。Bot 独占锁持有者仍存活，拒绝回收。`,
+    );
+  }
 }
 
 async function unlinkSameLockFile(path: string, identity: Stats): Promise<void> {

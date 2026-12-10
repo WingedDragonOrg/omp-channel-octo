@@ -34,7 +34,7 @@ import {
   readLogTail,
   type LogTee,
 } from "./runtime/logs.ts";
-import { prepareStateMigration, type StateMigrationLock } from "./runtime/state-migration.ts";
+import { prepareStateMigration } from "./runtime/state-migration.ts";
 import { createBotRegistrationGuard } from "./runtime/registration-guard.ts";
 import { createSupervisorClient, type SupervisorClient, type SupervisorTarget } from "./runtime/supervisor.ts";
 import { startStatusServer, type StatusServer } from "./status/server.ts";
@@ -261,13 +261,15 @@ async function runService(
     apiUrl: config.apiUrl,
     botToken: config.botToken,
   });
-  let pendingMigrationLock: StateMigrationLock | undefined;
+  let registrationPrelock: BotRegistrationLock | undefined;
+  let stateMigrationBotUid: string | undefined;
+  let service: ChannelService | undefined;
   try {
-    pendingMigrationLock = await prepareStateMigration(config);
-    if (pendingMigrationLock !== undefined) {
-      await pendingMigrationLock.lock.release();
-      pendingMigrationLock = undefined;
-    }
+    registrationPrelock = await registrationGuard.prepareRegistration();
+    stateMigrationBotUid = await prepareStateMigration(config, {
+      trustedBotUid: registrationGuard.trustedBotUid,
+      lock: registrationPrelock,
+    });
     await ensureStateDirectory(config);
     const ompCommand = await resolveExecutable(ompCommandOverride ?? config.ompCommand);
   let logTee: LogTee | undefined;
@@ -306,7 +308,6 @@ async function runService(
   } else {
     console.log("[restart] 未检测到守护进程：/restart 与 channel_control.restart 会明确拒绝。");
   }
-  let service: ChannelService | undefined;
   let statusServer: StatusServer | undefined;
   let startPromise: Promise<void> | undefined;
   const shutdown = Promise.withResolvers<void>();
@@ -324,6 +325,7 @@ async function runService(
       transport,
       workerFactory,
       botRegistration: registrationGuard,
+      ...(stateMigrationBotUid === undefined ? {} : { stateMigrationBotUid }),
       loop: createLoopReadPort({ apiUrl: config.apiUrl, botToken: config.botToken }),
       discovery: createDiscoveryRemote({ apiUrl: config.apiUrl, botToken: config.botToken }),
       loopWebOrigin: new URL(config.apiUrl).origin,
@@ -428,13 +430,8 @@ async function runService(
     }
   }
   } finally {
-    try {
-      if (pendingMigrationLock !== undefined) {
-        await pendingMigrationLock.lock.release().catch(() => {});
-      }
-    } finally {
-      await registrationGuard.releaseGate().catch(() => {});
-    }
+    if (service === undefined) await registrationPrelock?.release().catch(() => {});
+    await registrationGuard.releaseGate().catch(() => {});
   }
 }
 

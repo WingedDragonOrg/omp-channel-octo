@@ -4,7 +4,8 @@ import { lstat, link, mkdir, open, readFile, rename, unlink, writeFile } from "n
 import { homedir } from "node:os";
 import { isAbsolute, join, normalize } from "node:path";
 import { Database } from "bun:sqlite";
-import { acquireBotLockForMigration, type LockHandle } from "./bot-lock.ts";
+import { acquireBotLockForMigration } from "./bot-lock.ts";
+import type { BotRegistrationLock } from "../contracts.ts";
 
 const LEGACY_STATE_RELATIVE_PATH = join(".local", "state", "omp-channel-octo");
 const TARGET_DATABASE_NAME = "channel.sqlite";
@@ -18,10 +19,6 @@ export interface StateMigrationConfig {
   homeDir?: string;
 }
 
-export interface StateMigrationLock {
-  botUid: string;
-  lock: LockHandle;
-}
 
 type MigrationJournal = {
   version: 1;
@@ -288,10 +285,13 @@ async function publishSnapshot(
 
 /**
  * Copy only the legacy SQLite database to the default state directory. The source remains in place;
- * VACUUM INTO takes a consistent SQLite snapshot including committed WAL frames. The returned Bot
- * lock remains held so the caller can transfer it directly to CoreService before registration.
+ * VACUUM INTO takes a consistent SQLite snapshot including committed WAL frames. A strict legacy
+ * UID lock is released before returning; a matching registration prelock remains owned by its caller.
  */
-export async function prepareStateMigration(config: StateMigrationConfig): Promise<StateMigrationLock | undefined> {
+export async function prepareStateMigration(
+  config: StateMigrationConfig,
+  registration?: { trustedBotUid: string | undefined; lock: BotRegistrationLock | undefined },
+): Promise<string | undefined> {
   if (!config.stateDirIsDefault) return undefined;
   const home = normalize(config.homeDir ?? homedir());
   if (!isAbsolute(home) || !isAbsolute(config.stateDir)) throw migrationError("homeDir 与 stateDir 必须是绝对路径");
@@ -318,7 +318,9 @@ export async function prepareStateMigration(config: StateMigrationConfig): Promi
     botUid = await readBotUid(sourcePath);
   }
 
-  const lock = await acquireBotLockForMigration(botUid);
+  const hasMatchingRegistrationLock = registration?.lock !== undefined && registration.trustedBotUid === botUid;
+  const lock = hasMatchingRegistrationLock ? undefined : await acquireBotLockForMigration(botUid);
+  let migrationSucceeded = false;
   try {
     const latestJournal = await readJournal(journalPath);
     if (journal === undefined && latestJournal !== undefined) {
@@ -337,7 +339,8 @@ export async function prepareStateMigration(config: StateMigrationConfig): Promi
           throw migrationError("旧数据库在迁移后发生变化；拒绝覆盖或合并");
         }
       }
-      return { botUid, lock };
+      migrationSucceeded = true;
+      return botUid;
     }
 
     if (!(await regularFileExists(sourcePath))) throw migrationError("迁移尚未完成但旧数据库已不存在");
@@ -363,9 +366,12 @@ export async function prepareStateMigration(config: StateMigrationConfig): Promi
     }
     const tempPath = join(targetDir, pending.tempDatabase);
     await publishSnapshot(journalPath, targetPath, tempPath, sourcePath, targetDir, pending);
-    return { botUid, lock };
-  } catch (error) {
-    await lock.release().catch(() => {});
-    throw error;
+    migrationSucceeded = true;
+    return botUid;
+  } finally {
+    if (lock !== undefined) {
+      if (migrationSucceeded) await lock.release();
+      else await lock.release().catch(() => {});
+    }
   }
 }

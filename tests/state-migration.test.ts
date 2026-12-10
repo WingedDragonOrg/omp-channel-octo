@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, unlink, writeFile } from "node:fs/p
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireBotLock, acquireBotLockForMigration } from "../src/runtime/bot-lock.ts";
-import { prepareStateMigration, type StateMigrationLock } from "../src/runtime/state-migration.ts";
+import { prepareStateMigration } from "../src/runtime/state-migration.ts";
 
 const BOT_UID = `state-migration-${process.pid}`;
 
@@ -35,9 +35,6 @@ async function createLegacyDatabase(path: string, botUid = BOT_UID): Promise<Dat
   return db;
 }
 
-async function release(lock: { release(): Promise<void> } | undefined): Promise<void> {
-  if (lock) await lock.release();
-}
 
 test("migrates committed WAL rows without changing stored paths, and repeats without overwriting new state", async () => {
   await withHome(async home => {
@@ -48,19 +45,18 @@ test("migrates committed WAL rows without changing stored paths, and repeats wit
     source.query("INSERT INTO paths(value) VALUES(?)").run(storedPath);
     await expect(stat(join(paths.legacyDir, "channel.sqlite-wal"))).resolves.toBeDefined();
 
-    let first: StateMigrationLock | undefined;
+    const firstBotUid = await prepareStateMigration({
+      stateDir: paths.stateDir,
+      stateDirIsDefault: true,
+      homeDir: home,
+    });
+    expect(firstBotUid).toBe(BOT_UID);
+    const target = new Database(paths.targetDb, { readonly: true });
     try {
-      first = await prepareStateMigration({ stateDir: paths.stateDir, stateDirIsDefault: true, homeDir: home });
-      expect(first?.botUid).toBe(BOT_UID);
-      const target = new Database(paths.targetDb, { readonly: true });
-      try {
-        expect(target.query("SELECT payload FROM records").get()).toEqual({ payload: "committed in WAL" });
-        expect(target.query("SELECT value FROM paths").get()).toEqual({ value: storedPath });
-      } finally {
-        target.close();
-      }
+      expect(target.query("SELECT payload FROM records").get()).toEqual({ payload: "committed in WAL" });
+      expect(target.query("SELECT value FROM paths").get()).toEqual({ value: storedPath });
     } finally {
-      await release(first?.lock);
+      target.close();
     }
     // Closing a WAL connection may checkpoint/truncate the physical files without changing rows.
     source.close();
@@ -69,22 +65,20 @@ test("migrates committed WAL rows without changing stored paths, and repeats wit
     writer.query("INSERT INTO records(payload) VALUES(?)").run("new target state");
     writer.close();
 
-    let second: StateMigrationLock | undefined;
+    const secondBotUid = await prepareStateMigration({
+      stateDir: paths.stateDir,
+      stateDirIsDefault: true,
+      homeDir: home,
+    });
+    expect(secondBotUid).toBe(BOT_UID);
+    const secondTarget = new Database(paths.targetDb, { readonly: true });
     try {
-      second = await prepareStateMigration({ stateDir: paths.stateDir, stateDirIsDefault: true, homeDir: home });
-      expect(second?.botUid).toBe(BOT_UID);
-      const target = new Database(paths.targetDb, { readonly: true });
-      try {
-        expect(target.query("SELECT payload FROM records ORDER BY id").all()).toEqual([
-          { payload: "committed in WAL" },
-          { payload: "new target state" },
-        ]);
-      } finally {
-        target.close();
-      }
+      expect(secondTarget.query("SELECT payload FROM records ORDER BY id").all()).toEqual([
+        { payload: "committed in WAL" },
+        { payload: "new target state" },
+      ]);
     } finally {
-      await release(second?.lock);
-      
+      secondTarget.close();
     }
   });
 });
@@ -165,28 +159,29 @@ test("recovers an interrupted publish when the target matches the journaled snap
   await withHome(async home => {
     const paths = legacyPaths(home);
     const source = await createLegacyDatabase(paths.sourceDb);
-    await expect(stat(join(paths.legacyDir, "channel.sqlite-wal"))).resolves.toBeDefined();
-    let original: StateMigrationLock | undefined;
     try {
-      original = await prepareStateMigration({ stateDir: paths.stateDir, stateDirIsDefault: true, homeDir: home });
-    } finally {
-      await release(original?.lock);
-    }
+      await expect(stat(join(paths.legacyDir, "channel.sqlite-wal"))).resolves.toBeDefined();
+      expect(await prepareStateMigration({
+        stateDir: paths.stateDir,
+        stateDirIsDefault: true,
+        homeDir: home,
+      })).toBe(BOT_UID);
 
-    const markerPath = join(paths.stateDir, ".state-migration.json");
-    const marker = JSON.parse(await readFile(markerPath, "utf8")) as { phase: string };
-    marker.phase = "pending";
-    await writeFile(markerPath, `${JSON.stringify(marker)}\n`, { mode: 0o600 });
-    const snapshotHash = createHash("sha256").update(await readFile(paths.targetDb)).digest("hex");
+      const markerPath = join(paths.stateDir, ".state-migration.json");
+      const marker = JSON.parse(await readFile(markerPath, "utf8")) as { phase: string };
+      marker.phase = "pending";
+      await writeFile(markerPath, `${JSON.stringify(marker)}\n`, { mode: 0o600 });
+      const snapshotHash = createHash("sha256").update(await readFile(paths.targetDb)).digest("hex");
 
-    const recovered = await prepareStateMigration({ stateDir: paths.stateDir, stateDirIsDefault: true, homeDir: home });
-    try {
-      expect(recovered?.botUid).toBe(BOT_UID);
+      expect(await prepareStateMigration({
+        stateDir: paths.stateDir,
+        stateDirIsDefault: true,
+        homeDir: home,
+      })).toBe(BOT_UID);
       const completed = JSON.parse(await readFile(markerPath, "utf8")) as { phase: string; snapshotSha256: string };
       expect(completed.phase).toBe("complete");
       expect(completed.snapshotSha256).toBe(snapshotHash);
     } finally {
-      await release(recovered?.lock);
       source.close();
     }
   });

@@ -367,19 +367,17 @@ test("a legacy state UID is not trusted as the current token's registration iden
     const configPath = await writeCliConfig(home, fixture, { defaultStateDir: true });
 
     service = spawnCli(home, ["run"], configPath);
-    await waitForFixture(
-      () => fixture!.connections.find(candidate => candidate.ready),
-      10_000,
-      "service did not start with a locally migrated legacy state database",
-    );
+    expect(await waitForExit(service.child, "service did not reject the migrated identity mismatch")).not.toBe(0);
+    const [, serviceError] = await service.output;
+    expect(serviceError).toContain("注册返回的 Bot 身份与迁移数据库不一致");
     expect(fixture.registerRequests).toHaveLength(1);
     expect(fixture.registerRequests[0]?.authorization).toBe(`Bearer ${fixture.botToken}`);
-    service.child.kill("SIGTERM");
-    expect(await waitForExit(service.child, "service did not stop before database verification")).toBe(0);
+    expect(fixture.connections).toHaveLength(0);
 
     const migratedStore = await openChannelStore(join(home.path, ".oco", "state"));
     try {
-      expect(migratedStore.getBotUid()).toBe(fixture.botUid);
+      expect(migratedStore.getBotUid()).toBe("legacy-untrusted-bot");
+      expect(migratedStore.getOwnerId("legacy-untrusted-bot")).toBe("legacy-owner");
     } finally {
       migratedStore.close();
     }
@@ -390,6 +388,165 @@ test("a legacy state UID is not trusted as the current token's registration iden
     expect(bindingText).not.toContain("legacy-untrusted-bot");
   } finally {
     await cleanup(home, fixture, service);
+  }
+}, 20_000);
+
+test("completed state migration survives a SIGKILL restart and fences a different token identity", async () => {
+  let home: IsolatedHome | undefined;
+  let fixture: OctoProtocolFixture | undefined;
+  let first: RunningCli | undefined;
+  let restarted: RunningCli | undefined;
+  let differentToken: RunningCli | undefined;
+  let blockedRestart: RunningCli | undefined;
+  let changedSource: RunningCli | undefined;
+  const otherToken = "other-local-fixture-token";
+  try {
+    home = await createIsolatedHome("oco-migration-restart-");
+    fixture = await createOctoProtocolFixture({
+      registrationIdentities: {
+        [otherToken]: { uid: "other-token-bot", name: "Other Token Bot" },
+      },
+    });
+    const legacyState = join(home.path, ".local", "state", "omp-channel-octo");
+    const oldStore = await openChannelStore(legacyState);
+    oldStore.setBotUid(fixture.botUid);
+    oldStore.setOwnerId(fixture.botUid, "legacy-owner");
+    oldStore.close();
+
+    const configPath = await writeCliConfig(home, fixture, { defaultStateDir: true });
+    first = spawnCli(home, ["run"], configPath);
+    await waitForFixture(
+      () => fixture!.connections.find(connection => connection.ready),
+      10_000,
+      "service did not start after its first state migration",
+    );
+    expect(fixture.registerRequests).toHaveLength(1);
+
+    first.child.kill("SIGKILL");
+    await first.child.exited;
+    await first.output;
+    const killedLockName = `${createHash("sha256").update(fixture.botUid, "utf8").digest("hex")}.lock`;
+    const stableLockPath = join(home.path, ".oco", "registration", "bot-locks", killedLockName);
+    const compatibilityLockPath = join(home.temporaryDirectory, "omp-channel-octo-locks", killedLockName);
+    const stableLockBefore = await readFile(stableLockPath, "utf8");
+    const compatibilityLockBefore = await readFile(compatibilityLockPath, "utf8");
+    const unknownLegacyLock = JSON.stringify({ pid: process.pid, botUid: fixture.botUid, token: "unknown-owner" });
+    await writeFile(compatibilityLockPath, unknownLegacyLock, { encoding: "utf8", mode: 0o600 });
+    blockedRestart = spawnCli(home, ["run"], configPath);
+    expect(await waitForExit(blockedRestart.child, "unknown legacy lock was not refused")).not.toBe(0);
+    const [, blockedRestartError] = await blockedRestart.output;
+    expect(blockedRestartError).toContain("既有 Bot 兼容锁缺少对应稳定锁证明");
+    expect(fixture.registerRequests).toHaveLength(1);
+    expect(await readFile(compatibilityLockPath, "utf8")).toBe(unknownLegacyLock);
+    await expect(readFile(join(home.path, ".oco", "registration", "registration.gate"), "utf8"))
+      .rejects.toThrow();
+    await writeFile(stableLockPath, stableLockBefore, { encoding: "utf8", mode: 0o600 });
+    await writeFile(compatibilityLockPath, compatibilityLockBefore, { encoding: "utf8", mode: 0o600 });
+
+    restarted = spawnCli(home, ["run"], configPath);
+    await waitForFixture(
+      () => fixture!.connections.slice(1).find(connection => connection.ready),
+      10_000,
+      "service could not validate and reopen completed migration after SIGKILL",
+    );
+    expect(fixture.registerRequests).toHaveLength(2);
+    restarted.child.kill("SIGTERM");
+    expect(await waitForExit(restarted.child, "restarted service did not stop")).toBe(0);
+    await restarted.output;
+
+
+    let ownerBeforeWrongToken: string | null = null;
+    const preAttemptStore = await openChannelStore(join(home.path, ".oco", "state"));
+    try {
+      expect(preAttemptStore.getBotUid()).toBe(fixture.botUid);
+      ownerBeforeWrongToken = preAttemptStore.getOwnerId(fixture.botUid);
+    } finally {
+      preAttemptStore.close();
+    }
+    expect(ownerBeforeWrongToken).not.toBeNull();
+
+    const differentConfigPath = await writeCliConfig(home, fixture, {
+      defaultStateDir: true,
+      botToken: otherToken,
+    });
+    differentToken = spawnCli(home, ["run"], differentConfigPath);
+    expect(await waitForExit(differentToken.child, "different token identity was not rejected")).not.toBe(0);
+    const [, differentTokenError] = await differentToken.output;
+    expect(differentTokenError).toContain("迁移");
+    expect(fixture.registerRequests).toHaveLength(3);
+    expect(fixture.registerRequests[2]?.authorization).toBe(`Bearer ${otherToken}`);
+    expect(fixture.connections).toHaveLength(2);
+
+    const migratedStore = await openChannelStore(join(home.path, ".oco", "state"));
+    try {
+      expect(migratedStore.getBotUid()).toBe(fixture.botUid);
+      expect(migratedStore.getOwnerId(fixture.botUid)).toBe(ownerBeforeWrongToken);
+    } finally {
+      migratedStore.close();
+    }
+    const changedLegacyStore = await openChannelStore(legacyState);
+    changedLegacyStore.setOwnerId(fixture.botUid, "modified-after-migration");
+    changedLegacyStore.close();
+    const originalTokenConfig = await writeCliConfig(home, fixture, { defaultStateDir: true });
+    changedSource = spawnCli(home, ["run"], originalTokenConfig);
+    expect(await waitForExit(changedSource.child, "changed legacy source was not rejected")).not.toBe(0);
+    const [, changedSourceError] = await changedSource.output;
+    expect(changedSourceError).toContain("旧数据库在迁移后发生变化");
+    expect(fixture.registerRequests).toHaveLength(3);
+
+    const lockName = `${createHash("sha256").update(fixture.botUid, "utf8").digest("hex")}.lock`;
+    await expect(readFile(join(home.path, ".oco", "registration", "registration.gate"), "utf8"))
+      .rejects.toThrow();
+    await expect(readFile(join(home.path, ".oco", "registration", "bot-locks", lockName), "utf8"))
+      .rejects.toThrow();
+    await expect(readFile(join(home.temporaryDirectory, "omp-channel-octo-locks", lockName), "utf8"))
+      .rejects.toThrow();
+  } finally {
+    await cleanup(home, fixture, changedSource, differentToken, restarted, blockedRestart, first);
+  }
+}, 60_000);
+
+test("CLI preserves its pre-registration locks and gate when the registration result is unknown", async () => {
+  let home: IsolatedHome | undefined;
+  let fixture: OctoProtocolFixture | undefined;
+  let first: RunningCli | undefined;
+  let retry: RunningCli | undefined;
+  try {
+    home = await createIsolatedHome("oco-registration-unknown-cli-");
+    fixture = await createOctoProtocolFixture({ registerStatus: 500 });
+    await rememberLocalRegistration(
+      home.path,
+      home.temporaryDirectory,
+      fixture.apiUrl,
+      fixture.botToken,
+      fixture.botUid,
+    );
+    const configPath = await writeCliConfig(home, fixture);
+    first = spawnCli(home, ["run"], configPath);
+    expect(await waitForExit(first.child, "unknown registration result did not fail")).not.toBe(0);
+    expect(fixture.registerRequests).toHaveLength(1);
+
+    const lockName = `${createHash("sha256").update(fixture.botUid, "utf8").digest("hex")}.lock`;
+    const gatePath = join(home.path, ".oco", "registration", "registration.gate");
+    const stablePath = join(home.path, ".oco", "registration", "bot-locks", lockName);
+    const compatibilityPath = join(home.temporaryDirectory, "omp-channel-octo-locks", lockName);
+    const gateContents = await readFile(gatePath, "utf8");
+    const stableContents = await readFile(stablePath, "utf8");
+    const compatibilityContents = await readFile(compatibilityPath, "utf8");
+    expect(JSON.parse(stableContents)).toMatchObject({ botUid: fixture.botUid });
+    expect(JSON.parse(compatibilityContents)).toMatchObject({ botUid: fixture.botUid });
+    expect(JSON.parse(compatibilityContents)).not.toHaveProperty("pid");
+
+    retry = spawnCli(home, ["run"], configPath);
+    expect(await waitForExit(retry.child, "retry did not refuse the unresolved registration")).not.toBe(0);
+    const [, retryError] = await retry.output;
+    expect(retryError).toContain("注册门已被占用");
+    expect(fixture.registerRequests).toHaveLength(1);
+    expect(await readFile(gatePath, "utf8")).toBe(gateContents);
+    expect(await readFile(stablePath, "utf8")).toBe(stableContents);
+    expect(await readFile(compatibilityPath, "utf8")).toBe(compatibilityContents);
+  } finally {
+    await cleanup(home, fixture, retry, first);
   }
 }, 20_000);
 
