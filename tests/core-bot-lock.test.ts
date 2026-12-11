@@ -36,7 +36,7 @@ test("a second instance for the same Bot refuses before it registers the Bot aga
     botRegistration: await createBotRegistrationGuard(registrationOptions),
   });
   try {
-    await expect(second.start()).rejects.toThrow("Bot 独占锁持有者仍存活");
+    await expect(second.start()).rejects.toThrow("同一 Bot 已有 channel 实例运行");
     expect(transport.initializeCalls).toBe(0);
 
     const message = inbound({ messageId: "lock-owner-still-serving", channelId: "dm-lock" });
@@ -102,7 +102,7 @@ test("a stale unknown-format UID lock is preserved instead of reclaimed", async 
     await writeFile(lockPath, lockContents, { encoding: "utf8", mode: 0o600 });
 
     const guard = await createBotRegistrationGuard(registrationOptions);
-    await expect(guard.prepareRegistration()).rejects.toThrow("格式未知");
+    await expect(guard.prepareRegistration()).rejects.toThrow("旧版 Bot 锁仍存在");
     await guard.releaseGate();
     expect(await readFile(lockPath, "utf8")).toBe(lockContents);
   } finally {

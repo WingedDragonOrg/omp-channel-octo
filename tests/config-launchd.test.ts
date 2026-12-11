@@ -58,11 +58,15 @@ test("config defaults the state directory under the oco home when omitted", () =
   expect(parseConfig(document, { homeDir: "/home/test" }).stateDir).toBe("/home/test/.oco/state");
 });
 
-test("config parser uses the default API and omits owner when both fields are absent", () => {
+test("config parser defaults omitted API, allowlist and command while leaving the owner unset", () => {
   const document = configDocument();
   delete document.apiUrl;
+  delete document.allowedGroupIds;
+  delete document.ompCommand;
   const config = parseConfig(document);
   expect(config.apiUrl).toBe("https://im.deepminer.com.cn");
+  expect(config.allowedGroupIds).toEqual([]);
+  expect(config.ompCommand).toBe("omp");
   expect(config).not.toHaveProperty("ownerId");
 });
 
@@ -213,11 +217,17 @@ test("ask rejects unknown fields and non-object values", () => {
   }
 });
 
-test("config still requires credentials and all other required fields", () => {
-  for (const field of ["allowedGroupIds", "ompCommand"] as const) {
-    const document = configDocument({ ownerId: "owner" });
-    delete document[field];
-    expect(() => parseConfig(document)).toThrow(new RegExp(field));
+test("config rejects invalid explicit defaults and still requires credentials", () => {
+  for (const [field, value] of [
+    ["allowedGroupIds", null],
+    ["allowedGroupIds", "group-a"],
+    ["ompCommand", null],
+    ["ompCommand", " \t "],
+    ["apiUrl", null],
+    ["apiUrl", "not-a-url"],
+  ] as const) {
+    expect(() => parseConfig(configDocument({ [field]: value, ownerId: "owner" })))
+      .toThrow(new RegExp(field));
   }
 
   const withoutToken = configDocument({ ownerId: "owner" });

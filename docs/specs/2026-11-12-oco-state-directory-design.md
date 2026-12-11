@@ -23,5 +23,6 @@
 ## 验收
 
 - 省略 `stateDir` 默认使用 `~/.oco/state`；显式自定义目录保持原行为。
+- 读取旧版配置时，省略 `apiUrl`、`allowedGroupIds`、`ompCommand` 分别使用 `https://im.deepminer.com.cn`、空允许列表和 `omp`；显式 API 地址与凭证保持不变，显式无效值及缺失凭证仍拒绝。
 - 重启自动迁移旧 SQLite（含已提交 WAL），保留原有持久状态；现有 session、工作区及文件路径保持可用。
 - 使用隔离 SQLite、文件与真实 Git worktree 夹具验证正常迁移、重复启动、目标冲突、迁移中断和未退出的旧进程；不注册真实 Bot、不重启或修改常驻服务。

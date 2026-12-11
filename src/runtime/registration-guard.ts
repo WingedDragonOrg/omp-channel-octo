@@ -5,17 +5,23 @@ import type { FileHandle } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { isJsonRecord } from "../octo/type-guards.ts";
 import { asAppError } from "../errors.ts";
-import type { BotRegistrationGuard, BotRegistrationLock } from "../contracts.ts";
+import type {
+  BotRegistrationGuard,
+  BotRegistrationLock,
+  LegacyBotLockIdentity,
+  LegacyBotLockCheck,
+  LegacyBotLockTakeover,
+} from "../contracts.ts";
 import {
-  acquireBotCompatibilityLock,
-  acquireBotLockRecoverable,
-  assertNoBotLocks,
-  defaultBotLockDirectory,
+  acquireBotLock,
+  archiveLegacyBotLock,
+  defaultLegacyBotLockDirectory,
+  findLegacyBotLocks,
 } from "./bot-lock.ts";
-import type { RecoverableCompatibilityLock } from "./bot-lock.ts";
 import {
   acquireRegistrationGate,
   closeRegistrationGate,
+  recoverDeferredLegacyRegistrationGate,
   releaseRegistrationGate,
   markRegistrationPending,
 } from "./registration-gate.ts";
@@ -26,8 +32,10 @@ type RegistrationGuardOptions = {
   botToken: string;
   /** Test-only isolated account home; production uses the current OS account home. */
   accountHome?: string;
-  /** Test-only legacy lock override; production still uses the current TMPDIR compatibility lock. */
+  /** Test-only legacy lock override; production checks the current TMPDIR compatibility path. */
   botLockDirectory?: string;
+  /** CLI start only: defer an unresolved legacy gate until verified old-channel quiescence. */
+  deferLegacyGateRecovery?: boolean;
 };
 
 
@@ -42,7 +50,7 @@ type RegistrationBindings = {
 };
 
 
-function registrationFingerprint(apiUrl: string, botToken: string): string {
+export function registrationFingerprint(apiUrl: string, botToken: string): string {
   return createHash("sha256")
     .update("oco-registration-v1\0", "utf8")
     .update(apiUrl, "utf8")
@@ -102,33 +110,34 @@ async function acquireRegistrationLock(
   botUid: string,
   stableDirectory: string,
   legacyDirectory: string,
-  keepStableOnLegacyFailure: boolean,
-  preserveUntilBound: () => boolean,
+  registrationFingerprint: string,
+  legacyLockTakeover?: LegacyBotLockTakeover,
+  legacyBotLockCheck?: LegacyBotLockCheck,
 ): Promise<BotRegistrationLock> {
-  const stableLock = await acquireBotLockRecoverable(botUid, stableDirectory, legacyDirectory);
-  let legacyLock: RecoverableCompatibilityLock;
+  const lease = await acquireBotLock(botUid, stableDirectory);
   try {
-    legacyLock = await acquireBotCompatibilityLock(botUid, legacyDirectory, stableLock);
+    const legacyLocks = await findLegacyBotLocks(botUid, [stableDirectory, legacyDirectory]);
+    if (legacyLocks.length > 0 && legacyLockTakeover === undefined) {
+      throw new Error(`旧版 Bot 锁仍存在，拒绝重复注册：${legacyLocks.map(lock => lock.path).join("、")}`);
+    }
+    if (legacyLockTakeover !== undefined) {
+      const verified = await legacyLockTakeover(botUid, legacyLocks);
+      const key = (lock: LegacyBotLockIdentity) => `${lock.path}\0${lock.dev}\0${lock.ino}`;
+      const expected = legacyLocks.map(key).sort();
+      const actual = verified.map(key).sort();
+      if (expected.length !== actual.length || expected.some((value, index) => value !== actual[index])) {
+        throw new Error("旧版 Bot 接管证明与待归档锁身份不一致，拒绝迁移");
+      }
+      for (const lock of legacyLocks) await archiveLegacyBotLock(lock.path, lock);
+      const remaining = await findLegacyBotLocks(botUid, [stableDirectory, legacyDirectory]);
+      if (remaining.length > 0) throw new Error("旧版 Bot 锁接管后仍存在，拒绝迁移或注册");
+    }
+    await legacyBotLockCheck?.(botUid, registrationFingerprint);
+    return lease;
   } catch (error) {
-    if (keepStableOnLegacyFailure) await stableLock.preserve();
-    else await stableLock.release();
+    await lease.release().catch(() => {});
     throw error;
   }
-  let finished = false;
-  return {
-    release: async () => {
-      if (finished) return;
-      if (preserveUntilBound()) {
-        await legacyLock.preserve();
-        await stableLock.preserve();
-        finished = true;
-        return;
-      }
-      await legacyLock.release();
-      await stableLock.release();
-      finished = true;
-    },
-  };
 }
 
 async function readBindings(path: string): Promise<RegistrationBindings> {
@@ -235,7 +244,7 @@ async function writeBindings(path: string, bindings: RegistrationBindings): Prom
 export async function createBotRegistrationGuard(
   options: RegistrationGuardOptions,
 ): Promise<BotRegistrationGuard> {
-  const legacyLockDirectory = options.botLockDirectory ?? defaultBotLockDirectory();
+  const legacyLockDirectory = options.botLockDirectory ?? defaultLegacyBotLockDirectory();
   const { path: registrationDirectory, uid } = await resolveRegistrationDirectory(options.accountHome);
   const gatePath = join(registrationDirectory, GATE_NAME);
   const bindingsPath = join(registrationDirectory, BINDINGS_NAME);
@@ -247,6 +256,7 @@ export async function createBotRegistrationGuard(
     path: gatePath,
     uid,
     fingerprint,
+    ...(options.deferLegacyGateRecovery === true ? { deferLegacyGateRecovery: true } : {}),
     canRecoverBoundAttempt: async (record: RegistrationGateRecord): Promise<boolean> => {
       const persisted = await readBindings(bindingsPath);
       const completion = persisted.completion;
@@ -255,6 +265,13 @@ export async function createBotRegistrationGuard(
         && completion.fingerprint === record.fingerprint
         && persisted.bindings[record.fingerprint] === completion.botUid
     },
+  }).catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!message.includes("注册已派发")) throw error;
+    throw new Error(
+      `${message}。安全恢复：先停止所有新旧版 channel，核对 Octo 管理端该 token 的真实 Bot UID 并确认无在线实例；确认后将注册门文件 ${gatePath} 移到备份位置再重试。不要手改 bindings.json，也不要用旧库 UID 冒充真实身份。`,
+      { cause: error },
+    );
   });
 
   let bindings: RegistrationBindings;
@@ -273,6 +290,7 @@ export async function createBotRegistrationGuard(
   let bound = false;
   let lockedBotUid: string | undefined;
   let ownedLock: BotRegistrationLock | undefined;
+  let pendingLegacyBotLockCheck: LegacyBotLockCheck | undefined;
   let gateReleased = false;
   let gateFileClosed = false;
   const closeGateHandle = async (): Promise<void> => {
@@ -280,31 +298,96 @@ export async function createBotRegistrationGuard(
     await closeRegistrationGate(gate);
     gateFileClosed = true;
   };
+  const persistRegistrationIdentity = async (botUid: string): Promise<void> => {
+    const latest = await readBindings(bindingsPath);
+    const existing = latest.bindings[fingerprint];
+    if (existing !== undefined && existing !== botUid) {
+      throw new Error("Bot 注册身份记录与本次真实注册结果冲突，拒绝覆盖");
+    }
+    if (existing === undefined) latest.bindings[fingerprint] = botUid;
+    latest.completion = { attempt: gate.record.attempt, fingerprint, botUid };
+    await writeBindings(bindingsPath, latest);
+    bound = true;
+  };
 
   return {
+    get requiresLegacyGateTakeover(): boolean {
+      return gate.deferredLegacyRecovery !== undefined;
+    },
     trustedBotUid,
-    async prepareRegistration(): Promise<BotRegistrationLock | undefined> {
+    async prepareRegistration(
+      candidateBotUid?: string,
+      legacyLockTakeover?: LegacyBotLockTakeover,
+      legacyBotLockCheck?: LegacyBotLockCheck,
+    ): Promise<BotRegistrationLock | undefined> {
       if (gateReleased || gateFileClosed) throw new Error("Bot 注册门已释放");
-      if (prepared) return ownedLock;
+      if (
+        gate.deferredLegacyRecovery !== undefined
+        && (
+          legacyLockTakeover === undefined
+          || (candidateBotUid ?? trustedBotUid) === undefined
+        )
+      ) {
+        throw new Error("旧版未确认注册请求仅能在显式 start 迁移并完成同 Bot 旧 channel 接管后恢复");
+      }
+      if (prepared) {
+        if (
+          candidateBotUid !== undefined
+          && candidateBotUid !== trustedBotUid
+          && candidateBotUid !== lockedBotUid
+        ) {
+          throw new Error("Bot 注册门已按其他 UID 候选预锁，拒绝更换候选");
+        }
+        const checkUid = candidateBotUid ?? lockedBotUid ?? trustedBotUid;
+        await legacyBotLockCheck?.(checkUid, fingerprint);
+        return ownedLock;
+      }
       if (registrationStarted) throw new Error("Bot 注册已开始，不能重复准备");
-      if (trustedBotUid === undefined) {
-        await assertNoBotLocks(stableLockDirectory);
-        await assertNoBotLocks(legacyLockDirectory);
-      } else {
-        ownedLock = await acquireRegistrationLock(
-          trustedBotUid,
+      if (candidateBotUid !== undefined && !BOT_UID_PATTERN.test(candidateBotUid)) {
+        throw new Error("旧状态库的 Bot UID 候选无效，拒绝迁移或注册");
+      }
+      if (trustedBotUid !== undefined && candidateBotUid !== undefined && candidateBotUid !== trustedBotUid) {
+        throw new Error("旧状态库 Bot UID 与当前 token 的可信身份不一致，拒绝迁移或注册");
+      }
+      const lockUid = trustedBotUid ?? candidateBotUid;
+      pendingLegacyBotLockCheck = legacyBotLockCheck;
+      // Keep the order: registration process lease, per-Bot lease, verified legacy quiescence, then gate CAS.
+      if (lockUid !== undefined) {
+        const acquired = await acquireRegistrationLock(
+          lockUid,
           stableLockDirectory,
           legacyLockDirectory,
-          false,
-          () => registrationStarted && !bound,
+          fingerprint,
+          legacyLockTakeover,
+          legacyBotLockCheck,
         );
-        lockedBotUid = trustedBotUid;
+        ownedLock = acquired;
+        lockedBotUid = lockUid;
+        if (gate.deferredLegacyRecovery !== undefined) {
+          try {
+            await recoverDeferredLegacyRegistrationGate(gate, fingerprint);
+          } catch (error) {
+            await acquired.release().catch(() => {});
+            ownedLock = undefined;
+            lockedBotUid = undefined;
+            throw error;
+          }
+        }
+      } else {
+        await legacyBotLockCheck?.(undefined, fingerprint);
       }
       prepared = true;
       return ownedLock;
     },
     async beginRegistration(): Promise<void> {
-      if (!prepared || gateReleased || gateFileClosed || registrationStarted || registrationStarting) {
+      if (
+        !prepared
+        || gate.deferredLegacyRecovery !== undefined
+        || gateReleased
+        || gateFileClosed
+        || registrationStarted
+        || registrationStarting
+      ) {
         throw new Error("Bot 注册门状态无效，拒绝重复注册");
       }
       registrationStarting = true;
@@ -323,40 +406,54 @@ export async function createBotRegistrationGuard(
       if (trustedBotUid !== undefined && botUid !== trustedBotUid) {
         throw new Error("Octo Bot 注册返回身份与当前 token 的可信身份不一致，拒绝继续");
       }
+
+      // Only the server response binds this token to a UID. Persist it before a legacy-lock failure
+      // can leave a dispatched registration attempt permanently occupying the gate.
+      await persistRegistrationIdentity(botUid);
+      if (ownedLock !== undefined && lockedBotUid === botUid) return ownedLock;
       if (ownedLock !== undefined) {
-        if (lockedBotUid !== botUid) throw new Error("Bot 独占锁身份不一致，拒绝继续");
-        return ownedLock;
+        await ownedLock.release();
+        ownedLock = undefined;
+        lockedBotUid = undefined;
       }
       ownedLock = await acquireRegistrationLock(
         botUid,
         stableLockDirectory,
         legacyLockDirectory,
-        true,
-        () => registrationStarted && !bound,
+        fingerprint,
+        undefined,
+        pendingLegacyBotLockCheck,
       );
       lockedBotUid = botUid;
       return ownedLock;
     },
     async rememberBotUid(botUid: string): Promise<void> {
       if (!registrationStarted || gateReleased || gateFileClosed || lockedBotUid !== botUid || ownedLock === undefined) {
-        throw new Error("必须取得注册返回 UID 的严格独占锁后才能保存身份");
+        throw new Error("必须取得注册返回 UID 的严格独占锁后才能确认 Bot 身份");
       }
       if (!BOT_UID_PATTERN.test(botUid)) throw new Error("Octo Bot 注册返回的 UID 无效");
-      const latest = await readBindings(bindingsPath);
-      const existing = latest.bindings[fingerprint];
-      if (existing !== undefined && existing !== botUid) {
-        throw new Error("Bot 注册身份记录与本次真实注册结果冲突，拒绝覆盖");
-      }
-      if (existing === undefined) latest.bindings[fingerprint] = botUid;
-      latest.completion = { attempt: gate.record.attempt, fingerprint, botUid };
-      await writeBindings(bindingsPath, latest);
-      bound = true;
+      if (bound) return;
+      await persistRegistrationIdentity(botUid);
     },
     async releaseGate(): Promise<void> {
       if (gateReleased) return;
-      if (registrationStarted && (!bound || ownedLock === undefined)) {
+      if (gate.deferredLegacyRecovery !== undefined) {
+        if (registrationStarted) throw new Error("旧版未确认注册请求不能在恢复前派发");
+        await ownedLock?.release().catch(() => {});
+        ownedLock = undefined;
+        lockedBotUid = undefined;
         await closeGateHandle();
-        throw new Error("Bot 注册结果尚未可靠绑定；保留注册门，禁止自动重试");
+        gateReleased = true;
+        return;
+      }
+      if (registrationStarted && !bound) {
+        await ownedLock?.release().catch(() => {});
+        ownedLock = undefined;
+        lockedBotUid = undefined;
+        await closeGateHandle();
+        throw new Error(
+          `Bot 注册结果尚未可靠绑定；保留注册门 ${gatePath}，禁止自动重试。安全恢复：核验该 token 的真实 Bot UID 与在线状态；不要手改 bindings.json，也不要把旧库 UID 当作可信身份。`,
+        );
       }
       try {
         if (!(await releaseRegistrationGate(gate))) {

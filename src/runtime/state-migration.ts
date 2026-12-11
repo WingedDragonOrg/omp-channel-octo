@@ -5,7 +5,12 @@ import { homedir } from "node:os";
 import { isAbsolute, join, normalize } from "node:path";
 import { Database } from "bun:sqlite";
 import { acquireBotLockForMigration } from "./bot-lock.ts";
-import type { BotRegistrationLock } from "../contracts.ts";
+import type {
+  BotRegistrationLock,
+  LegacyBotLockIdentity,
+  LegacyBotLockTakeover,
+  LegacyBotLockCheck,
+} from "../contracts.ts";
 
 const LEGACY_STATE_RELATIVE_PATH = join(".local", "state", "omp-channel-octo");
 const TARGET_DATABASE_NAME = "channel.sqlite";
@@ -17,7 +22,26 @@ export interface StateMigrationConfig {
   stateDir: string;
   stateDirIsDefault: boolean;
   homeDir?: string;
+  allowLegacyMigration?: boolean;
 }
+
+export type LegacyMigrationTakeover = (input: {
+  botUid: string;
+  statePath: string;
+  lockPaths: readonly LegacyBotLockIdentity[];
+}) => Promise<readonly LegacyBotLockIdentity[]>;
+
+type StateMigrationRegistration = {
+  trustedBotUid: string | undefined;
+  deferredLegacyGateRecovery?: boolean;
+  prepareRegistration?: (
+    candidateBotUid: string | undefined,
+    legacyLockTakeover?: LegacyBotLockTakeover,
+    legacyBotLockCheck?: LegacyBotLockCheck,
+  ) => Promise<BotRegistrationLock | undefined>;
+  legacyTakeover?: LegacyMigrationTakeover;
+  legacyCheck?: (botUid: string | undefined, registrationFingerprint: string, statePath: string) => Promise<void>;
+};
 
 
 type MigrationJournal = {
@@ -72,6 +96,104 @@ async function readBotUid(databasePath: string): Promise<string> {
   } finally {
     database.close();
   }
+}
+
+
+/** Current target state may omit identity metadata; required legacy sources use the strict reader above. */
+async function readExistingStateBotUid(databasePath: string): Promise<string | undefined> {
+  let database: Database;
+  try {
+    database = new Database(databasePath, { readonly: true });
+  } catch (error) {
+    throw migrationError("无法以只读方式打开现有 SQLite 状态数据库", error);
+  }
+  try {
+    const metadataObjects = database.query(
+      "SELECT type FROM sqlite_master WHERE name = 'meta' COLLATE NOCASE",
+    ).all() as Array<{ type?: unknown }>;
+    if (metadataObjects.length === 0) return undefined;
+    if (metadataObjects.length !== 1 || metadataObjects[0]?.type !== "table") {
+      throw migrationError("现有 SQLite 数据库的 meta 对象类型无效");
+    }
+
+    const columns = database.query("PRAGMA table_info(meta)").all() as Array<{ name?: unknown; type?: unknown }>;
+    const hasTextColumn = (name: string): boolean => columns.some(column =>
+      typeof column.name === "string"
+      && column.name.toLowerCase() === name
+      && typeof column.type === "string"
+      && /(?:CHAR|CLOB|TEXT)/u.test(column.type.toUpperCase()),
+    );
+    if (!hasTextColumn("key") || !hasTextColumn("value")) {
+      throw migrationError("现有 SQLite 数据库的 meta 表结构无效");
+    }
+
+    const rows = database.query("SELECT value FROM meta WHERE key = 'bot_uid'").all() as Array<{ value?: unknown }>;
+    if (rows.length === 0) return undefined;
+    const value = rows[0]?.value;
+    if (rows.length !== 1 || typeof value !== "string" || value.trim().length === 0) {
+      throw migrationError("现有 SQLite 数据库的 meta.bot_uid 值无效");
+    }
+    return value;
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("状态迁移拒绝继续：")) throw error;
+    throw migrationError("现有 SQLite 数据库的 Bot 身份元数据无效", error);
+  } finally {
+    database.close();
+  }
+}
+
+async function prepareExistingStateRegistration(
+  statePath: string,
+  registration: StateMigrationRegistration | undefined,
+): Promise<string | undefined> {
+  if (registration?.prepareRegistration === undefined || !(await regularFileExists(statePath))) return undefined;
+
+  const botUid = await readExistingStateBotUid(statePath);
+  if (botUid === undefined && registration.legacyCheck === undefined) {
+    throw migrationError("现有状态库身份未知，缺少旧 channel 只读核验能力");
+  }
+  if (botUid !== undefined && registration.trustedBotUid !== undefined && registration.trustedBotUid !== botUid) {
+    throw migrationError("现有状态库 Bot 身份与当前 token 的可信身份不一致，拒绝注册或接管");
+  }
+  if (
+    (
+      (botUid !== undefined && registration.trustedBotUid !== botUid)
+      || registration.deferredLegacyGateRecovery === true
+    )
+    && registration.legacyTakeover === undefined
+  ) {
+    throw migrationError("首次绑定或恢复旧注册门需要可验证的旧 channel 接管能力");
+  }
+
+  const legacyLockTakeover = botUid === undefined || registration.legacyTakeover === undefined
+    ? undefined
+    : (candidateUid: string, locks: readonly LegacyBotLockIdentity[]) => {
+        if (
+          locks.length === 0
+          && botUid === candidateUid
+          && registration.trustedBotUid === candidateUid
+          && registration.deferredLegacyGateRecovery !== true
+        ) {
+          return Promise.resolve([]);
+        }
+        return registration.legacyTakeover!({ botUid: candidateUid, statePath, lockPaths: locks });
+      };
+  const shouldCheckLegacyActivity = registration.legacyCheck !== undefined
+    && (
+      botUid === undefined
+      || registration.trustedBotUid === undefined
+      || registration.deferredLegacyGateRecovery === true
+    );
+  const legacyBotLockCheck = !shouldCheckLegacyActivity
+    ? undefined
+    : (candidateUid: string | undefined, fingerprint: string) =>
+        registration.legacyCheck!(candidateUid, fingerprint, statePath);
+  const lock = await registration.prepareRegistration(botUid, legacyLockTakeover, legacyBotLockCheck);
+  const expectedLockedUid = registration.trustedBotUid ?? botUid;
+  if (lock === undefined && expectedLockedUid !== undefined) {
+    throw migrationError("CLI 未能为现有状态库 UID 建立注册前独占锁");
+  }
+  return botUid;
 }
 
 async function hashRegularFile(path: string): Promise<string> {
@@ -285,14 +407,20 @@ async function publishSnapshot(
 
 /**
  * Copy only the legacy SQLite database to the default state directory. The source remains in place;
- * VACUUM INTO takes a consistent SQLite snapshot including committed WAL frames. A strict legacy
- * UID lock is released before returning; a matching registration prelock remains owned by its caller.
+ * CLI migration keeps a per-Bot SQLite lease from legacy quiescence through registration.
  */
 export async function prepareStateMigration(
   config: StateMigrationConfig,
-  registration?: { trustedBotUid: string | undefined; lock: BotRegistrationLock | undefined },
+  registration?: StateMigrationRegistration,
 ): Promise<string | undefined> {
-  if (!config.stateDirIsDefault) return undefined;
+  if (!config.stateDirIsDefault) {
+    if (config.allowLegacyMigration !== true) return undefined;
+    if (!isAbsolute(config.stateDir)) throw migrationError("stateDir 必须是绝对路径");
+    return prepareExistingStateRegistration(
+      join(normalize(config.stateDir), TARGET_DATABASE_NAME),
+      registration,
+    );
+  }
   const home = normalize(config.homeDir ?? homedir());
   if (!isAbsolute(home) || !isAbsolute(config.stateDir)) throw migrationError("homeDir 与 stateDir 必须是绝对路径");
   const expectedTarget = normalize(join(home, ".oco", "state"));
@@ -306,7 +434,13 @@ export async function prepareStateMigration(
   const journal = await readJournal(journalPath);
   const sourceExists = await regularFileExists(sourcePath);
 
-  if (journal === undefined && !sourceExists) return undefined;
+  if (journal === undefined && !sourceExists) {
+    if (config.allowLegacyMigration !== true) return undefined;
+    return prepareExistingStateRegistration(targetPath, registration);
+  }
+  if (config.allowLegacyMigration === false && journal?.phase !== "complete") {
+    throw migrationError("旧状态需要通过 `oco start` 执行受控接管与迁移；`oco run` 不会停止现有 channel");
+  }
   if (journal === undefined && await regularFileExists(targetPath)) {
     throw migrationError("目标状态数据库已存在且没有迁移记录，拒绝覆盖或合并");
   }
@@ -317,9 +451,36 @@ export async function prepareStateMigration(
   } else {
     botUid = await readBotUid(sourcePath);
   }
+  if (registration?.trustedBotUid !== undefined && registration.trustedBotUid !== botUid) {
+    throw migrationError("旧数据库 Bot 身份与当前 token 的可信身份不一致，拒绝迁移或启动");
+  }
 
-  const hasMatchingRegistrationLock = registration?.lock !== undefined && registration.trustedBotUid === botUid;
-  const lock = hasMatchingRegistrationLock ? undefined : await acquireBotLockForMigration(botUid);
+  let migrationLock: BotRegistrationLock | undefined;
+  let releaseMigrationLock = false;
+  if (registration?.prepareRegistration !== undefined) {
+    const legacyLockTakeover = registration.legacyTakeover === undefined
+      || (journal?.phase === "complete" && registration.deferredLegacyGateRecovery !== true)
+      ? undefined
+      : (candidateUid: string, locks: readonly LegacyBotLockIdentity[]) =>
+          registration.legacyTakeover!({ botUid: candidateUid, statePath: sourcePath, lockPaths: locks });
+    const shouldCheckLegacyActivity = registration.legacyCheck !== undefined
+      && (
+        registration.trustedBotUid === undefined
+        || journal?.phase !== "complete"
+        || registration.deferredLegacyGateRecovery === true
+      );
+    const legacyBotLockCheck = !shouldCheckLegacyActivity
+      ? undefined
+      : (candidateUid: string | undefined, fingerprint: string) =>
+          registration.legacyCheck!(candidateUid, fingerprint, sourcePath);
+    migrationLock = await registration.prepareRegistration(botUid, legacyLockTakeover, legacyBotLockCheck);
+    if (migrationLock === undefined) {
+      throw migrationError("CLI 未能为旧数据库 UID 建立注册前独占锁，拒绝迁移或发送注册请求");
+    }
+  } else {
+    migrationLock = await acquireBotLockForMigration(botUid);
+    releaseMigrationLock = true;
+  }
   let migrationSucceeded = false;
   try {
     const latestJournal = await readJournal(journalPath);
@@ -369,9 +530,9 @@ export async function prepareStateMigration(
     migrationSucceeded = true;
     return botUid;
   } finally {
-    if (lock !== undefined) {
-      if (migrationSucceeded) await lock.release();
-      else await lock.release().catch(() => {});
+    if (releaseMigrationLock && migrationLock !== undefined) {
+      if (migrationSucceeded) await migrationLock.release();
+      else await migrationLock.release().catch(() => {});
     }
   }
 }

@@ -22,7 +22,16 @@ export function cliEnvironment(home: string, overrides: NodeJS.ProcessEnv = {}):
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !key.startsWith("OMP_CHANNEL_OCTO_HTTP_")),
   );
-  return { ...env, HOME: home, TMPDIR: home, TZ: "UTC", OMP_CHANNEL_OCTO_HTTP_ENABLED: "false", ...overrides };
+  return {
+    ...env,
+    HOME: home,
+    TMPDIR: home,
+    TZ: "UTC",
+    OMP_CHANNEL_OCTO_HTTP_ENABLED: "false",
+    OCO_TEST_LEGACY_CONTENDER_IDENTITIES: "[]",
+    OCO_TEST_CLI_PIDS: "",
+    ...overrides,
+  };
 }
 
 /** Drain both pipes immediately and report an exited CLI instead of waiting for a missing reply. */

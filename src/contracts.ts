@@ -1195,6 +1195,24 @@ export interface ChannelCommandHandler {
   handle(context: ChannelCommandContext): Promise<void> | void;
 }
 
+/** One legacy PID-file lock verified by inode before a controlled upgrade archives it. */
+export interface LegacyBotLockIdentity {
+  path: string;
+  dev: number;
+  ino: number;
+}
+
+/** Called only by an explicit migration path while the new per-Bot SQLite lease is held. */
+export type LegacyBotLockTakeover = (
+  botUid: string,
+  locks: readonly LegacyBotLockIdentity[],
+) => Promise<readonly LegacyBotLockIdentity[]>;
+/** Read-only legacy activity check; callers must not stop or archive any old instance. */
+export type LegacyBotLockCheck = (
+  botUid: string | undefined,
+  registrationFingerprint: string,
+) => Promise<void>;
+
 /** Strict UID lock acquired while the shared cross-process registration gate is held. */
 export interface BotRegistrationLock {
   release(): Promise<void>;
@@ -1204,15 +1222,21 @@ export interface BotRegistrationLock {
 export interface BotRegistrationGuard {
   /** UID bound to this token and API source by a prior real registration response. */
   readonly trustedBotUid: string | undefined;
-  /** Prelock a trusted UID, or prove that no Bot lock exists before an unknown-identity bootstrap. */
-  prepareRegistration(): Promise<BotRegistrationLock | undefined>;
+  /** A deferred legacy gate needs explicit upgrade quiescence before it can be recovered. */
+  readonly requiresLegacyGateTakeover?: boolean;
+  /** Prelock a known UID; legacy PID locks require an explicit verified takeover callback. */
+  prepareRegistration(
+    candidateBotUid?: string,
+    legacyLockTakeover?: LegacyBotLockTakeover,
+    legacyBotLockCheck?: LegacyBotLockCheck,
+  ): Promise<BotRegistrationLock | undefined>;
   /** Durably records dispatch intent before initialize; an unconfirmed request must not be replayed. */
   beginRegistration(): Promise<void>;
-  /** Strictly acquire the returned UID; trusted UID mismatch is refused without touching its lock. */
+  /** Persists the real response UID, then strictly acquires that UID before service startup. */
   acquireBotLock(botUid: string): Promise<BotRegistrationLock>;
-  /** Atomically persists only a UID returned by the current registration call. */
+  /** Records only the UID returned by the current registration response. */
   rememberBotUid(botUid: string): Promise<void>;
-  /** Releases the gate only before registration starts or after lock and binding are durable. */
+  /** Releases the gate only before dispatch or after the response identity is durably recorded. */
   releaseGate(): Promise<void>;
 }
 
@@ -1230,7 +1254,7 @@ export interface ChannelServiceOptions {
   loopWebOrigin?: string;
   /** Legacy state-migration lock, released on shutdown; never authorizes Bot registration. */
   migrationLock?: { botUid: string; lock: LockHandle };
-  /** UID copied from legacy state; checked against the real registration response before state writes. */
+  /** UID from the legacy migration; a real-response mismatch is rejected before mutating the store. */
   stateMigrationBotUid?: string;
   /** Required before startup transport initialization; state UIDs and migration locks are not identity proof. */
   botRegistration?: BotRegistrationGuard;

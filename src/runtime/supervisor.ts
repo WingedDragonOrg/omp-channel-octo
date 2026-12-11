@@ -62,9 +62,12 @@ export interface SupervisorClient {
    * different working directory than the binary's directory.
    */
   detectExecutable(executablePath: string): Promise<SupervisorTarget[]>;
+  /** Stops exactly this named program; an explicit stop suppresses its autorestart. */
+  stop(target: SupervisorTarget): Promise<void>;
   restartArgv(target: SupervisorTarget, timeoutSeconds: number): string[];
   /** Detached restart used by the channel itself: the supervisor stops this process. */
   detachedRestartArgv(target: SupervisorTarget): string[];
+  stopArgv(target: SupervisorTarget): string[];
 }
 
 const DEFAULT_RUN_TIMEOUT_MS = 10_000;
@@ -385,6 +388,14 @@ export function createSupervisorClient(options: SupervisorClientOptions): Superv
       return matches;
     },
 
+
+    async stop(target: SupervisorTarget): Promise<void> {
+      await infallible(["-y", "stop", target.program]);
+    },
+
+    stopArgv(target: SupervisorTarget): string[] {
+      return [options.command, "-y", "stop", target.program];
+    },
 
     restartArgv(target: SupervisorTarget, timeoutSeconds: number): string[] {
       return [

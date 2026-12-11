@@ -18,6 +18,7 @@ export const OCO_HOME_DIRNAME = ".oco";
 export const DEFAULT_CONFIG_PATH = "~/.oco/config/config.json";
 export const DEFAULT_BOT_TOKEN_ENV = "OCTO_BOT_TOKEN";
 export const DEFAULT_API_URL = "https://im.deepminer.com.cn";
+const DEFAULT_OMP_COMMAND = "omp";
 
 /** `~/.oco`, the home of everything oco owns outside the checkout. */
 export function ocoHome(home = homedir()): string {
@@ -522,15 +523,18 @@ export function parseConfig(input: unknown, options: ConfigParseOptions = {}): A
   }
 
   const ownerId = optionalString(document.ownerId, "ownerId");
-  if (!Array.isArray(document.allowedGroupIds)) throw configError("allowedGroupIds 必须是字符串数组");
-  const allowedGroupIds = document.allowedGroupIds.map((value, index) =>
+  const configuredAllowedGroupIds = document.allowedGroupIds === undefined ? [] : document.allowedGroupIds;
+  if (!Array.isArray(configuredAllowedGroupIds)) throw configError("allowedGroupIds 必须是字符串数组");
+  const allowedGroupIds = configuredAllowedGroupIds.map((value, index) =>
     requireString(value, `allowedGroupIds[${index}]`),
   );
   if (new Set(allowedGroupIds).size !== allowedGroupIds.length) {
     throw configError("allowedGroupIds 不能重复");
   }
 
-  const ompCommand = requireString(document.ompCommand, "ompCommand");
+  const ompCommand = document.ompCommand === undefined
+    ? DEFAULT_OMP_COMMAND
+    : requireString(document.ompCommand, "ompCommand");
   const ompExtraArgs = document.ompExtraArgs === undefined ? [] : document.ompExtraArgs;
   if (!Array.isArray(ompExtraArgs) || ompExtraArgs.some((value) => typeof value !== "string")) {
     throw configError("ompExtraArgs 必须是字符串数组");

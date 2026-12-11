@@ -188,6 +188,16 @@ test("restart argv waits for health for the CLI and stays detached for the chann
   expect(client.detachedRestartArgv(target)).toEqual(["super", "-y", "restart", "omp-channel-octo"]);
 });
 
+test("stop command targets one named program", async () => {
+  const observed = supervisorRun(() => ({ code: 0, stdout: "", stderr: "" }));
+  const client = createSupervisorClient({ command: "super", run: observed.run });
+  const target = { kind: "super" as const, program: "legacy-channel" };
+  expect(client.stopArgv(target)).toEqual(["super", "-y", "stop", "legacy-channel"]);
+
+  await client.stop(target);
+
+  expect(observed.calls).toEqual([["-y", "stop", "legacy-channel"]]);
+});
 test("super failures surface the client's own message instead of an empty guess", async () => {
   const failing = clientWith(() => ({ code: 1, stdout: "", stderr: "error: no such program\n" }));
   await expect(failing.listPrograms()).rejects.toThrow(/no such program/);

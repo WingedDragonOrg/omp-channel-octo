@@ -8,6 +8,8 @@ import { asAppError } from "../errors.ts";
 import { isJsonRecord } from "../octo/type-guards.ts";
 
 const GATE_DATABASE_NAME = "registration-gate.sqlite";
+const PROCESS_LOCK_DATABASE_NAME = "registration-process-lock.sqlite";
+const SQLITE_PROCESS_LEASE = "sqlite-exclusive-v1";
 const GATE_PROTOCOL = "oco-registration-gate-v2";
 const GATE_SIZE_LIMIT = 16_384;
 const UUID_PATTERN = /^[a-f0-9-]{36}$/u;
@@ -25,6 +27,7 @@ export interface RegistrationGateRecord {
   phase: GatePhase;
   holderPid: number;
   holderInstance: string;
+  processLease?: typeof SQLITE_PROCESS_LEASE;
   fileDev: number;
   fileIno: number;
 }
@@ -33,6 +36,8 @@ export interface RegistrationGateHandle {
   readonly path: string;
   file: FileHandle;
   record: RegistrationGateRecord;
+  processDatabase?: Database | undefined;
+  deferredLegacyRecovery?: { identity: Stats; text: string } | undefined;
 }
 
 type GateSnapshot = {
@@ -46,6 +51,8 @@ type GateOptions = {
   path: string;
   uid: number;
   fingerprint: string;
+  /** Defers only legacy gates until an explicit, verified upgrade takeover. */
+  deferLegacyGateRecovery?: boolean;
   /** True only when this exact gate attempt has a durable binding completion proof. */
   canRecoverBoundAttempt(record: RegistrationGateRecord): Promise<boolean>;
 };
@@ -80,7 +87,7 @@ function parseGateRecord(value: unknown, identity: Stats): RegistrationGateRecor
     || !Number.isSafeInteger(value.holderPid)
     || value.holderPid < 2
     || typeof value.holderInstance !== "string"
-    || !UUID_PATTERN.test(value.holderInstance)
+    || ("processLease" in value && value.processLease !== SQLITE_PROCESS_LEASE)
     || typeof value.fileDev !== "number"
     || !Number.isSafeInteger(value.fileDev)
     || typeof value.fileIno !== "number"
@@ -100,6 +107,7 @@ function parseGateRecord(value: unknown, identity: Stats): RegistrationGateRecor
     phase: value.phase,
     holderPid: value.holderPid,
     holderInstance: value.holderInstance,
+    ...(value.processLease === SQLITE_PROCESS_LEASE ? { processLease: SQLITE_PROCESS_LEASE } : {}),
     fileDev: value.fileDev,
     fileIno: value.fileIno,
   };
@@ -235,6 +243,7 @@ async function createGate(path: string, uid: number, fingerprint: string): Promi
       phase: "not-dispatched",
       holderPid: process.pid,
       holderInstance: PROCESS_INSTANCE_ID,
+      processLease: SQLITE_PROCESS_LEASE,
       fileDev: identity.dev,
       fileIno: identity.ino,
     };
@@ -327,49 +336,139 @@ async function runLocked<T>(
     database.close();
   }
 }
+async function acquireRegistrationProcessLock(path: string, uid: number): Promise<Database> {
+  const databasePath = join(dirname(path), PROCESS_LOCK_DATABASE_NAME);
+  await ensureGateDatabase(databasePath, uid);
+  const database = new Database(databasePath);
+  try {
+    database.exec("PRAGMA busy_timeout = 100; BEGIN EXCLUSIVE");
+    return database;
+  } catch (error) {
+    database.close();
+    throw gateConflict("另一个注册进程仍持有 SQLite 进程锁");
+  }
+}
+
+async function releaseRegistrationProcessLock(database: Database): Promise<void> {
+  try {
+    database.exec("ROLLBACK");
+  } finally {
+    database.close();
+  }
+}
+
 
 export async function acquireRegistrationGate(options: GateOptions): Promise<RegistrationGateHandle> {
-  return runLocked(options.path, options.uid, async () => {
-    let current = await createGate(options.path, options.uid, options.fingerprint);
-    if (current !== undefined) return current;
+  const processDatabase = await acquireRegistrationProcessLock(options.path, options.uid);
+  try {
+    const gate = await runLocked(options.path, options.uid, async () => {
+      let current = await createGate(options.path, options.uid, options.fingerprint);
+      if (current !== undefined) return current;
 
-    const snapshot = await readGate(options.path);
-    try {
-      if (snapshot.record.platform !== process.platform || snapshot.record.uid !== options.uid) {
-        throw gateConflict("注册门属于其他 OS 账号或平台，拒绝恢复");
-      }
-      if (await processAlive(snapshot.record.holderPid)) {
-        throw gateConflict(`持有者仍存活（PID ${snapshot.record.holderPid}）`);
-      }
-      const unchanged = await readGate(options.path);
+      const snapshot = await readGate(options.path);
+      let retainedSnapshot = false;
       try {
-        if (
-          !sameFile(snapshot.identity, unchanged.identity)
-          || snapshot.text !== unchanged.text
-          || await processAlive(snapshot.record.holderPid)
-        ) {
-          throw gateConflict("持有者或文件身份在核验期间发生变化");
+        if (snapshot.record.platform !== process.platform || snapshot.record.uid !== options.uid) {
+          throw gateConflict("注册门属于其他 OS 账号或平台，拒绝恢复");
+        }
+        const oldProtocolOwner = snapshot.record.processLease !== SQLITE_PROCESS_LEASE;
+        const mayDeferLegacy = options.deferLegacyGateRecovery === true
+          && snapshot.record.fingerprint === options.fingerprint;
+        let oldOwnerAlive = oldProtocolOwner && await processAlive(snapshot.record.holderPid);
+        const unchanged = await readGate(options.path);
+        try {
+          if (!sameFile(snapshot.identity, unchanged.identity) || snapshot.text !== unchanged.text) {
+            throw gateConflict("持有者或文件身份在核验期间发生变化");
+          }
+          if (oldProtocolOwner) oldOwnerAlive = await processAlive(snapshot.record.holderPid);
+        } finally {
+          await unchanged.file.close();
+        }
+
+        const deferredGate = (): RegistrationGateHandle => {
+          retainedSnapshot = true;
+          return {
+            path: options.path,
+            file: snapshot.file,
+            record: snapshot.record,
+            deferredLegacyRecovery: { identity: snapshot.identity, text: snapshot.text },
+          };
+        };
+        if (oldOwnerAlive) {
+          if (mayDeferLegacy) return deferredGate();
+          throw gateConflict(`旧版持有者仍存活（PID ${snapshot.record.holderPid}）`);
+        }
+        if (oldProtocolOwner && mayDeferLegacy && snapshot.record.phase === "pending") {
+          return deferredGate();
+        }
+        const recoverable = snapshot.record.phase === "not-dispatched"
+          || (!oldProtocolOwner && snapshot.record.phase === "pending")
+          || await options.canRecoverBoundAttempt(snapshot.record);
+        if (!recoverable) {
+          if (mayDeferLegacy) return deferredGate();
+          throw gateConflict("旧版注册结果未确认，且没有可恢复的绑定完成证据");
+        }
+        if (!(await retireGate(snapshot, options.path))) {
+          throw gateConflict("注册门在恢复期间已被接管");
         }
       } finally {
-        await unchanged.file.close();
+        if (!retainedSnapshot) await snapshot.file.close();
       }
 
-      const recoverable = snapshot.record.phase === "not-dispatched"
-        || await options.canRecoverBoundAttempt(snapshot.record);
-      if (!recoverable) {
-        throw gateConflict("注册已派发但没有本次 attempt 的绑定完成证据");
+      current = await createGate(options.path, options.uid, options.fingerprint);
+      if (current === undefined) throw gateConflict("另一个进程已取得恢复后的注册门");
+      return current;
+    });
+    gate.processDatabase = processDatabase;
+    return gate;
+  } catch (error) {
+    await releaseRegistrationProcessLock(processDatabase).catch(() => {});
+    throw error;
+  }
+}
+
+/** Replaces a deferred legacy gate only after the caller's verified takeover has stopped its owner. */
+export async function recoverDeferredLegacyRegistrationGate(
+  gate: RegistrationGateHandle,
+  fingerprint: string,
+): Promise<void> {
+  const deferred = gate.deferredLegacyRecovery;
+  if (deferred === undefined) return;
+  if (gate.processDatabase === undefined) throw gateConflict("当前进程未持有注册进程租约");
+  if (gate.record.fingerprint !== fingerprint || gate.record.processLease !== undefined) {
+    throw gateConflict("旧版注册门与当前 token 身份不一致，拒绝升级恢复");
+  }
+  const replacement = await runLocked(gate.path, gate.record.uid, async () => {
+    const snapshot = await readGate(gate.path);
+    try {
+      if (
+        !sameFile(deferred.identity, snapshot.identity)
+        || snapshot.text !== deferred.text
+        || snapshot.record.platform !== process.platform
+        || snapshot.record.uid !== gate.record.uid
+        || snapshot.record.fingerprint !== fingerprint
+        || snapshot.record.processLease !== undefined
+      ) {
+        throw gateConflict("旧版注册门在接管期间发生变化，拒绝恢复");
       }
-      if (!(await retireGate(snapshot, options.path))) {
-        throw gateConflict("注册门在恢复期间已被接管");
+      if (await processAlive(snapshot.record.holderPid)) {
+        throw gateConflict(`旧版注册门持有者仍存活（PID ${snapshot.record.holderPid}）`);
+      }
+      if (!(await retireGate(snapshot, gate.path))) {
+        throw gateConflict("旧版注册门在升级恢复期间已被接管");
       }
     } finally {
       await snapshot.file.close();
     }
-
-    current = await createGate(options.path, options.uid, options.fingerprint);
-    if (current === undefined) throw gateConflict("另一个进程已取得恢复后的注册门");
-    return current;
+    const created = await createGate(gate.path, gate.record.uid, fingerprint);
+    if (created === undefined) throw gateConflict("另一个进程已取得升级后的注册门");
+    return created;
   });
+  const previousFile = gate.file;
+  gate.file = replacement.file;
+  gate.record = replacement.record;
+  gate.deferredLegacyRecovery = undefined;
+  await previousFile.close();
 }
 
 export async function markRegistrationPending(gate: RegistrationGateHandle): Promise<void> {
@@ -446,6 +545,7 @@ export async function markRegistrationPending(gate: RegistrationGateHandle): Pro
 }
 
 export async function releaseRegistrationGate(gate: RegistrationGateHandle): Promise<boolean> {
+  if (gate.deferredLegacyRecovery !== undefined) return false;
   return runLocked(gate.path, gate.record.uid, async () => {
     const snapshot = await readGate(gate.path);
     try {
@@ -460,7 +560,14 @@ export async function releaseRegistrationGate(gate: RegistrationGateHandle): Pro
   });
 }
 
+
 export async function closeRegistrationGate(gate: RegistrationGateHandle): Promise<void> {
-  await gate.file.close();
+  const processDatabase = gate.processDatabase;
+  gate.processDatabase = undefined;
+  try {
+    await gate.file.close();
+  } finally {
+    if (processDatabase !== undefined) await releaseRegistrationProcessLock(processDatabase);
+  }
 }
 

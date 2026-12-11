@@ -1,17 +1,23 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, test } from "bun:test";
 import type { BotRegistrationGuard, BotRegistrationLock } from "../src/contracts.ts";
 import { createBotRegistrationGuard } from "../src/runtime/registration-guard.ts";
+import { acquireBotLock, botLockDatabasePath, legacyBotLockPath } from "../src/runtime/bot-lock.ts";
 import { cliEnvironment } from "./fixtures/cli-process.ts";
 import { createIsolatedHome, guardOptions, type IsolatedHome } from "./fixtures/registration-test-home.ts";
-import { waitForFixture } from "./fixtures/octo-protocol-server.ts";
+import {
+  createFixtureRegistrationBarrier,
+  createOctoProtocolFixture,
+  waitForFixture,
+} from "./fixtures/octo-protocol-server.ts";
 
 const CHECKOUT_ROOT = resolve(import.meta.dir, "..");
 const REGISTRATION_GUARD_MODULE = new URL("../src/runtime/registration-guard.ts", import.meta.url).href;
+const OCTO_TRANSPORT_MODULE = new URL("../src/octo/index.ts", import.meta.url).href;
 type GuardHolder = { child: Bun.Subprocess; readyPath: string };
 
 async function startGuardHolder(
@@ -170,7 +176,7 @@ test("a SIGKILL before atomic phase publication leaves a complete pre-dispatch g
     await rm(home.path, { recursive: true, force: true });
   }
 }, 15_000);
-test("a pending gate recovers only after this attempt's durable binding proof", async () => {
+test("a pending gate recovers after SIGKILL and retains this attempt's durable binding proof", async () => {
   const home = await createIsolatedHome("oco-registration-binding-proof-");
   const token = "binding-proof-fixture-token";
   const botUid = "binding-proof-bot";
@@ -215,21 +221,105 @@ test("a pending gate recovers only after this attempt's durable binding proof", 
     await rm(home.path, { recursive: true, force: true });
   }
 }, 15_000);
-test("an unresolved registration attempt leaves a stale gate instead of permitting a retry", async () => {
-  const root = await mkdtemp(join(tmpdir(), "oco-registration-unknown-result-"));
-  const botLockDirectory = join(root, "bot-locks");
-  await mkdir(botLockDirectory, { recursive: true });
+test("an unresolved legacy-protocol registration attempt stays pending after its owner exits", async () => {
+  const home = await createIsolatedHome("oco-registration-unknown-result-");
+  const token = "legacy-unresolved-fixture-token";
+  const gatePath = join(home.path, ".oco", "registration", "registration.gate");
+  let holder: GuardHolder | undefined;
   try {
-    const guard = await createBotRegistrationGuard(guardOptions(root, botLockDirectory));
-    expect(await guard.prepareRegistration()).toBeUndefined();
-    await guard.beginRegistration();
-    await expect(guard.releaseGate()).rejects.toThrow("保留注册门");
-    const gateText = await readFile(join(root, ".oco", "registration", "registration.gate"), "utf8");
-    expect(gateText).not.toContain("local-fixture-token");
-    await expect(createBotRegistrationGuard(guardOptions(root, botLockDirectory))).rejects.toThrow("注册门已被占用");
-    expect(await readFile(join(root, ".oco", "registration", "registration.gate"), "utf8")).toBe(gateText);
+    holder = await startGuardHolder(home, token, "pending");
+    const gate = JSON.parse(await readFile(gatePath, "utf8")) as Record<string, unknown>;
+    expect(gate.phase).toBe("pending");
+    expect(gate.processLease).toBe("sqlite-exclusive-v1");
+    holder.child.kill("SIGKILL");
+    await holder.child.exited;
+    holder = undefined;
+
+    const dead = Bun.spawn([process.execPath, "-e", "process.exit(0)"], {
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    await dead.exited;
+    delete gate.processLease;
+    gate.holderPid = dead.pid;
+    gate.holderInstance = randomUUID();
+    const legacyGateText = JSON.stringify(gate);
+    await writeFile(gatePath, legacyGateText, { encoding: "utf8", mode: 0o600 });
+
+    const gateText = await readFile(gatePath, "utf8");
+    expect(gateText).not.toContain(token);
+    await expect(createBotRegistrationGuard(
+      guardOptions(home.path, home.temporaryDirectory, "http://127.0.0.1:12345", token),
+    )).rejects.toThrow("旧版注册结果未确认");
+    expect(await readFile(gatePath, "utf8")).toBe(gateText);
   } finally {
-    await rm(root, { recursive: true, force: true });
+    if (holder !== undefined && holder.child.exitCode === null) {
+      holder.child.kill("SIGKILL");
+      await holder.child.exited;
+    }
+    await rm(home.path, { recursive: true, force: true });
+  }
+});
+test("legacy gate deferral needs the matching identity and a verified takeover", async () => {
+  const home = await createIsolatedHome("oco-registration-legacy-defer-");
+  const token = "legacy-defer-fixture-token";
+  const apiUrl = "http://127.0.0.1:12345";
+  const gatePath = join(home.path, ".oco", "registration", "registration.gate");
+  let holder: GuardHolder | undefined;
+  let guard: Awaited<ReturnType<typeof createBotRegistrationGuard>> | undefined;
+  try {
+    holder = await startGuardHolder(home, token, "pending");
+    const gate = JSON.parse(await readFile(gatePath, "utf8")) as Record<string, unknown>;
+    holder.child.kill("SIGKILL");
+    await holder.child.exited;
+    holder = undefined;
+    const dead = Bun.spawn([process.execPath, "-e", "process.exit(0)"], {
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    await dead.exited;
+    delete gate.processLease;
+    gate.holderPid = dead.pid;
+    gate.holderInstance = randomUUID();
+    let gateText = JSON.stringify(gate);
+    await writeFile(gatePath, gateText, { encoding: "utf8", mode: 0o600 });
+
+    await expect(createBotRegistrationGuard({
+      ...guardOptions(home.path, home.temporaryDirectory, apiUrl, "different-token"),
+      deferLegacyGateRecovery: true,
+    })).rejects.toThrow();
+    expect(await readFile(gatePath, "utf8")).toBe(gateText);
+
+    guard = await createBotRegistrationGuard({
+      ...guardOptions(home.path, home.temporaryDirectory, apiUrl, token),
+      deferLegacyGateRecovery: true,
+    });
+    await expect(guard.prepareRegistration()).rejects.toThrow("显式 start");
+    await guard.releaseGate();
+    guard = undefined;
+    expect(await readFile(gatePath, "utf8")).toBe(gateText);
+
+    gate.holderPid = process.pid;
+    gate.holderInstance = randomUUID();
+    gateText = JSON.stringify(gate);
+    await writeFile(gatePath, gateText, { encoding: "utf8", mode: 0o600 });
+    guard = await createBotRegistrationGuard({
+      ...guardOptions(home.path, home.temporaryDirectory, apiUrl, token),
+      deferLegacyGateRecovery: true,
+    });
+    await expect(guard.prepareRegistration()).rejects.toThrow("显式 start");
+    await guard.releaseGate();
+    guard = undefined;
+    expect(await readFile(gatePath, "utf8")).toBe(gateText);
+  } finally {
+    await guard?.releaseGate().catch(() => {});
+    if (holder !== undefined && holder.child.exitCode === null) {
+      holder.child.kill("SIGKILL");
+      await holder.child.exited;
+    }
+    await rm(home.path, { recursive: true, force: true });
   }
 });
 test("a gate with a dead PID is treated as an unresolved crash, not reclaimed", async () => {
@@ -250,12 +340,123 @@ test("a gate with a dead PID is treated as an unresolved crash, not reclaimed", 
     await rm(root, { recursive: true, force: true });
   }
 });
-test("SIGKILL after durable UID binding safely reclaims paired stable and compatibility locks", async () => {
+test("explicit migration invokes empty-lock takeover so other TMPDIR contenders can be scanned", async () => {
+  const home = await createIsolatedHome("oco-registration-empty-legacy-lock-");
+  let guard: BotRegistrationGuard | undefined;
+  let lock: BotRegistrationLock | undefined;
+  let observedLocks: number | undefined;
+  try {
+    guard = await createBotRegistrationGuard(
+      guardOptions(home.path, home.temporaryDirectory, "http://127.0.0.1:12345", "empty-lock-migration-token"),
+    );
+    lock = await guard.prepareRegistration("empty-lock-migration-bot", async (_botUid, locks) => {
+      observedLocks = locks.length;
+      return locks;
+    });
+    expect(observedLocks).toBe(0);
+    expect(lock).toBeDefined();
+  } finally {
+    if (lock !== undefined) await lock.release().catch(() => {});
+    await guard?.releaseGate().catch(() => {});
+    await rm(home.path, { recursive: true, force: true });
+  }
+});
+test("unknown UID read-only legacy check runs before registration dispatch", async () => {
+  const home = await createIsolatedHome("oco-registration-unknown-preflight-");
+  let guard: BotRegistrationGuard | undefined;
+  const token = "unknown-preflight-token";
+  const apiUrl = "http://127.0.0.1:12345";
+  try {
+    guard = await createBotRegistrationGuard(guardOptions(home.path, home.temporaryDirectory, apiUrl, token));
+    let observed: { botUid: string | undefined; fingerprint: string } | undefined;
+    await expect(guard.prepareRegistration(undefined, undefined, async (botUid, fingerprint) => {
+      observed = { botUid, fingerprint };
+      throw new Error("legacy identity is unknown");
+    })).rejects.toThrow("legacy identity is unknown");
+    expect(observed).toEqual({
+      botUid: undefined,
+      fingerprint: createHash("sha256")
+        .update("oco-registration-v1\0", "utf8")
+        .update(apiUrl, "utf8")
+        .update("\0", "utf8")
+        .update(token, "utf8")
+        .digest("hex"),
+    });
+    const gate = JSON.parse(await readFile(join(home.path, ".oco", "registration", "registration.gate"), "utf8"));
+    expect(gate.phase).toBe("not-dispatched");
+  } finally {
+    await guard?.releaseGate().catch(() => {});
+    await rm(home.path, { recursive: true, force: true });
+  }
+});
+
+
+test("SIGKILL after a real registration POST releases a new-protocol pending gate", async () => {
+  const home = await createIsolatedHome("oco-registration-dispatched-sigkill-");
+  const barrier = createFixtureRegistrationBarrier();
+  const fixture = await createOctoProtocolFixture({ registrationBarrier: barrier });
+  const gatePath = join(home.path, ".oco", "registration", "registration.gate");
+  const childScript = `
+    import { createBotRegistrationGuard } from ${JSON.stringify(REGISTRATION_GUARD_MODULE)};
+    import { createOctoTransport } from ${JSON.stringify(OCTO_TRANSPORT_MODULE)};
+    const guard = await createBotRegistrationGuard({
+      apiUrl: ${JSON.stringify(fixture.apiUrl)},
+      botToken: ${JSON.stringify(fixture.botToken)},
+      accountHome: ${JSON.stringify(home.path)},
+      botLockDirectory: ${JSON.stringify(home.temporaryDirectory)},
+    });
+    await guard.prepareRegistration();
+    await guard.beginRegistration();
+    const transport = createOctoTransport({
+      apiUrl: ${JSON.stringify(fixture.apiUrl)},
+      botToken: ${JSON.stringify(fixture.botToken)},
+    });
+    await transport.initialize();
+  `;
+  const child = Bun.spawn([process.execPath, "-e", childScript], {
+    cwd: CHECKOUT_ROOT,
+    env: cliEnvironment(home.path, { TMPDIR: home.temporaryDirectory }),
+    stdin: "ignore",
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  let guard: BotRegistrationGuard | undefined;
+  try {
+    await barrier.entered;
+    expect(fixture.registerRequests).toHaveLength(1);
+    expect(JSON.parse(await readFile(gatePath, "utf8"))).toMatchObject({
+      phase: "pending",
+      processLease: "sqlite-exclusive-v1",
+    });
+    child.kill("SIGKILL");
+    await child.exited;
+    barrier.release();
+
+    guard = await createBotRegistrationGuard(
+      guardOptions(home.path, home.temporaryDirectory, fixture.apiUrl, fixture.botToken),
+    );
+    expect(await guard.prepareRegistration()).toBeUndefined();
+    const recovered = JSON.parse(await readFile(gatePath, "utf8")) as Record<string, unknown>;
+    expect(recovered).toMatchObject({ phase: "not-dispatched", processLease: "sqlite-exclusive-v1" });
+    expect(recovered.attempt).not.toBeUndefined();
+    await guard.releaseGate();
+    guard = undefined;
+  } finally {
+    child.kill("SIGKILL");
+    await child.exited.catch(() => {});
+    barrier.release();
+    await fixture.close();
+    await guard?.releaseGate().catch(() => {});
+    await rm(home.path, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test("SIGKILL releases a bound Bot's SQLite lease and safely recovers the registration gate", async () => {
   const home = await createIsolatedHome("oco-registration-sigkill-");
   const botUid = "sigkill-local-fixture-bot";
-  const lockName = `${createHash("sha256").update(botUid, "utf8").digest("hex")}.lock`;
-  const stablePath = join(home.path, ".oco", "registration", "bot-locks", lockName);
-  const compatibilityPath = join(home.temporaryDirectory, lockName);
+  const stableDirectory = join(home.path, ".oco", "registration", "bot-locks");
+  const stablePath = botLockDatabasePath(botUid, stableDirectory);
+  const compatibilityPath = legacyBotLockPath(botUid, home.temporaryDirectory);
   const token = "sigkill-local-fixture-token";
   const childScript = `
     import { createBotRegistrationGuard } from ${JSON.stringify(REGISTRATION_GUARD_MODULE)};
@@ -313,21 +514,14 @@ test("SIGKILL after durable UID binding safely reclaims paired stable and compat
       return undefined;
     }, 5_000, "lock owner did not persist its registration locks");
 
-    const stable = JSON.parse(await readFile(stablePath, "utf8")) as {
-      pid?: unknown;
-      processInstanceId?: unknown;
-      nonce?: unknown;
-    };
-    const compatibility = JSON.parse(await readFile(compatibilityPath, "utf8")) as Record<string, unknown>;
-    expect(stable.pid).toBe(owner.pid);
-    expect(compatibility.ownerPid).toBe(owner.pid);
-    expect(compatibility.processInstanceId).toBe(stable.processInstanceId);
-    expect(compatibility.nonce).toBe(stable.nonce);
-    expect(compatibility).not.toHaveProperty("pid");
+    expect(await lstat(stablePath).then(info => info.isFile())).toBe(true);
+    await expect(lstat(compatibilityPath)).rejects.toThrow();
 
     owner.kill("SIGKILL");
     await owner.exited;
     await outputPump;
+    const afterCrash = await acquireBotLock(botUid, stableDirectory);
+    await afterCrash.release();
 
     recoveredGuard = await createBotRegistrationGuard(
       guardOptions(home.path, home.temporaryDirectory, "http://127.0.0.1:12345", token),
@@ -335,20 +529,16 @@ test("SIGKILL after durable UID binding safely reclaims paired stable and compat
     expect(recoveredGuard.trustedBotUid).toBe(botUid);
     recoveredLock = await recoveredGuard.prepareRegistration();
     expect(recoveredLock).toBeDefined();
-    expect(JSON.parse(await readFile(stablePath, "utf8"))).toMatchObject({ pid: process.pid, botUid });
-    const recoveredCompatibility = JSON.parse(await readFile(compatibilityPath, "utf8")) as Record<string, unknown>;
-    expect(recoveredCompatibility).toMatchObject({
-      ownerPid: process.pid,
-      botUid,
-    });
-    expect(recoveredCompatibility).not.toHaveProperty("pid");
+    await expect(acquireBotLock(botUid, stableDirectory)).rejects.toThrow();
 
     await recoveredLock!.release();
     recoveredLock = undefined;
     await recoveredGuard.releaseGate();
     recoveredGuard = undefined;
-    await expect(readFile(stablePath, "utf8")).rejects.toThrow();
-    await expect(readFile(compatibilityPath, "utf8")).rejects.toThrow();
+    const afterRelease = await acquireBotLock(botUid, stableDirectory);
+    await afterRelease.release();
+    expect(await lstat(stablePath).then(info => info.isFile())).toBe(true);
+    await expect(lstat(compatibilityPath)).rejects.toThrow();
   } finally {
     if (owner !== undefined && owner.exitCode === null) {
       owner.kill("SIGKILL");
@@ -394,39 +584,72 @@ test("SIGKILL before registration dispatch reclaims the same-account pre-dispatc
     await rm(home.path, { recursive: true, force: true });
   }
 }, 15_000);
-test("a prior binding cannot prove completion of a later pending registration attempt", async () => {
+test("a previous binding does not complete a later pending attempt; a dead new-protocol lease is recoverable", async () => {
   const home = await createIsolatedHome("oco-registration-attempt-proof-");
   const apiUrl = "http://127.0.0.1:12345";
   const botToken = "pending-attempt-fixture-token";
   const botUid = "pending-attempt-bot";
+  let seed: BotRegistrationGuard | undefined;
+  let seedLock: BotRegistrationLock | undefined;
   let holder: GuardHolder | undefined;
+  let recoveredGuard: BotRegistrationGuard | undefined;
+  let recoveredLock: BotRegistrationLock | undefined;
   try {
-    const seed = await createBotRegistrationGuard(guardOptions(home.path, home.temporaryDirectory, apiUrl, botToken));
+    seed = await createBotRegistrationGuard(guardOptions(home.path, home.temporaryDirectory, apiUrl, botToken));
     await seed.prepareRegistration();
     await seed.beginRegistration();
-    const seedLock = await seed.acquireBotLock(botUid);
+    seedLock = await seed.acquireBotLock(botUid);
     await seed.rememberBotUid(botUid);
+    const bindingPath = join(home.path, ".oco", "registration", "bindings.json");
+    const previousCompletion = (JSON.parse(await readFile(bindingPath, "utf8")) as {
+      completion?: { attempt?: string };
+    }).completion?.attempt;
+    expect(previousCompletion).toBeDefined();
     await seed.releaseGate();
+    seed = undefined;
     await seedLock.release();
+    seedLock = undefined;
+
     holder = await startGuardHolder(home, botToken, "pending");
     const gatePath = join(home.path, ".oco", "registration", "registration.gate");
-    const pendingGate = await readFile(gatePath, "utf8");
-    expect(JSON.parse(pendingGate)).toMatchObject({ phase: "pending", fingerprint: expect.any(String) });
+    const pendingGate = JSON.parse(await readFile(gatePath, "utf8")) as Record<string, unknown>;
+    expect(pendingGate).toMatchObject({
+      phase: "pending",
+      fingerprint: expect.any(String),
+      processLease: "sqlite-exclusive-v1",
+    });
+    expect(pendingGate.attempt).not.toBe(previousCompletion);
 
     holder.child.kill("SIGKILL");
     await holder.child.exited;
+    holder = undefined;
 
-    await expect(createBotRegistrationGuard(guardOptions(home.path, home.temporaryDirectory, apiUrl, botToken)))
-      .rejects.toThrow("注册门已被占用");
-    expect(await readFile(gatePath, "utf8")).toBe(pendingGate);
-    const lockName = `${createHash("sha256").update(botUid, "utf8").digest("hex")}.lock`;
-    await expect(readFile(join(home.path, ".oco", "registration", "bot-locks", lockName), "utf8"))
-      .resolves.toContain(botUid);
+    recoveredGuard = await createBotRegistrationGuard(guardOptions(home.path, home.temporaryDirectory, apiUrl, botToken));
+    expect(recoveredGuard.trustedBotUid).toBe(botUid);
+    recoveredLock = await recoveredGuard.prepareRegistration();
+    expect(recoveredLock).toBeDefined();
+    const recoveredGate = JSON.parse(await readFile(gatePath, "utf8")) as Record<string, unknown>;
+    expect(recoveredGate).toMatchObject({ phase: "not-dispatched" });
+    expect(recoveredGate.attempt).not.toBe(pendingGate.attempt);
+    const bindings = JSON.parse(await readFile(bindingPath, "utf8")) as {
+      completion?: { attempt?: string };
+    };
+    expect(bindings.completion?.attempt).toBe(previousCompletion);
+    expect(bindings.completion?.attempt).not.toBe(recoveredGate.attempt);
+
+    await recoveredLock!.release();
+    recoveredLock = undefined;
+    await recoveredGuard.releaseGate();
+    recoveredGuard = undefined;
   } finally {
+    if (seedLock !== undefined) await seedLock.release().catch(() => {});
+    await seed?.releaseGate().catch(() => {});
     if (holder?.child.exitCode === null) {
       holder.child.kill("SIGKILL");
       await holder.child.exited;
     }
+    await recoveredLock?.release().catch(() => {});
+    await recoveredGuard?.releaseGate().catch(() => {});
     await rm(home.path, { recursive: true, force: true });
   }
 }, 15_000);
@@ -491,9 +714,11 @@ test("a known independent Bot recovers a bound gate without touching the other B
   const botAUid = "independent-bot-a";
   const botBToken = "independent-bot-b-token";
   const botBUid = "independent-bot-b";
-  const lockNameA = `${createHash("sha256").update(botAUid, "utf8").digest("hex")}.lock`;
-  const stablePathA = join(home.path, ".oco", "registration", "bot-locks", lockNameA);
-  const compatibilityPathA = join(home.temporaryDirectory, lockNameA);
+  const stablePathA = botLockDatabasePath(
+    botAUid,
+    join(home.path, ".oco", "registration", "bot-locks"),
+  );
+  const compatibilityPathA = legacyBotLockPath(botAUid, home.temporaryDirectory);
   let holder: GuardHolder | undefined;
   let recoveredGuard: BotRegistrationGuard | undefined;
   let recoveredLock: BotRegistrationLock | undefined;
@@ -517,8 +742,8 @@ test("a known independent Bot recovers a bound gate without touching the other B
     holder = await startGuardHolder(home, botAToken, "bound", botAUid);
     holder.child.kill("SIGKILL");
     await holder.child.exited;
-    const stableBefore = await readFile(stablePathA, "utf8");
-    const compatibilityBefore = await readFile(compatibilityPathA, "utf8");
+    const stableBefore = await lstat(stablePathA);
+    expect(existsSync(compatibilityPathA)).toBe(false);
 
     recoveredGuard = await createBotRegistrationGuard(
       guardOptions(home.path, home.temporaryDirectory, apiUrl, botBToken),
@@ -526,8 +751,10 @@ test("a known independent Bot recovers a bound gate without touching the other B
     expect(recoveredGuard.trustedBotUid).toBe(botBUid);
     recoveredLock = await recoveredGuard.prepareRegistration();
     expect(recoveredLock).toBeDefined();
-    expect(await readFile(stablePathA, "utf8")).toBe(stableBefore);
-    expect(await readFile(compatibilityPathA, "utf8")).toBe(compatibilityBefore);
+    const stableAfter = await lstat(stablePathA);
+    expect(stableAfter.dev).toBe(stableBefore.dev);
+    expect(stableAfter.ino).toBe(stableBefore.ino);
+    expect(existsSync(compatibilityPathA)).toBe(false);
     await recoveredLock!.release();
     recoveredLock = undefined;
     await recoveredGuard.releaseGate();

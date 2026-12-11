@@ -20,12 +20,13 @@ channel 的日常操作目前散落在四处：`bun run src/cli.ts serve --confi
 - 移除 `restart.command` 配置项，聊天内 `/restart`、`channel_control.restart` 与 `oco restart` 共用探测。
 - launchd plist 的 stdout/stderr 路径改到 `~/.oco/logs/`。
 - 删除 `restart.sh`；同步主规格、`AGENTS.md` 与运维 skill。
+- 默认 stateDir 首次升级时安全迁移旧 SQLite 状态库并保留源数据。
 
 ### 不包含
 
 - 一次调用执行多条子命令（批量）。
 - launchd 守护类型的实现（接口预留，本期探测不到即明确报错）。
-- 状态目录迁移：SQLite 与附件仍在 `~/.local/state/omp-channel-octo`。
+- 删除旧状态库或附件（升级只复制 SQLite 快照，保留源数据）。
 - channel 内既有命令（`/new`、`/reset`、`/move`、`/cancel`、`/status`、`/help`）语义变更。
 - 日志远程上报、结构化解析、按大小切分。
 
@@ -33,9 +34,10 @@ channel 的日常操作目前散落在四处：`bun run src/cli.ts serve --confi
 
 - `super add`/`super update` 不暴露按服务指定日志路径的参数（stack 里存在 `stdout_logfile`/`stderr_logfile` 字段，但默认 null），服务日志实际写在 `~/.super/logs/<id>.out|.err` 且不轮转；因此 oco 的日志读取只依赖自持文件，Super 那份捕获只是副产品。
 - 探测可用的 Super 数据面：`super export --format json` 给出全部程序的 `name`/`command`/`args`/`cwd`；`super info <program>` 给出 `State:`/`PID:`/`Full Cmd:`/`CWD:`；`super list` 给出程序名与 PID。三者都是本机 CLI 调用，没有稳定的 JSON 状态接口。
-- `start`、`run` 与 `check` 在注册前经统一原子注册门协调；可信绑定按当前 API/token 指纹定位，先独占对应 Bot；身份未知时不猜测旧状态盘中的 uid，只有确认没有在线或状态不可判定的 Bot 锁，才允许在注册门内首次注册并保存真实身份。
-- 注册门记录版本化持久化当前 OS 平台与 UID、凭据指纹、attempt、持有进程及 gate 文件 dev/inode；gate 文件阶段只区分未派发与已派发待确认，绑定已落盘由 `bindings.json` 中与同 attempt/fingerprint/UID 匹配的完成证据独立证明，不需改写 gate。SQLite `BEGIN IMMEDIATE` 串行化检查、回收与创建；只有确认旧持有进程已退出且文件身份未变，未派发 gate 或具有同 attempt 绑定证据的 gate 才可回收。未知、活锁、部分记录与旧格式均拒绝猜测；绑定完成证据不能由既有 UID 映射冒认。
-- 新版本的全局注册门、可信绑定与稳定 UID 锁位于当前 OS 账号 canonical home 下的共享 `~/.oco/registration/`，通过系统账号 UID/euid 校验确定，不受 `HOME`/`TMPDIR` 影响。既有 `.oco` 仅验证 owner、非 symlink 且不允许 group/other 写（可保留 `0755`），不修改其权限；注册目录和 stable lock 子目录必须私有，缺失时按 `0700` 新建，既有权限不安全则拒绝。新版本同时持有当前进程 `TMPDIR` 下的旧版兼容锁，以保护同一旧临时目录中的可见实例；无法通过当前 `TMPDIR` 找到的旧版实例不作跨环境兼容承诺。
+- `start`、`run` 与 `check` 在注册前经统一注册门协调；OS/SQLite 独占租约按真实 Bot UID 隔离，持有到绑定完成及 channel 服务停止。旧 state 库 UID 仅是迁移候选，不能证明 token 身份；只有本次 Octo 注册响应中的真实 UID 能建立 token 绑定。
+- gate SQLite 事务串行化注册请求的发布、完成证据和恢复；Bot 独占租约使用每 UID 的 SQLite `BEGIN EXCLUSIVE` 连接，进程退出（包括 SIGKILL）即释放。SQLite 文件会持久存在，文件存在不代表锁仍被持有。新协议 pending gate 在 holder 退出且新进程成功取得对应 SQLite gate lease 后可恢复；旧协议 pending 请求若无本次完成证据默认 fail closed，未派发 gate 在 owner 退出后可安全回收。唯一恢复例外是显式 `start` 的受控升级（默认状态迁移，或当前配置 stateDir 已有有效 `channel.sqlite` 的首次绑定）：必须匹配当前 API+token 指纹，在新注册进程租约与候选 Bot 租约持有期间，以数据库 UID 为候选完成同 Bot 旧 channel/重启源的受控 quiesce，并再次确认旧 gate 身份不变且 holder 已退出，才可隔离旧尝试并建立新尝试；真实注册响应仍须匹配候选 UID 才使用旧数据，不从 UID 推断 token 绑定。已绑定 Bot 的普通 `start` 没有旧锁或待恢复门时只依赖新租约，不做全局旧版扫描。
+- 旧版 PID 锁只在显式 `start` 升级中处理：默认状态迁移，或对当前配置 stateDir 中有效数据库的首次绑定（自定义 stateDir 与无旧 source 的默认目标均不复制/覆盖数据库）。必须核实用于接管的数据库 UID、精确锁 inode、对应监督程序来源，并完成跨 checkout/AOT 的同 Bot 旧 CLI contender 扫描。`run` 不查询 Supervisor，只作本机可识别 channel CLI 进程的只读扫描，并依赖精确 Bot SQLite 租约阻止新协议重复实例；`check` 可只读核验本机进程与 Supervisor。二者都不停止旧 channel；旧活动来源身份未知或扫描不完整时拒绝注册并保留原数据和锁。已知不同 Bot UID 可排除；相同 API+token 指纹是正向证据，指纹不匹配不能单独证明是不同 Bot。
+- 当前配置 stateDir 已有 SQLite 状态库但 `meta` 表或 `meta.bot_uid` 行缺失时，视为 UID 未知而非直接损坏：不得从 `session_context_ledger` 或其他表猜 UID；必须以 `undefined` 候选做本机只读旧活动核验，通过后才可发送真实注册请求，并保留原库全部表和行。未知 UID 不允许自动接管旧 channel 或恢复旧 pending gate；发现活动旧 channel、无法核验或无法安全串行注册时仍 fail closed。`meta` 对象类型/列结构错误、`bot_uid` 值为空/非文本/重复均拒绝。该规则只适用于当前目标状态库，必需迁移的旧 source 仍必须有有效 `meta.bot_uid`。
 - 服务运行期输出全部经 `console.log`/`console.error`；`src/omp/process.ts` 的 watchdog 直接写 `process.stdout`（协议标记），不得被日志层包装。
 - 配置含 `botToken` 时文件权限必须为 `0600`（现有 `loadConfig` 校验），迁移必须保持该权限。
 
@@ -46,7 +48,7 @@ channel 的日常操作目前散落在四处：`bun run src/cli.ts serve --confi
 | `oco` 归属 | `package.json` 的 `bin` 增加 `"oco": "src/cli.ts"`，安装用 `bun link` | 一个程序两个名字，零分叉；`~/.bun/bin` 已在 PATH；软链跟随工作树，与 Super 启动的是同一份代码 |
 | 守护进程识别 | 新增 `src/runtime/supervisor.ts`，`SupervisorTarget` 抽象 + 本期 `kind: "super"`；自动探测，不接受服务名参数、不读 channel 配置 | 部署姿势属于机器环境，不是 channel 配置；写进配置会让同一份代码换机器就要改配置 |
 | 启动动词 | `start` 是唯一的服务进程入口（原 `serve`），`run` 是不参与守护进程的调试入口 | 两个前台动词语义靠"是否参与守护进程"区分；守护进程 Stack 与 launchd 运行 `start`，调试用 `run` |
-| 重复启动 | 注册门以稳定 SQLite 写事务串行化获取、旧 gate 回收与新 gate 发布；只有未派发或本次 attempt 已持久绑定的 gate 能安全恢复，随后按已知 UID 配对取得独占锁 | 第二个实例的重新注册会切断在线实例的 WebSocket；未知、活锁或未确认的注册结果不得自动重试 |
+| 重复启动 | 注册门串行化请求与恢复；每 Bot SQLite 进程租约串行化该 UID 的服务实例；只在显式默认状态升级且证据完整时受控归档旧锁 | 同 Bot 在线实例不得被重复注册切断；普通 `run`/`check` 不执行升级接管；其他 Bot 的锁文件不阻挡已知 UID 的升级 |
 | 日志归属 | 服务自持：`start`/`run` 把 `console` 输出同时写终端与 `~/.oco/logs/channel-YYYY-MM-DD.log` | 不依赖守护进程的日志实现；前台运行也有文件；14 天窗口与附件清理一致 |
 | `restart.command` | 删除 | 与自动探测重复；"未配置"分支不再有意义 |
 | 目录 | `~/.oco/{config,logs}` | 与 `~/.super`、`~/.omp` 同风格；token 不进仓库；跨 worktree 与 checkout 移动稳定 |
@@ -87,12 +89,22 @@ channel 的日常操作目前散落在四处：`bun run src/cli.ts serve --confi
 
 ### 服务进程：`start` 与 `run`
 
-- `start`、`run` 与 `check` 共用同一注册门。gate 初次记录写入同目录 staging 文件并 fsync 后才 hard-link 发布；记录包含当前 OS 平台/UID、API 与 token 指纹、唯一 attempt、holder PID/进程实例及 gate 文件身份。gate 文件阶段仅为 `not-dispatched` 与 `pending`：`beginRegistration()` 将完整的 pending staging 文件 fsync 后原子替换 gate，并同步目录；成功返回后才允许发送注册请求。`rememberBotUid()` 在严格取得该 UID 锁后，把 `{attempt, fingerprint, botUid}` 完成证据与可信绑定一并原子落盘，不再写第二份 gate 完成状态。既有 v1 UID 映射可用于可信 UID 锁定，但不能充当本次 attempt 的完成证据。
-- gate 获取、核验、阶段替换、回收和新 gate 发布都在 `registration-gate.sqlite` 的 `BEGIN IMMEDIATE` 事务内串行执行。只有 holder 确认已退出、OS/UID 与文件身份匹配，且 gate 未派发，或绑定文件存在与 gate attempt/fingerprint/UID 完全匹配的 durable completion，才可回收；pending 可由同 attempt completion 证明绑定落盘后的中断。活锁或状态不可判定的 Bot 锁、无匹配证据的 pending、文件身份变化、部分记录和旧格式均拒绝回收。旧 gate 先原子移入唯一隔离路径并再次核对 inode/内容，绝不直接按过期路径 unlink。
-- 能从当前 token 可信绑定确定身份时，先独占该 Bot 并保留锁至服务结束；身份未知时，只有确认 stable 与当前 `TMPDIR` 中没有在线或状态不可判定的 Bot 锁，才允许首次注册。绑定 gate 恢复后，各 Bot 仅核验/恢复自己的 UID 锁；另一个已知 Bot 的锁不构成全目录误拦截，旧格式锁仍不猜测回收。
+- `start`、`run` 与 `check` 共用注册门。gate 记录按文件身份与持有者实例核验；成功响应 UID 与 `{attempt, fingerprint, botUid}` 完成证据持久化后才能确认尝试。`rememberBotUid()` 只记录本次真实响应，既有 UID 映射和旧库 UID 都不能冒充完成证据。
+- gate SQLite `BEGIN IMMEDIATE` 串行化派发、完成和回收；每 Bot 另持有独立 SQLite `BEGIN EXCLUSIVE` 租约。新协议 pending gate 只有在原进程退出并释放 SQLite process lease、当前进程取得对应 gate lease 后才可恢复；未派发 gate 也可安全回收。活锁、未知状态、文件身份变化均拒绝。旧协议 pending 无完成证据默认拒绝；唯一恢复路径是显式 `start` 受控升级（默认状态迁移或首次绑定现有配置数据库），并且仅在当前指纹精确匹配、持有新注册进程租约与候选 Bot 租约、受控 quiesce 已证明同 Bot 旧 channel 及重启源停止、旧 gate 快照未变且 holder 已退出后，才原子回收旧尝试并建立新 gate。`run`/`check` 不使用此例外。
+- 已知 token 绑定、迁移候选 UID 或现有配置数据库 UID 必须先取得该 Bot 租约并持有到绑定及服务结束。仅 `start` 可迁移未完成的默认旧状态，或在自定义 stateDir/无旧 source 的默认目标已有有效数据库时以只读 UID 候选完成首次受控绑定；在接触旧 PID 锁前先获取新租约，再核实数据库 UID 和精确锁 inode。只有旧启动源已禁用、扫描能完整识别目标 OS 账号内所有已知旧 CLI/AOT 命令并在停止前后确认无额外同 Bot contender，才归档该锁；其他 Bot 的锁不参与。旧库 UID 是候选，不证明 token 身份，真实注册响应必须匹配候选；未知 token UID 不以候选猜身份。
+
 
 - `start`：守护进程 Stack 与 launchd 运行的就是它。启动时以自身 PID 走一次守护进程探测；命中即注入重启端口，聊天内 `/restart` 与 `channel_control.restart` 因此可用（自迭代路径）；未命中则不注入端口，服务对这些请求回复"未检测到守护进程，无法重启 channel"。
 - `run`：不探测守护进程、不注入重启端口；重复启动拒绝、日志与锁行为与 `start` 相同。调试时不会因为一次 `/restart` 而重启生产实例。
+
+### 旧版状态与锁升级
+
+- 迁移只复制 SQLite 一致性快照并记录源指纹/阶段，源库、提交的 WAL 与已归档旧锁均保留；目标存在但没有匹配迁移日志、源库变化、UID 冲突或迁移中断不符合日志证据时拒绝覆盖。迁移期间候选锁由 CLI 注册门连续持有至真实 API 响应。候选 UID 不匹配已有可信 token 绑定时在发请求前拒绝；真实响应 UID 与迁移 UID 不一致时不把旧数据归到该身份。
+- 自动接管仅用于显式 `oco start` 的默认 state 升级，或首次绑定当前配置 stateDir 中已有的有效 `channel.sqlite`（包括自定义 stateDir 与无旧 source 的默认目标）。后者仅只读读取当前数据库 UID 作为候选，不复制、合并或覆盖该库；只有实际 API 注册响应 UID 与候选一致时才可使用其记录。必须证明旧锁记录与该数据库 Bot UID 一致、旧启动来源可由当前监督器精确识别并已禁用，且 Bot-scoped contender 扫描在停止前后均未发现额外同 Bot 旧 CLI。扫描只将 executable 位置的 `oco`/`omp-channel-octo`、Bun runtime 的实际 `src/cli.ts` 脚本入口（或直接执行的该脚本），以及 OCO 版本化 AOT bundle（manifest 与配套 runtime 资产）中的 executable path 视为 channel CLI；普通 shell、agent/runtime 或工具进程参数仅提及这些名称/路径不构成候选，也不阻断扫描。旧版无 `--config` 时按旧默认 `~/.config/omp-channel-octo/config.json` 与旧 state 路径映射 `meta.bot_uid`。对已确认的 channel CLI，无法读配置/数据库、多个身份冲突或自定义 bundle 无法归类都不能视为无 contender，必须拒绝。旧协议 pending 注册门若无本次完成证据，也必须精确匹配当前 API+token 指纹；只有新注册进程租约、候选 Bot 租约已持有，受控 quiesce 证明对应旧 channel 与监督重启源停止，且门快照未变、原 holder 已退出后，才允许切换到新注册尝试。进程表快照不能约束未来非协作启动；不停止其他 Bot/runtime 任务、不归档或删除未经证明的锁。
+- 监督器与旧进程的 HOME 仅取自命令中的 HOME assignment 或该进程账号 home；配置路径只接受明确 `--config` 或该 HOME 下的旧默认配置。不得从 `statePath` 的目录层级反推 HOME；自定义 stateDir 缺少可验证配置映射时 fail closed，不猜测为默认 `~/.local/state/omp-channel-octo/`。
+- 普通 `oco run` 不执行未完成旧库迁移，也不查询 Supervisor；未绑定 token 时只读扫描本机可识别旧 CLI 进程，已知 UID 时由精确 Bot SQLite 租约拒绝并发。`oco check` 只注册并验证，注册前可只读核验本机进程与 Supervisor；两者都不调用旧 channel 接管或停止现有服务。已绑定 Bot 的普通 `start` 依赖新协议 Bot 租约，不做全局旧版扫描。升级失败保留 source DB/WAL、目标和原锁，修复对应受监督启动源或等待已识别的同 Bot contender 退出后再显式 `start`。进程表快照不能约束未来非协作旧启动，因此不承诺绝对 quiescence。
+- 每次旧版扫描共享一个读取截止时间：使用配置的 `startupTimeoutMs`，未配置时使用 watchdog 默认启动预算 30 秒；全局 `ps` 与候选进程 HOME 批量核验共用该预算。超时、命令错误或输出不完整都 fail closed，不得当作空进程表。一次注册预检已完成但未取得 Bot 锁时仍复用其结果，不重复做全局进程扫描；受控接管停止前后仍分别重新扫描。
+- 新协议 pending gate 在原 holder 进程退出后可用 SQLite process lease 自动恢复；旧协议 pending gate 若没有本次请求的绑定完成证据，普通 `run`/`check` 及非升级 `start` 均拒绝重试。仅显式 `start` 的默认状态迁移或现有配置数据库首次绑定，可在同 Bot 旧 channel/监督重启源经 `quiesceLegacyChannels` 受控停止、当前 fingerprint 精确匹配、新注册进程租约和 Bot 租约持有、旧 gate 快照未变且原 holder 已退出后，隔离旧尝试并建立新 gate；旧库 UID 不构成 token 绑定证据。若身份无法确认、holder 仍活或状态未知、quiesce 失败，保留旧门且不发注册请求。进程快照不能阻止未来非协作旧启动，不承诺绝对 quiescence。
 
 ### 守护进程探测
 
@@ -131,7 +143,7 @@ channel 的日常操作目前散落在四处：`bun run src/cli.ts serve --confi
 | `oco logs` 无日志文件 | 提示日志目录与"尚未产生日志"，退出码 1 |
 | `.envrc` 缺失（`test --card`） | 按既有 acceptance 测试的环境校验报错，退出码透传 |
 | 日志目录不可写 | `start`/`run` 打印一行错误后继续运行 |
-| 前台 `start`/`run` 与常驻实例并存 | 注册前报错退出（退出码 1），在线实例不受影响；dead holder 的未派发 gate 或具有同 attempt durable completion 的 gate 可在 SQLite 串行事务及文件身份复核后恢复；未知、活锁、无本次绑定证据的 gate、部分记录或旧格式须先核查 |
+| 前台 `start`/`run` 与常驻实例并存，或旧版锁/启动源/同 Bot contender 无法完成证据核验 | 拒绝迁移/注册并保留旧状态与锁；普通 `run`/`check` 不停止旧 channel。仅 `start` 默认迁移或现有配置库首次绑定在精确监督源与两次完整 contender 扫描通过后可归档锁；未知或未来非协作启动不视为安全 |
 
 ## 验收标准
 
@@ -145,7 +157,7 @@ channel 的日常操作目前散落在四处：`bun run src/cli.ts serve --confi
 8. 默认配置路径为 `~/.oco/config/config.json`；旧路径不再被读取；`config.example.json` 不含 `restart` 块；含 `botToken` 的配置文件仍要求 `0600`。
 9. `restart.sh` 已删除；`AGENTS.md`、主规格与运维 skill 不再引用它，且 `oco restart`/`oco status`/`oco logs` 为其记载的操作路径。
 10. `oco run` 启动的进程不提供重启端口：该实例里聊天内 `/restart` 与 `channel_control.restart` 回复"未检测到守护进程，无法重启 channel"；`oco start` 由守护进程拉起时同一请求可用。
-11. 新版本常驻实例运行时，即使另一调用的 `HOME`/`TMPDIR` 不同，再执行 `oco start` 或 `oco check` 也必须在注册前拒绝；全过程不发生 Bot 重复注册，在线实例继续收发。异常退出后仅未派发 gate 或持有同 attempt 绑定完成证据的 gate 可在确认 holder 退出、OS/UID 与 gate 文件身份一致并经过 SQLite 串行回收后恢复；未知、活锁、旧格式和未确认注册结果均不得自动接管。
+- `start`/`run` 与 `check` 的同 Bot 实例受持有期 SQLite 租约约束，另一个 OS 进程持锁时拒绝；SIGKILL 后 lease 由 SQLite 自动释放，数据库文件持续存在不表示仍锁定。新协议 SIGKILL 留下的 pending gate 在重新取得进程 lease 后可恢复；旧协议 pending gate 无完成证据时默认 fail closed，仅显式 `start` 默认状态升级或现有配置数据库首次绑定，在当前 fingerprint 精确匹配、取得新注册进程租约与候选 Bot 租约、受控停止同 Bot 旧 channel 及监督重启源、旧 gate 快照不变且原 holder 退出后可建立新尝试，不能用旧 UID 推断 token 身份。`run` 与 `check` 不迁移未完成旧状态或停止旧服务。旧 PID 锁须以 database UID、inode、监督源和跨 checkout/AOT 的同 Bot contender 证据核验，其他 Bot 锁不阻挡已知 UID 升级；未知/不完整证据 fail closed 且保留旧数据、已提交 WAL 与锁。进程表扫描是有限快照，不能约束之后启动的非协作旧版，不能宣称绝对 quiescence.
 
 ## 未决事项
 
